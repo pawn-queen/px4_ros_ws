@@ -218,6 +218,7 @@ private:
   PlanningFailure explore_failure_ = PlanningFailure::WaitingForMap;
   uint64_t reused_plan_results_ = 0, rejected_plan_results_ = 0;
   int64_t plan_submitted_ns_ = 0;
+  int64_t return_stopped_since_ = 0;
   Phase planning_phase_ = Phase::Idle;
   std::shared_ptr<const TopologySnapshot> topology_;
   uint64_t selected_region_id_ = 0;

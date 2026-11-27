@@ -841,10 +841,19 @@ void OffboardMissionNode::prepare_return() {
   if (!position_ || !return_goal_)
     return;
   if (reached(*return_goal_) && motion_stopped()) {
-    enter_landing(return_reason_.empty() ? "return home complete"
-                                         : return_reason_);
+    // Require a short verified stop at the return target before landing: the
+    // stop is part of the return evidence and must not collapse into the same
+    // tick as the landing command.
+    if (!return_stopped_since_)
+      return_stopped_since_ = steady_ns();
+    if ((steady_ns() - return_stopped_since_) * 1e-9 >=
+        d("return_stop_dwell_s")) {
+      enter_landing(return_reason_.empty() ? "return home complete"
+                                           : return_reason_);
+    }
     return;
   }
+  return_stopped_since_ = 0;
   if (!map_fresh()) {
     waypoints_.clear();
     explore_wait_ = "waiting for fresh 3D map to return";

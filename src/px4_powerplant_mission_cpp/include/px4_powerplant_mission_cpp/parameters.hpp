@@ -329,5 +329,8 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("land_complete_height_m", 0.25);
   n.declare_parameter<double>("land_complete_timeout_s", 20.0);
   n.declare_parameter<double>("landing_confirm_dwell_s", 1.0);
+  // A short verified stop at the return target before the landing command, so
+  // the stop itself is observable evidence rather than a single transition tick.
+  n.declare_parameter<double>("return_stop_dwell_s", 0.5);
 }
 } // namespace powerplant

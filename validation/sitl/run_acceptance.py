@@ -501,6 +501,10 @@ def parse_args():
                    help="powerplant defaults to scan; regression rooms default to complete mission")
     p.add_argument("--render-context", choices=("auto", "display", "egl"), default="auto",
                    help="auto uses DISPLAY when available; egl explicitly requests headless rendering")
+    p.add_argument("--native-expected-camera-hz", type=float, default=None,
+                   help="host-achievable camera rate used as the native-profile expectation")
+    p.add_argument("--native-expected-lidar-hz", type=float, default=None,
+                   help="host-achievable lidar rate used as the native-profile expectation")
     p.add_argument("--sensor-profile", choices=("native", "cpu"), default="native",
                    help="cpu copies the camera/vehicle models into this run and reduces sensor load")
     p.add_argument("--cpu-camera-rate-hz", type=float, default=10.0,
@@ -666,11 +670,21 @@ def sensor_profile(args, runtime):
         "horizontal":{key:lidar.findtext("ray/scan/horizontal/"+key) for key in ("samples","resolution","min_angle","max_angle")},
         "vertical":{key:lidar.findtext("ray/scan/vertical/"+key) for key in ("samples","resolution","min_angle","max_angle")},
         "range":{key:lidar.findtext("ray/range/"+key) for key in ("min","max","resolution")}}
+    if args.sensor_profile == "native":
+        camera_expected = getattr(args, "native_expected_camera_hz", None)
+        lidar_expected = getattr(args, "native_expected_lidar_hz", None)
+        if camera_expected:
+            for name in ("rgb", "depth"):
+                cameras[name]["expected_update_rate_hz"] = camera_expected
+        if lidar_expected:
+            cameras["lidar"]["expected_update_rate_hz"] = lidar_expected
     metadata = {"name":args.sensor_profile,"parameter_source":str(effective_sdf),
                 "original_model_directory":str(original),"copied_model_directory":str(effective_sdf.parent) if resources else None,
                 "original_model_sdf_sha256":hashlib.sha256(original_bytes).hexdigest(),
                 "effective_model_sdf_sha256":hashlib.sha256(effective_sdf.read_bytes()).hexdigest(),
                 "configured_sensors":cameras,
+                "native_expected_camera_hz":getattr(args,"native_expected_camera_hz",None),
+                "native_expected_lidar_hz":getattr(args,"native_expected_lidar_hz",None),
                 "cpu_camera_rate_requested_hz":args.cpu_camera_rate_hz if args.sensor_profile=="cpu" else None,
                 "cpu_lidar_rate_requested_hz":args.cpu_lidar_rate_hz if args.sensor_profile=="cpu" else None,
                 "vehicle_model":{"original_directory":str(original_vehicle),"effective_directory":str(effective_vehicle_sdf.parent),
@@ -714,11 +728,13 @@ def sensor_profile_evidence(metadata, observed):
             checks[name+"_dimensions_match"]=all(expected.get(key) is not None
                 and expected.get(key)==actual.get(key) for key in ("width","height"))
         rate=actual.get("observed_unique_exposure_rate_sim_hz")
-        target=expected.get("configured_update_rate_hz")
+        target=expected.get("expected_update_rate_hz",
+                            expected.get("configured_update_rate_hz"))
         finite=lambda value:isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
         checks[name+"_exposure_rate_matches"]=(finite(rate) and finite(target)
             and target>0 and abs(rate-target)<=.20*target)
-        rates[name]={"expected_sim_hz":target,"observed_sim_hz":rate}
+        rates[name]={"expected_sim_hz":target,"observed_sim_hz":rate,
+                     "configured_sim_hz":expected.get("configured_update_rate_hz")}
     return {"passed":all(checks.values()),"checks":checks,"rates":rates,
         "scope":"observed ROS dimensions and unique-exposure rates; no renderer or real-time claim",
         "rate_relative_tolerance":.20,"minimum_unique_exposures":5}

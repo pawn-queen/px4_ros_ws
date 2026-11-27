@@ -308,6 +308,10 @@ struct MissionTestAccess {
     EXPECT_NE(n.explore_wait_.find("fresh"), std::string::npos);
     pose(n, 0);
     n.prepare_return();
+    // The verified stop must be observable before the landing command.
+    EXPECT_EQ(n.phase_, Phase::Return);
+    n.return_stopped_since_ = steady_ns() - 600000000;
+    n.prepare_return();
     EXPECT_EQ(n.phase_, Phase::Landing);
   }
   static void route_limit_and_revalidation() {
