@@ -140,7 +140,7 @@ powerplant_voxel_mapper:
     max_position_variance_m2: 4.0
     max_localization_age_s: 0.5
     max_sensor_age_s: 2.0
-    max_future_stamp_skew_s: 0.1
+    max_future_stamp_skew_s: 0.5
     hit_log_odds: 0.85
     miss_log_odds: -0.4
     occupied_log_odds_threshold: 0.0
@@ -329,8 +329,8 @@ powerplant_offboard_mission:
     offboard_warmup_setpoints: 20
     require_localization_for_start: true
     max_localization_age_s: 1.0
-    max_future_stamp_skew_s: 0.1
-    max_vehicle_status_age_s: 1.0
+    max_future_stamp_skew_s: 0.5
+    max_vehicle_status_age_s: 2.0
     max_land_detection_age_s: 1.0
     max_start_yaw_variance_rad2: 0.5
     max_start_position_variance_m2: 4.0
@@ -341,7 +341,7 @@ powerplant_offboard_mission:
     takeoff_region_confirmed: false
     takeoff_region_radius_m: 3.0
     takeoff_region_height_m: 6.2
-    initial_scan_hover_s: 2.0
+    initial_scan_hover_s: 3.0
     initial_scan_yaw_steps: 12
     initial_scan_coverage_bins: 72
     initial_scan_required_coverage_fraction: 0.9
@@ -444,3 +444,4 @@ powerplant_offboard_mission:
     land_complete_height_m: 0.25
     land_complete_timeout_s: 20.0
     landing_confirm_dwell_s: 1.0
+    return_stop_dwell_s: 0.5

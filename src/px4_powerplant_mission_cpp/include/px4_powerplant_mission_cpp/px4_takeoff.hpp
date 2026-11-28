@@ -22,6 +22,10 @@ struct Px4TakeoffConfig {
   // only a backstop for a frozen ROS clock; a stall longer than this rejects
   // the attempt instead of silently extending the deadline.
   double clock_stall_s = 2.;
+  // Before arming, a transiently unhealthy navigation sample must not abort the
+  // attempt: the vehicle is still warming up. After arming the same event is a
+  // hard abort. This grace only bounds the pre-arm wait.
+  double navigation_unhealthy_grace_s = 2.;
 };
 
 struct Px4TakeoffObservation {
@@ -64,6 +68,7 @@ private:
   int64_t hover_start_sample_ns_ = 0, last_sample_ns_ = 0;
   int64_t last_ros_ns_ = 0, last_ros_advance_steady_ns_ = 0;
   int64_t arrival_violation_sample_ns_ = 0;
+  int64_t navigation_unhealthy_since_ros_ns_ = 0;
   bool initialized_ = false, control_acknowledged_ = false;
 };
 

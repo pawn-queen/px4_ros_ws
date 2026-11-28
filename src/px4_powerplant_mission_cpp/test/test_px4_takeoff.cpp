@@ -278,6 +278,23 @@ TEST(Px4TakeoffMonitor, SustainedVelocityViolationRestartsHoverDwell) {
   EXPECT_DOUBLE_EQ(reset.hover_elapsed_s, 0.);
 }
 
+TEST(Px4TakeoffMonitor, PreArmNavigationGlitchWaitsButArmedLossAborts) {
+  Flight f;
+  f.state.navigation_healthy = false;
+  EXPECT_FALSE(f.tick(1., false).request_land);
+  EXPECT_EQ(f.tick(2., false).stage, Px4TakeoffStage::WaitingForControl);
+  // Longer than the 2 s grace: the attempt is refused.
+  const auto expired = f.tick(3.1, false);
+  EXPECT_TRUE(expired.request_land);
+  EXPECT_EQ(expired.reason, "PX4_TAKEOFF_NAVIGATION_UNHEALTHY");
+  f.reset();
+  f.airborne(5.);
+  f.state.navigation_healthy = false;
+  const auto armed = f.tick(1.3);
+  EXPECT_TRUE(armed.request_land);
+  EXPECT_EQ(armed.reason, "PX4_TAKEOFF_NAVIGATION_UNHEALTHY");
+}
+
 TEST(Px4TakeoffMonitor, FixedTimeoutIncludesWarmupAndCannotBeRenewedByProgress) {
   Flight f;
   f.config.timeout_s = 8.;
@@ -463,6 +480,9 @@ TEST(Px4TakeoffRuntime, StaleImmutableNavigationStopsAtFiftyHertzWithoutMissionT
       [&](int64_t) { ++land_commands; });
   auto in = position_input();
   in.limits.max_state_age_s = .08;
+  // This test owns the immediate abort contract; the pre-arm grace is covered
+  // separately by the monitor tests.
+  in.px4_takeoff->config.navigation_unhealthy_grace_s = .01;
   runtime.input(in);
   ASSERT_TRUE(eventually([&] { return runtime.publications() >= 1; }));
   // Do not refresh the immutable snapshot. The 10Hz mission need not run for

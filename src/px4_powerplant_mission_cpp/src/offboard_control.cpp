@@ -4,8 +4,13 @@ namespace powerplant {
 bool OffboardMissionNode::receipt_fresh(int64_t stamp, int64_t steady,
                                         double max_age) const {
   const int64_t current = ns(), monotonic = steady_ns();
-  return stamp > 0 && steady > 0 && current >= stamp && monotonic >= steady &&
-         (current - stamp) * 1e-9 <= max_age &&
+  // A lockstep publisher may stamp a sample marginally ahead of the local ROS
+  // clock. Accept the same bounded future skew the stamp checks use instead of
+  // treating a few milliseconds of lead as a stale message.
+  const int64_t future_skew =
+      int64_t(std::max(0.0, d("max_future_stamp_skew_s")) * 1e9);
+  return stamp > 0 && steady > 0 && current + future_skew >= stamp &&
+         monotonic >= steady && (current - stamp) * 1e-9 <= max_age &&
          (monotonic - steady) * 1e-9 <= max_age;
 }
 bool OffboardMissionNode::vehicle_fresh() const {

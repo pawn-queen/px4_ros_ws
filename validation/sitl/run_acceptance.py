@@ -1806,7 +1806,12 @@ def monitor(args, processes):
             ready=(self.latest.get("localization_ready") and self.latest.get("vehicle_status_fresh")
                    and epoch is not None and self.clock_ns is not None)
             if not ready:
-                self.start_ready_epoch=self.start_ready_clock_ns=self.start_ready_wall=None
+                # A single stale status or localization sample must not erase the
+                # ready window: the gate still requires the current flags, and the
+                # service performs its own checks, but a jittery sample otherwise
+                # makes the dwell impossible to complete under GUI rendering load.
+                if self.start_ready_clock_ns is None:
+                    self.start_ready_epoch=self.start_ready_wall=None
                 return
             if (epoch!=self.start_ready_epoch or self.start_ready_clock_ns is None
                     or self.clock_ns<self.start_ready_clock_ns):

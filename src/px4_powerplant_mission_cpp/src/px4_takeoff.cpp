@@ -14,7 +14,7 @@ void validate(const Px4TakeoffConfig &c) {
       c.arrival_tolerance_m >= c.height_m || !positive(c.settle_speed_mps) ||
       !positive(c.settle_grace_s) || !positive(c.hover_s) ||
       !positive(c.timeout_s) || !positive(c.control_ack_timeout_s) ||
-      !positive(c.clock_stall_s))
+      !positive(c.clock_stall_s) || !positive(c.navigation_unhealthy_grace_s))
     throw std::invalid_argument("invalid PX4 position takeoff configuration");
 }
 
@@ -60,6 +60,7 @@ void Px4PositionTakeoff::reset(const Px4TakeoffConfig &config, int64_t ros_ns,
   control_requested_ros_ns_ = control_requested_steady_ns_ = 0;
   hover_start_sample_ns_ = last_sample_ns_ = 0;
   arrival_violation_sample_ns_ = 0;
+  navigation_unhealthy_since_ros_ns_ = 0;
   last_ros_ns_ = ros_ns;
   last_ros_advance_steady_ns_ = steady_ns;
   control_acknowledged_ = false;
@@ -97,8 +98,23 @@ Px4TakeoffUpdate Px4PositionTakeoff::update(const Px4TakeoffObservation &state,
   if (result_.elapsed_s > config_.timeout_s)
     return reject("PX4_TAKEOFF_TIMEOUT");
   if (!state.navigation_healthy || !state.navigation_fresh ||
-      state.sample_stamp_ns <= 0)
+      state.sample_stamp_ns <= 0) {
+    // Before arming the vehicle is still warming up, so a transient unhealthy
+    // sample (for example a UWB solve rejected by its quality gate) waits for
+    // the next sample instead of aborting the attempt.
+    if (!state.armed) {
+      if (!navigation_unhealthy_since_ros_ns_)
+        navigation_unhealthy_since_ros_ns_ = ros_ns;
+      if ((ros_ns - navigation_unhealthy_since_ros_ns_) * 1e-9 <=
+          config_.navigation_unhealthy_grace_s) {
+        result_.stage = Px4TakeoffStage::WaitingForControl;
+        result_.ready_for_handoff = false;
+        return result_;
+      }
+    }
     return reject("PX4_TAKEOFF_NAVIGATION_UNHEALTHY");
+  }
+  navigation_unhealthy_since_ros_ns_ = 0;
   if (!state.position_enu.allFinite() || !state.velocity_enu.allFinite() ||
       !std::isfinite(state.tilt_rad) || state.tilt_rad < 0.)
     return reject("PX4_TAKEOFF_INVALID_STATE");
