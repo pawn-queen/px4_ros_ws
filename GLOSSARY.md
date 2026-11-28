@@ -9,6 +9,8 @@
 | **mission** | 一次从启动、解锁、起飞、探索/巡检到降落的任务周期。 | 单个 ROS 节点、单个算法函数 |
 | **mission session** | 一次 mission 的完整运行会话；未来应成为 mission 生命周期的 deep module。当前仍由 `OffboardMissionNode` 承担。 | 规划线程、单个 state 字段 |
 | **map snapshot** | mapper 发布的带 epoch/sequence 的四字段体素快照；控制器只接受完整、时间配对的新鲜快照。 | 任意点云、任意 OccupancyGrid |
+| **起飞平面** | 在 ENU 地图坐标中标定的地面高度，用于限定体素地图的垂直覆盖下界。 | 飞行器当前高度、目标起飞高度 |
+| **占据候选** | 已收到端点回波但跨帧占据证据尚未达到确认门限的体素，可继续积累证据或随时间失效。 | 已确认占据、已知空闲 |
 | **frontier** | 已知空闲且相邻未知的体素；对应候选 viewpoint。 | 任意未知体素、任意航点 |
 | **viewpoint** | 为观察 frontier 而选择的已知空闲位姿；需要可见性、净空和返航预算。 | 目标本身、拍照点 |
 | **ROI_ACCESS / ROI_WORK** | EXPLORE 内“到达任务区域”和“在任务区域工作”的两个子模式。 | 独立任务阶段、PX4 飞行模式 |

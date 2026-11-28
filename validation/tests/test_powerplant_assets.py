@@ -73,6 +73,25 @@ def test_limited_stage_requires_observation_and_actual_access_motion():
     assert good['passed'] and not good['full_flight_acceptance'] and not good['task_roi_complete']
 
 
+def test_first_waypoint_requires_paired_arrival_and_map_health():
+    phases = ['START', 'SAFE_TAKEOFF', 'HOVER_SCAN', 'EXPLORE']
+    events = [{'event': 'initial_scan_complete'}]
+    state = {'phase': 'EXPLORE', 'localization_ready': True}
+    target = {'sample_ns': 10, 'position': [2., 0., 5.]}
+    sample = {'sample_ns': 11, 'navigation': [2.1, 0., 5.], 'truth': [1.9, 0., 5.]}
+
+    def passes(row, healthy=True):
+        evidence = runner.first_waypoint_evidence(target, row, .25, True, healthy)
+        return runner.limited_stage_progress(
+            'first-waypoint', phases, events, state, first_waypoint=evidence)['passed']
+
+    assert passes(sample)
+    assert not passes({**sample, 'truth': [1.7, 0., 5.]})
+    assert not passes({**sample, 'sample_ns': 9})
+    assert not passes(sample, False)
+    assert not passes(None)
+
+
 def test_real_world_entrypoint_preserves_distinct_acceptance_scope(tmp_path):
     args=SimpleNamespace(scenario='powerplant',px4_root=tmp_path,image_chain_only=False,stop_after='scan')
     assert runner.scenario_world(args)==tmp_path/'Tools/simulation/gz/worlds/powerplant.sdf'

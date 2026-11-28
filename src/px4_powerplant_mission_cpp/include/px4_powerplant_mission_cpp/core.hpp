@@ -1,5 +1,7 @@
 #pragma once
 
+#include "px4_powerplant_mission_cpp/ground_filter.hpp"
+#include "px4_powerplant_mission_cpp/surface_class.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -11,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -84,6 +87,21 @@ struct Grid2D {
   int width = 0, height = 0;
   std::vector<int8_t> data;
 };
+struct VoxelEvidenceConfig {
+  bool enabled = false, temporal_confirmation = true;
+  double half_life_s = 1.0, confirmation_log_odds = 1.35;
+  double ambiguous_weight = .65, isolated_weight = .35;
+  double min_vote_interval_s = .15, candidate_ttl_s = 6.0;
+  size_t max_candidates = 65536;
+  void validate() const;
+};
+enum class MappingSource { depth, lidar, cloud };
+struct VoxelFusionResult {
+  size_t occupied_hits = 0, tentative_hits = 0, free_cells = 0, ground_returns = 0;
+  size_t reliable_hits = 0, reliable_free_cells = 0;
+  size_t candidate_limit_drops = 0;
+  bool usable() const { return reliable_hits || reliable_free_cells; }
+};
 class VoxelGrid {
 public:
   double resolution = .25, hit = .85, miss = -.4, minimum = -4, maximum = 4,
@@ -93,7 +111,17 @@ public:
   // rehashes.
   std::vector<Key> order;
   int64_t revision = 0;
+  GroundFilter ground_filter;
+  VoxelEvidenceConfig evidence;
   void clear();
+  // Empty origins means endpoint-only evidence. A single origin is shared by
+  // all rays. Otherwise each endpoint has its own time-aligned ray origin.
+  VoxelFusionResult fuse_frame(const Path &origins, const Path &endpoints,
+                               const std::vector<SurfaceClass> &classes,
+                               int64_t stamp_ns, MappingSource source = MappingSource::cloud,
+                               const std::optional<Vec3> &view_origin = {});
+  void expire_candidates(int64_t now_ns);
+  size_t candidate_count() const { return candidates_.size(); }
   size_t insert_points(const Path &points);
   size_t insert_rays(const Path &origins, const Path &hits);
   VoxelSnapshot snapshot(size_t limit) const;
@@ -104,6 +132,30 @@ public:
           double padding = 1) const;
 
 private:
+  struct Candidate {
+    double log_odds = 0, last_vote = 0;
+    int64_t updated_ns = 0, last_vote_ns = 0;
+    int64_t depth_ns = 0, lidar_ns = 0, reference_ns = 0;
+    std::optional<Vec3> reference_origin;
+  };
+  // Only unconfirmed endpoints need ageing. Confirmed or traversed geometry
+  // remains in cells; its latest measurement protects it against late packets.
+  struct LastEvidence {
+    int64_t stamp_ns = 0;
+    bool endpoint = false;
+  };
+  KeyMap<Candidate> candidates_;
+  std::set<std::pair<int64_t, Key>> candidate_times_;
+  KeyMap<LastEvidence> last_evidence_;
+  int64_t expiration_watermark_ns_ = 0;
+  void touch_candidate(const Key &, Candidate &, int64_t);
+  void erase_candidate(const Key &, const Candidate &);
+  bool independent_view(Candidate &, const Key &, MappingSource,
+                        const std::optional<Vec3> &, int64_t) const;
+  bool apply_filtered_endpoint(const Key &, SurfaceClass, int64_t, MappingSource,
+                               const std::optional<Vec3> &, VoxelFusionResult &);
+  bool apply_filtered_miss(const Key &, int64_t);
+  int classify(double log_odds) const;
   void update(const Key &k, double delta);
 };
 struct StampedPose {

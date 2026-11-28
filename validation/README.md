@@ -68,6 +68,8 @@ bash scripts/ci/issue3_acceptance.sh takeoff
 
 新路径命令行为：`run_acceptance.py --scenario powerplant --px4-position-takeoff --stop-after hover`。`hover` 在首次严格悬停交接后主动降落；不要求完成初扫、ROI 接入或返航。`--stop-after scan/mission` 仍保留对应后续阶段的建图与运动检查。
 
+原有烟电厂的首航点验收使用 `--stop-after first-waypoint`。验收在 `EXPLORE` 中锁定第一个实际跟踪且需移动到达的航点，使用同一采样时刻的导航位置和 Gazebo 模型原点，按任务的 `target_acceptance_m` 容差检查到达。证据写入 `events.jsonl` 和 `report.json`。报告同时收集 `mapper_fusion.jsonl` 中的几何阶段 P95 耗时、处理频率和队列溢出。
+
 `position_takeoff_evidence.json` 记录固定位置、锁存偏航、P/V/A 指令语义、实际悬停锚点和严格 HOLD ACK；`physical_flight_evidence.json` 使用独立 Gazebo 真值与导航采样验证 5 m 和停稳。位置模式故意留空的速度、加速度、偏航速率在 ROS 消息中是 NaN，JSON 写为 null，`position_only_takeoff=true` 标明语义。完整 P/V/A 与原跟踪门只评价严格执行阶段；爬升期的完整时钟、新鲜度与 50 Hz 发布证据继续记录。
 
 `--takeoff-fault drift` 仅把控制器的里程计输入切到测试转发话题，保留时间戳、协方差和姿态，在解锁后追加明确的横向偏移。建图、独立 UWB、EV 和真值不接收偏移；原始与注入样本分别保留。`timeout` 只在隔离配置中设置 8 s 固定期限。二者均要求实际观察到 `NAV_LAND` 指令、PX4 `AUTO_LAND` 状态及最终落地上锁；不能用测试端调用降落服务替代保护触发。

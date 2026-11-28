@@ -145,6 +145,10 @@ powerplant_voxel_mapper:
     miss_log_odds: -0.4
     occupied_log_odds_threshold: 0.0
     free_log_odds_threshold: -0.2
+    ground_filter_enabled: true
+    ground_plane_z_m: 0.0
+    ground_clearance_m: 0.08
+    surface_filter_enabled: true
     ray_clear_enabled: true
     publish_rate_hz: 1.0
     max_orientation_variance_rad2: 0.5

@@ -203,6 +203,7 @@ def acceptance_scope(args):
     if getattr(args,'governor_ablation',False):return "powerplant_takeoff_scan_ablation"
     if args.scenario == "powerplant":
         return {"scan":"powerplant_takeoff_scan", "roi-access":"powerplant_roi_access",
+                "first-waypoint":"powerplant_first_waypoint",
                 "hover":"powerplant_takeoff_hover", "mission":"powerplant_local_roi_mission"}[args.stop_after]
     return "full_mission"
 
@@ -217,7 +218,8 @@ def resolve_render_context(requested, environment):
 
 
 def limited_stage_progress(stop_after, phases, events, state,
-                           navigation_distance=0.0, truth_distance=0.0):
+                           navigation_distance=0.0, truth_distance=0.0,
+                           first_waypoint=None):
     if stop_after == "hover":
         required = ["START", "SAFE_TAKEOFF", "HOVER_SCAN"]
         positions = [phases.index(p) for p in required if p in phases]
@@ -239,10 +241,35 @@ def limited_stage_progress(stop_after, phases, events, state,
             "executing_tracking_reference":state.get("motion_mode")=="TRACKING",
             "measured_navigation_moved_0_3m":math.isfinite(navigation_distance) and navigation_distance>=.3,
             "gazebo_model_origin_moved_0_3m":math.isfinite(truth_distance) and truth_distance>=.3})
+    if stop_after == "first-waypoint":
+        checks.update((first_waypoint or {}).get("checks", {"first_waypoint_selected": False}))
     return {"passed":all(checks.values()),"checks":checks,
             "navigation_displacement_m":navigation_distance,"truth_displacement_m":truth_distance,
-            "scope":"takeoff_scan" if stop_after=="scan" else "roi_access_progress",
+            "scope":{"scan":"takeoff_scan","roi-access":"roi_access_progress",
+                     "first-waypoint":"first_waypoint"}.get(stop_after, stop_after),
             "task_roi_complete":False,"full_flight_acceptance":False}
+
+
+def first_waypoint_evidence(target, sample, tolerance, localization_healthy, map_healthy):
+    selected = target is not None
+    paired = selected and sample is not None and sample["sample_ns"] >= target["sample_ns"]
+    nav_error = truth_error = None
+    if paired:
+        nav_error = math.dist(sample["navigation"], target["position"])
+        truth_error = math.dist(sample["truth"], target["position"])
+    checks = {
+        "first_waypoint_selected": selected,
+        "waypoint_arrival_sample_paired": paired,
+        "navigation_within_target_tolerance": paired and nav_error <= tolerance,
+        "gazebo_within_target_tolerance": paired and truth_error <= tolerance,
+        "localization_healthy_at_arrival": localization_healthy is True,
+        "map_healthy_at_arrival": map_healthy is True,
+    }
+    return {"checks": checks, "target": target, "tolerance_m": tolerance,
+            "navigation_error_m": nav_error, "gazebo_error_m": truth_error,
+            "sample_ns": sample["sample_ns"] if paired else None,
+            "navigation_position_enu": list(sample["navigation"]) if paired else None,
+            "gazebo_position_enu": list(sample["truth"]) if paired else None}
 
 
 def landing_completion_evidence(state, status, landed, clock_ns, clock_wall,
@@ -497,7 +524,7 @@ def parse_args():
     p.add_argument("--motion-profile", type=Path, default=None,
                    help="base motion profile for this run (default: config/p2_simulation.yaml)")
     p.add_argument("--roi-access-test", action="store_true", help="powerplant only: overlay a task ROI outside the launch point")
-    p.add_argument("--stop-after", choices=("hover", "scan", "roi-access", "mission"), default=None,
+    p.add_argument("--stop-after", choices=("hover", "scan", "roi-access", "first-waypoint", "mission"), default=None,
                    help="powerplant defaults to scan; regression rooms default to complete mission")
     p.add_argument("--render-context", choices=("auto", "display", "egl"), default="auto",
                    help="auto uses DISPLAY when available; egl explicitly requests headless rendering")
@@ -836,6 +863,8 @@ def prepare(args):
         mapper.update({"grid_min_x_m": -6.0, "grid_max_x_m": 10.0,
                        "grid_min_y_m": -6.0, "grid_max_y_m": 6.0,
                        "grid_z_min_m": 1.0, "grid_z_max_m": 6.0})
+        if args.config_file is None:
+            mapper.update(ground_filter_enabled=False, surface_filter_enabled=False)
     takeoff_audit = None
     ground_support_model = None
     contact_instrumentation = None
@@ -1253,6 +1282,8 @@ def monitor(args, processes):
             self.limited_stage_reached = False
             self.limited_stage_evidence = None
             self.stage_access_anchor = None
+            self.first_waypoint_target = None
+            self.first_waypoint = None
             self.stage_land_future = None
             self.stage_landing_accepted = False
             self.raw_vehicle_status = self.raw_landed = None
@@ -1286,6 +1317,10 @@ def monitor(args, processes):
             self.pva_file = (args.output_dir / "setpoints.jsonl").open("w")
             self.input_health = {}
             self.health_file = (args.output_dir / "input_health.jsonl").open("w")
+            self.mapper_file = (args.output_dir / "mapper_fusion.jsonl").open("w")
+            self.mapper_samples = {}
+            self.mapper_queue_overflow = 0
+            self.mapper_publish_ms = []
             reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(String, "/powerplant/control/mission_status", self.status, reliable)
             self.create_subscription(Clock, "/clock", self.clock_sample, qos_profile_sensor_data)
@@ -1411,6 +1446,16 @@ def monitor(args, processes):
         def health_sample(self, name, msg):
             try: payload=json.loads(msg.data)
             except (ValueError,TypeError): return
+            if name == "fusion":
+                self.mapper_file.write(json_dumps({"wall": time.monotonic(), **payload}) + "\n")
+                epoch = payload.get("map_epoch")
+                for sample in payload.get("recent_fusion_samples", []):
+                    self.mapper_samples[(epoch, sample["source"], sample["sample_stamp_ns"])] = sample
+                self.mapper_queue_overflow = max(
+                    self.mapper_queue_overflow, payload.get("mapper_queue_overflow_count", 0))
+                publish_ms = payload.get("previous_map_publish_ms")
+                if isinstance(publish_ms, (float, int)) and publish_ms > 0:
+                    self.mapper_publish_ms.append(publish_ms)
             keys=("status_stamp_ns","sample_stamp_ns","navigation_sample_ns",
                   "uwb_input_healthy","uwb_input_reason","has_independent_position",
                   "uwb_rejection_reason","px4_reset_counter","localization_reason",
@@ -1422,6 +1467,28 @@ def monitor(args, processes):
             if {k:v for k,v in row.items() if k not in ignored} != {k:v for k,v in previous.items() if k not in ignored}:
                 self.health_file.write(json_dumps({"source":name,"wall":time.monotonic(),**row})+"\n")
                 self.health_file.flush()
+
+        def mapper_performance(self):
+            result = {"queue_overflow_count": self.mapper_queue_overflow,
+                      "map_publication_p95_ms": float(np.percentile(self.mapper_publish_ms, 95))
+                      if self.mapper_publish_ms else None}
+            for source, budget in (("depth", 20.0), ("lidar", 2.0), ("cloud", None)):
+                rows = [v for (_, name, _), v in self.mapper_samples.items() if name == source]
+                times = {}
+                for key in ("sampling_ms", "geometry_ms", "ray_fusion_ms", "processing_ms"):
+                    times[key] = float(np.percentile([row[key] for row in rows], 95)) if rows else None
+                intervals = []
+                for epoch in {key[0] for key in self.mapper_samples}:
+                    stamps = sorted(stamp for ep, name, stamp in self.mapper_samples
+                                    if ep == epoch and name == source)
+                    intervals.extend((right-left)*1e-9 for left, right in zip(stamps, stamps[1:]))
+                result[source] = {"frames": len(rows), "p95_ms": times,
+                                  "geometry_budget_ms": budget,
+                                  "geometry_budget_met": times["geometry_ms"] <= budget
+                                  if rows and budget is not None else None,
+                                  "mean_processing_rate_sim_hz": len(intervals)/sum(intervals)
+                                  if intervals else None}
+            return result
 
         def image_fingerprint(self, msg):
             return {"sample_ns":stamp(msg),"frame_id":msg.header.frame_id,
@@ -1864,9 +1931,10 @@ def monitor(args, processes):
                 self.last_start_try = now
                 gcs = self.gcs_evidence()
                 startup = takeoff_startup_evidence(self.motion_parameters, gcs.get("read_only_px4_parameters", {}))
+                profile = controller_profile_evidence(args,gcs.get("read_only_px4_parameters",{}))
                 if not (gcs.get("link_healthy") and gcs["evidence_fresh_at_report"]
                         and gcs["px4_datalink_policy_verified"] and startup["passed"]
-                        and controller_profile_evidence(args,gcs.get("read_only_px4_parameters",{}))["passed"]):
+                        and profile["passed"]):
                     return
                 self.event_file.write(json_dumps({"event":"test_start_readiness_dwell","wall":now,
                     "localization_epoch":self.start_ready_epoch,
@@ -1881,18 +1949,23 @@ def monitor(args, processes):
                     or args.stop_after=="mission" or not self.started):
                 return
             nav_distance = truth_distance = 0.0
-            active_access = (self.latest.get("phase")=="EXPLORE"
-                and self.latest.get("explore_roi_mode")=="ROI_ACCESS"
-                and self.latest.get("motion_mode")=="TRACKING"
+            active_explore = (self.latest.get("phase")=="EXPLORE"
                 and self.latest.get("localization_ready") and self.execution_active())
+            tracking = self.latest.get("motion_mode") == "TRACKING"
+            active_access = active_explore and tracking and self.latest.get("explore_roi_mode")=="ROI_ACCESS"
+            checking_waypoint = args.stop_after == "first-waypoint" and active_explore
             paired_sample = None
-            if args.stop_after=="roi-access" and active_access:
+            if (args.stop_after=="roi-access" and active_access) or checking_waypoint:
                 now=time.monotonic()
                 status_sample=self.latest.get("odom_sample_stamp_ns")
+                identity=(self.latest.get("localization_epoch"),self.latest.get("task_roi_revision"),
+                          self.latest.get("map_epoch"))
                 for row in reversed(self.navigation_rows):
                     if now-row["wall"]>self.reaction_budget: break
                     if (not row["covariance_valid"] or self.clock_ns is None
                             or type(status_sample) is not int or row["sample_ns"]<status_sample
+                            or (checking_waypoint and (not row["navigation_frame_valid"]
+                                or tuple(row["task_identity"]) != identity[:2]))
                             or not -.05<=(self.clock_ns-row["sample_ns"])*1e-9<=self.reaction_budget):
                         continue
                     truth=self.pose_at(row["sample_ns"],self.truth_poses)
@@ -1900,20 +1973,44 @@ def monitor(args, processes):
                         paired_sample={"sample_ns":row["sample_ns"],"navigation":np.asarray(row["position"]),
                                        "truth":truth[0],"wall":now}
                         break
-                identity=(self.latest.get("localization_epoch"),self.latest.get("task_roi_revision"))
-                self.stage_access_anchor,nav_distance,truth_distance=access_motion_progress(
-                    self.stage_access_anchor,paired_sample,identity,active_access)
+                if checking_waypoint and not self.limited_stage_reached:
+                    tolerance = float(self.motion_parameters["target_acceptance_m"])
+                    waypoint = self.latest.get("current_waypoint_enu")
+                    if (self.first_waypoint_target is None and tracking and paired_sample and waypoint
+                            and math.dist(waypoint, paired_sample["navigation"]) > tolerance):
+                        self.first_waypoint_target = {"position": waypoint, "task_identity": identity,
+                            "sample_ns": paired_sample["sample_ns"],
+                            "waypoint_index": self.latest.get("waypoint_index"),
+                            "exploration_goal_enu": self.latest.get("explore_goal_enu")}
+                        self.event_file.write(json_dumps({"event": "test_first_waypoint_selected",
+                            "wall": now, **self.first_waypoint_target}) + "\n")
+                        self.event_file.flush()
+                    same_task = (self.first_waypoint_target is not None
+                                 and self.first_waypoint_target["task_identity"] == identity)
+                    map_age = self.latest.get("observed_voxels_age_s")
+                    map_healthy = (self.latest.get("map_localization_healthy") is True
+                                   and self.latest.get("observed_voxels_complete") is True
+                                   and isinstance(map_age, (float, int))
+                                   and 0 <= map_age <= self.motion_parameters["explore_max_map_age_s"])
+                    self.first_waypoint = first_waypoint_evidence(
+                        self.first_waypoint_target, paired_sample if same_task else None,
+                        tolerance, self.latest.get("localization_ready"),
+                        map_healthy)
+                elif active_access:
+                    self.stage_access_anchor,nav_distance,truth_distance=access_motion_progress(
+                        self.stage_access_anchor,paired_sample,identity[:2],active_access)
             elif not self.limited_stage_reached:
                 # Motion in another phase, epoch or task must not satisfy this
                 # access experiment when the mode later becomes active again.
                 self.stage_access_anchor=None
             if not self.limited_stage_reached:
                 evidence=limited_stage_progress(args.stop_after,self.phases,self.events,
-                    self.latest,nav_distance,truth_distance)
+                    self.latest,nav_distance,truth_distance,self.first_waypoint)
                 if evidence["passed"]:
                     self.limited_stage_reached=True
                     self.limited_stage_evidence={**evidence,"wall":time.monotonic(),
                         "phase":self.latest.get("phase"),"roi_mode":self.latest.get("explore_roi_mode"),
+                        "first_waypoint":self.first_waypoint,
                         "paired_navigation_truth_sample_ns":paired_sample["sample_ns"] if paired_sample else None,
                         "access_anchor_sample_ns":self.stage_access_anchor["sample_ns"] if self.stage_access_anchor else None}
                     self.event_file.write(json_dumps({"event":"test_limited_stage_reached",**self.limited_stage_evidence})+"\n")
@@ -2442,6 +2539,8 @@ def monitor(args, processes):
                     "mean_incorrect_base_link_reference_error_m":body_mean,
                     "mean_navigation_minus_model_origin_m":np.mean(self.reference_offsets,axis=0).tolist() if self.reference_offsets else None,
                     "last_input_health":self.input_health,
+                    "mapper_performance":self.mapper_performance(),
+                    "first_waypoint":self.first_waypoint,
                     "last_status": self.latest}
 
         def close(self):
@@ -2459,6 +2558,7 @@ def monitor(args, processes):
             self.truth_file.close()
             self.yolo_file.close()
             self.health_file.close()
+            self.mapper_file.close()
             self.event_file.close(); self.state_file.close(); self.pva_file.close(); self.pose_file.close(); self.calibration_file.close(); self.tracking_file.close()
 
     rclpy.init()

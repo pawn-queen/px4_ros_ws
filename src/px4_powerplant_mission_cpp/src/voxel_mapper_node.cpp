@@ -2,6 +2,7 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/depth_sampling.hpp"
 #include "px4_powerplant_mission_cpp/ros_support.hpp"
+#include "px4_powerplant_mission_cpp/surface_filter.hpp"
 #include <deque>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -28,7 +29,7 @@ public:
     grid_.miss = d("miss_log_odds");
     grid_.occupied_threshold = d("occupied_log_odds_threshold");
     grid_.free_threshold = d("free_log_odds_threshold");
-    if (grid_.resolution <= 0 || d("publish_rate_hz") <= 0 ||
+    if (!std::isfinite(grid_.resolution) || grid_.resolution <= 0 || d("publish_rate_hz") <= 0 ||
         i("depth_stride_px") <= 0 || i("max_publish_points") < 0)
       throw std::invalid_argument(
           "invalid mapping resolution, rate, stride or publication limit");
@@ -42,6 +43,37 @@ public:
         !std::isfinite(d("depth_min_valid_fraction")) ||
         d("depth_min_valid_fraction") < 0 || d("depth_min_valid_fraction") > 1)
       throw std::invalid_argument("invalid adaptive depth sampling limits");
+    if (b("ground_filter_enabled"))
+      grid_.ground_filter = GroundFilter(d("ground_plane_z_m"),
+                                         d("ground_clearance_m"), grid_.resolution);
+    grid_.evidence.enabled = b("surface_filter_enabled");
+    grid_.evidence.temporal_confirmation = b("occupancy_temporal_filter_enabled");
+    grid_.evidence.half_life_s = d("occupancy_evidence_half_life_s");
+    grid_.evidence.confirmation_log_odds = d("occupancy_confirmation_log_odds");
+    grid_.evidence.ambiguous_weight = d("occupancy_ambiguous_hit_weight");
+    grid_.evidence.isolated_weight = d("occupancy_isolated_hit_weight");
+    if (grid_.evidence.enabled) {
+      grid_.evidence.validate();
+      surface_.min_radius_m = d("surface_min_radius_m");
+      surface_.max_radius_m = d("surface_max_radius_m");
+      surface_.radius_multiplier = d("surface_radius_multiplier");
+      surface_.min_span_m = d("surface_min_span_m");
+      surface_.cloud_angle_step_rad = d("surface_cloud_angle_step_rad");
+      const auto max_points = get_parameter("surface_cloud_max_points").as_int();
+      if (max_points < 1 || !std::isfinite(d("cloud_fusion_rate_hz")) ||
+          d("cloud_fusion_rate_hz") < 0)
+        throw std::invalid_argument("invalid point cloud fusion budget");
+      surface_.cloud_max_points = size_t(max_points);
+      validate_surface_filter_config(surface_);
+    }
+    const auto cloud_origin = get_parameter("pointcloud_sensor_origin_flu").as_double_array();
+    if (!cloud_origin.empty()) {
+      if (cloud_origin.size() != 3 || s("pointcloud_frame") != s("base_frame"))
+        throw std::invalid_argument("point cloud origin requires three base-frame coordinates");
+      cloud_origin_flu_ = Vec3(cloud_origin[0], cloud_origin[1], cloud_origin[2]);
+      if (!cloud_origin_flu_->allFinite())
+        throw std::invalid_argument("invalid point cloud origin");
+    }
     gate_ = !b("startup_gate_enabled");
     occupied_pub_ =
         create_publisher<Cloud>(s("occupied_voxels_topic"), reliable_qos());
@@ -104,6 +136,12 @@ private:
     int64_t first, last, received, received_steady;
   };
   VoxelGrid grid_;
+  SurfaceFilterConfig surface_;
+  std::optional<Vec3> cloud_origin_flu_;
+  JsonValue depth_fusion_, lidar_fusion_, cloud_fusion_;
+  std::deque<JsonValue> fusion_samples_;
+  int64_t queue_overflow_count_ = 0;
+  double last_publish_ms_ = 0.;
   PoseHistory history_;
   std::deque<Info::ConstSharedPtr> infos_;
   std::deque<Pending> pending_;
@@ -138,7 +176,11 @@ private:
     grid_.clear();
     depth_count_ = lidar_count_ = depth_stamp_ = lidar_stamp_ = 0;
     camera_intrinsics_ = depth_last_observation_ = JsonValue();
+    depth_fusion_ = lidar_fusion_ = cloud_fusion_ = JsonValue();
     depth_observations_.clear();
+    fusion_samples_.clear();
+    queue_overflow_count_ = 0;
+    last_publish_ms_ = 0.;
   }
   bool enabled() {
     if (gate_)
@@ -325,6 +367,8 @@ private:
     } else if constexpr (std::is_same_v<T, Scan::ConstSharedPtr>) {
       previous = &scan_selected_;
       rate = d("lidar_fusion_rate_hz");
+    } else if (grid_.evidence.enabled) {
+      rate = d("cloud_fusion_rate_hz");
     }
     if (*previous &&
         (first <= **previous ||
@@ -341,6 +385,7 @@ private:
     if (pending_.size() > 32) {
       pending_.pop_front();
       ++rejected_sensor_;
+      ++queue_overflow_count_;
     }
     drain();
   }
@@ -418,7 +463,48 @@ private:
     }
     pending_ = std::move(waiting);
   }
+  VoxelFusionResult fuse(const Path &origins, const Path &points,
+                         const std::vector<SurfaceClass> &classes, int64_t stamp,
+                         MappingSource source, std::optional<Vec3> view_origin,
+                         int64_t started, double sampling_ms, double geometry_ms,
+                         JsonValue &diagnostics) {
+    const int64_t fusion_started = steady_ns();
+    const auto result = grid_.fuse_frame(origins, points, classes, stamp, source, view_origin);
+    const double fusion_ms = (steady_ns() - fusion_started) * 1e-6;
+    size_t strong = 0, isolated = 0, ambiguous = 0;
+    for (size_t j = 0; j < classes.size(); ++j) {
+      if (!grid_.ground_filter.accepts_endpoint(points[j].z()))
+        continue;
+      const auto kind = classes[j];
+      strong += kind == SurfaceClass::strong;
+      isolated += kind == SurfaceClass::isolated;
+      ambiguous += kind == SurfaceClass::ambiguous;
+    }
+    diagnostics = object();
+    diagnostics["source"] = source == MappingSource::depth ? "depth" :
+                            (source == MappingSource::lidar ? "lidar" : "cloud");
+    diagnostics["sample_stamp_ns"] = integer(stamp);
+    diagnostics["strong_returns"] = integer(strong);
+    diagnostics["ambiguous_returns"] = integer(ambiguous);
+    diagnostics["isolated_returns"] = integer(isolated);
+    diagnostics["ground_returns"] = integer(result.ground_returns);
+    diagnostics["occupied_hits"] = integer(result.occupied_hits);
+    diagnostics["tentative_hits"] = integer(result.tentative_hits);
+    diagnostics["candidate_limit_drops"] = integer(result.candidate_limit_drops);
+    diagnostics["free_cells"] = integer(result.free_cells);
+    diagnostics["reliable_hits"] = integer(result.reliable_hits);
+    diagnostics["reliable_free_cells"] = integer(result.reliable_free_cells);
+    diagnostics["sampling_ms"] = sampling_ms;
+    diagnostics["geometry_ms"] = geometry_ms;
+    diagnostics["ray_fusion_ms"] = fusion_ms;
+    diagnostics["processing_ms"] = (steady_ns() - started) * 1e-6;
+    fusion_samples_.push_back(diagnostics);
+    if (fusion_samples_.size() > 32)
+      fusion_samples_.pop_front();
+    return result;
+  }
   size_t insert_depth(const Image &msg, const StampedPose &pose) {
+    const int64_t started = steady_ns();
     auto depth = depth_image(msg);
     auto info = matching_info(msg);
     if (!info)
@@ -441,31 +527,51 @@ private:
     sampling.min_range = d("min_depth_range_m");
     sampling.max_range = d("max_depth_range_m");
     const auto selected = sample_depth(depth, fx, fy, sampling);
+    const double sampling_ms = (steady_ns() - started) * 1e-6;
     Path points;
     points.reserve(selected.pixels.size());
+    std::vector<SurfaceClass> classes;
+    classes.reserve(selected.pixels.size());
     std::set<int> yaw_sectors;
     constexpr int coverage_sector_count = 72;
-    auto translation = v("camera_translation_flu");
-    const auto mounting = mount_rotation(v("camera_rotation_rpy_rad"));
+    const Vec3 origin = pose.position + pose.orientation * v("camera_translation_flu");
+    const auto rotation = pose.orientation * mount_rotation(v("camera_rotation_rpy_rad"));
+    const bool ray_clear = b("ray_clear_enabled");
+    std::optional<DepthSurfaceFilter> filter;
     for (const auto &pixel : selected.pixels) {
       double z = pixel.depth;
       Vec3 body(z, -(pixel.x - cx) * z / fx, -(pixel.y - cy) * z / fy);
-      const Vec3 direction = pose.orientation * mounting * body;
-      points.push_back(pose.position + direction + pose.orientation * translation);
-      if (direction.head<2>().norm() > 1e-9) {
+      points.push_back(origin + rotation * body);
+    }
+    const int64_t geometry_started = steady_ns();
+    if (grid_.evidence.enabled)
+      filter.emplace(depth, fx, fy, cx, cy, sampling.min_range, sampling.max_range, surface_);
+    for (size_t j = 0; j < points.size(); ++j) {
+      const bool above_ground = grid_.ground_filter.accepts_endpoint(points[j].z());
+      classes.push_back(filter && above_ground ? filter->classify(selected.pixels[j])
+                                               : SurfaceClass::strong);
+    }
+    const double geometry_ms = (steady_ns() - geometry_started) * 1e-6;
+    for (size_t j = 0; j < points.size(); ++j) {
+      const Vec3 &endpoint = points[j];
+      const Vec3 direction = endpoint - origin;
+      const bool above_ground = grid_.ground_filter.accepts_endpoint(endpoint.z());
+      bool qualifies = above_ground && classes[j] == SurfaceClass::strong;
+      if (!above_ground && ray_clear) {
+        Vec3 clipped_origin = origin, clipped_endpoint = endpoint;
+        qualifies = grid_.ground_filter.clip_ray(clipped_origin, clipped_endpoint);
+      }
+      if (qualifies && direction.head<2>().squaredNorm() > 1e-18) {
         const double angle = wrap_pi(std::atan2(direction.y(), direction.x()));
         yaw_sectors.insert(std::clamp(
             int(std::floor((angle + pi) / (2 * pi) * coverage_sector_count)),
             0, coverage_sector_count - 1));
       }
     }
-    const size_t inserted = b("ray_clear_enabled")
-               ? grid_.insert_rays(
-                     Path(points.size(),
-                          pose.position + pose.orientation * translation),
-                     points)
-               : grid_.insert_points(points);
-    if (!inserted)
+    const auto fusion = fuse(ray_clear ? Path{origin} : Path{}, points, classes,
+                             stamp_ns(msg.header.stamp), MappingSource::depth, origin,
+                             started, sampling_ms, geometry_ms, depth_fusion_);
+    if (!fusion.usable())
       return 0;
     // Bounds use pixel edges and the measured principal point. Asymmetric
     // crops/calibrations must not silently become a centred nominal FOV.
@@ -520,10 +626,27 @@ private:
     depth_observations_.push_back(std::move(observation));
     if (depth_observations_.size() > 32)
       depth_observations_.pop_front();
-    return inserted;
+    return fusion.reliable_hits + fusion.reliable_free_cells;
   }
   size_t insert_scan(const Scan &msg, int64_t stamp) {
+    const int64_t started = steady_ns();
+    if (!std::isfinite(msg.angle_min) || !std::isfinite(msg.angle_increment) ||
+        !std::isfinite(msg.range_min) || !std::isfinite(msg.range_max) ||
+        msg.range_min < 0 || msg.range_max <= msg.range_min)
+      throw std::invalid_argument("invalid laser scan geometry");
+    const bool ray_clear = b("ray_clear_enabled");
     Path points, origins;
+    points.reserve(msg.ranges.size());
+    if (ray_clear)
+      origins.reserve(msg.ranges.size());
+    std::vector<SurfaceClass> classes;
+    classes.reserve(msg.ranges.size());
+    const int64_t geometry_started = steady_ns();
+    const auto labels = grid_.evidence.enabled
+                            ? classify_scan_surface(msg.ranges, msg.angle_increment,
+                                                    msg.range_min, msg.range_max, surface_)
+                            : std::vector<SurfaceClass>{};
+    const double geometry_ms = (steady_ns() - geometry_started) * 1e-6;
     int64_t increment = std::nearbyint(msg.time_increment * 1e9);
     auto translation = v("lidar_translation_flu");
     const auto mounting = mount_rotation(v("lidar_rotation_rpy_rad"));
@@ -535,39 +658,73 @@ private:
       if (!pose)
         return 0;
       double angle = msg.angle_min + j * double(msg.angle_increment);
-      origins.push_back(pose->position + pose->orientation * translation);
+      if (ray_clear)
+        origins.push_back(pose->position + pose->orientation * translation);
       points.push_back(pose->position +
                        pose->orientation *
                            (mounting * Vec3(r * std::cos(angle), r * std::sin(angle), 0) +
                             translation));
+      classes.push_back(labels.empty() ? SurfaceClass::strong : labels[j]);
     }
-    return b("ray_clear_enabled") ? grid_.insert_rays(origins, points)
-                                  : grid_.insert_points(points);
+    const auto first_pose = history_.at(stamp);
+    std::optional<Vec3> view_origin;
+    if (first_pose)
+      view_origin = first_pose->position + first_pose->orientation * translation;
+    const auto fusion = fuse(origins, points, classes, stamp, MappingSource::lidar,
+                             view_origin, started, 0., geometry_ms, lidar_fusion_);
+    return fusion.reliable_hits + fusion.reliable_free_cells;
   }
   void insert_cloud(const Cloud &msg, const StampedPose &pose) {
+    const int64_t started = steady_ns();
     auto frame = msg.header.frame_id.empty() ? s("pointcloud_frame")
                                              : msg.header.frame_id;
     if (frame != s("pointcloud_frame") ||
         (frame != s("map_frame") && frame != s("base_frame")))
       return;
-    Path points;
-    for (const auto &p : read_cloud(msg, false)) {
+    const bool filter = grid_.evidence.enabled;
+    const size_t budget = filter ? surface_.cloud_max_points
+                                 : std::numeric_limits<size_t>::max();
+    const auto samples = read_cloud(msg, false, budget);
+    const double sampling_ms = (steady_ns() - started) * 1e-6;
+    const bool in_map = frame == s("map_frame");
+    std::optional<Vec3> view_origin;
+    if (!in_map && cloud_origin_flu_)
+      view_origin = pose.position + pose.orientation * *cloud_origin_flu_;
+    Path points, relative;
+    points.reserve(samples.size());
+    if (filter)
+      relative.reserve(samples.size());
+    for (const auto &p : samples) {
       Vec3 v(p[0], p[1], p[2]);
       if (!v.allFinite())
         continue;
-      points.push_back(frame == s("map_frame")
-                           ? v
-                           : Vec3(pose.position + pose.orientation * v));
+      points.push_back(in_map ? v : Vec3(pose.position + pose.orientation * v));
+      if (filter)
+        relative.push_back(view_origin ? Vec3(v - *cloud_origin_flu_) : v);
     }
-    grid_.insert_points(points);
+    const int64_t geometry_started = steady_ns();
+    const auto classes = filter ? classify_cloud_surface(relative, surface_, view_origin.has_value())
+                                : std::vector<SurfaceClass>(points.size(), SurfaceClass::strong);
+    const double geometry_ms = (steady_ns() - geometry_started) * 1e-6;
+    const bool ray_clear = view_origin.has_value() && b("ray_clear_enabled");
+    if (!filter && !std::isfinite(grid_.ground_filter.cutoff_z()) && !ray_clear) {
+      grid_.insert_points(points);
+      return;
+    }
+    fuse(ray_clear ? Path{*view_origin} : Path{}, points, classes,
+         stamp_ns(msg.header.stamp), MappingSource::cloud, view_origin,
+         started, sampling_ms, geometry_ms, cloud_fusion_);
+    cloud_fusion_["budget_limited"] = uint64_t(msg.width) * msg.height > budget;
   }
   void publish_map() {
+    const int64_t started = steady_ns();
     check_clock();
     std_msgs::msg::Header h;
     h.stamp = now();
     h.frame_id = s("map_frame");
     const std::string health_reason = localization_reason();
     bool active = health_reason.empty() && enabled();
+    grid_.expire_candidates(stamp_ns(h.stamp));
     auto snapshot = grid_.snapshot(size_t(i("max_publish_points")));
     Cloud observed = cloud_message(h, snapshot.points);
     if (active) {
@@ -616,6 +773,24 @@ private:
     status["observed_cloud_fingerprint"] = cloud_fingerprint(observed);
     status["camera_intrinsics"] = camera_intrinsics_;
     status["depth_last_observation"] = depth_last_observation_;
+    const double first_layer = grid_.ground_filter.first_layer_z();
+    status["ground_filter_enabled"] = std::isfinite(first_layer);
+    status["ground_cutoff_z_m"] =
+        std::isfinite(first_layer) ? number(grid_.ground_filter.cutoff_z()) : JsonValue();
+    status["ground_first_voxel_layer_z_m"] =
+        std::isfinite(first_layer) ? number(first_layer) : JsonValue();
+    status["surface_filter_enabled"] = grid_.evidence.enabled;
+    status["occupancy_temporal_filter_enabled"] =
+        grid_.evidence.enabled && grid_.evidence.temporal_confirmation;
+    status["tentative_voxel_count"] = integer(grid_.candidate_count());
+    status["last_depth_fusion"] = depth_fusion_;
+    status["last_lidar_fusion"] = lidar_fusion_;
+    status["last_cloud_fusion"] = cloud_fusion_;
+    status["recent_fusion_samples"] = array();
+    for (const auto &sample : fusion_samples_)
+      status["recent_fusion_samples"].append(sample);
+    status["mapper_queue_overflow_count"] = integer(queue_overflow_count_);
+    status["previous_map_publish_ms"] = last_publish_ms_;
     status["depth_observations"] = array();
     for (const auto &observation : depth_observations_)
       status["depth_observations"].append(observation);
@@ -641,6 +816,7 @@ private:
     status["depth_last_sample_stamp_ns"] = integer(depth_stamp_);
     status["lidar_last_sample_stamp_ns"] = integer(lidar_stamp_);
     publish_json(status_pub_, status);
+    last_publish_ms_ = (steady_ns() - started) * 1e-6;
   }
   std::optional<Grid2D> projection_grid() const {
     double low = d("grid_z_min_m"), high = d("grid_z_max_m");

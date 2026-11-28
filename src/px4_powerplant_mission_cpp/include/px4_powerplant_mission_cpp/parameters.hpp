@@ -34,6 +34,21 @@ inline void declare_voxel_mapper_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("miss_log_odds", -0.4);
   n.declare_parameter<double>("occupied_log_odds_threshold", 0.0);
   n.declare_parameter<double>("free_log_odds_threshold", -0.2);
+  n.declare_parameter<bool>("ground_filter_enabled", false);
+  n.declare_parameter<double>("ground_plane_z_m", 0.0);
+  n.declare_parameter<double>("ground_clearance_m", 0.08);
+  n.declare_parameter<bool>("surface_filter_enabled", false);
+  n.declare_parameter<bool>("occupancy_temporal_filter_enabled", true);
+  n.declare_parameter<double>("surface_min_radius_m", 0.06);
+  n.declare_parameter<double>("surface_max_radius_m", 2.0);
+  n.declare_parameter<double>("surface_radius_multiplier", 2.8);
+  n.declare_parameter<double>("surface_min_span_m", 0.04);
+  n.declare_parameter<double>("surface_cloud_angle_step_rad", 0.017453292519943295);
+  n.declare_parameter<int64_t>("surface_cloud_max_points", 12000);
+  n.declare_parameter<double>("occupancy_evidence_half_life_s", 1.0);
+  n.declare_parameter<double>("occupancy_confirmation_log_odds", 1.35);
+  n.declare_parameter<double>("occupancy_ambiguous_hit_weight", 0.65);
+  n.declare_parameter<double>("occupancy_isolated_hit_weight", 0.35);
   n.declare_parameter<bool>("ray_clear_enabled", true);
   n.declare_parameter<double>("publish_rate_hz", 2.0);
   n.declare_parameter<int64_t>("depth_stride_px", 8);
@@ -45,6 +60,7 @@ inline void declare_voxel_mapper_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("depth_min_valid_fraction", 0.05);
   n.declare_parameter<double>("depth_fusion_rate_hz", 3.0);
   n.declare_parameter<double>("lidar_fusion_rate_hz", 3.0);
+  n.declare_parameter<double>("cloud_fusion_rate_hz", 3.0);
   n.declare_parameter<double>("max_depth_range_m", 18.0);
   n.declare_parameter<double>("min_depth_range_m", 0.25);
   n.declare_parameter<double>("camera_fx", 430.0);
@@ -60,6 +76,8 @@ inline void declare_voxel_mapper_parameters(rclcpp::Node &n) {
   n.declare_parameter<std::vector<double>>("lidar_translation_flu",
                                            {0.0, 0.0, 0.0});
   n.declare_parameter<std::string>("pointcloud_frame", "base_link");
+  n.declare_parameter<std::vector<double>>("pointcloud_sensor_origin_flu",
+                                           std::vector<double>{});
   n.declare_parameter<int64_t>("max_publish_points", 60000);
   n.declare_parameter<double>("grid_z_min_m", 0.3);
   n.declare_parameter<double>("grid_z_max_m", 6.0);

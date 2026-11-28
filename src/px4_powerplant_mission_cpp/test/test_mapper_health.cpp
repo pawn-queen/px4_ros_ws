@@ -163,6 +163,65 @@ struct MapperTestAccess {
     EXPECT_TRUE(n.camera_intrinsics_["camera_info_valid"].asBool());
     EXPECT_DOUBLE_EQ(n.camera_intrinsics_["fx"].asDouble(), 100.);
   }
+  static void ground_and_isolated_depth_returns() {
+    VoxelMapperNode n;
+    n.grid_.ground_filter = GroundFilter(0., .1, n.grid_.resolution);
+    n.grid_.evidence.enabled = true;
+    const int64_t stamp = n.ns();
+    Image image;
+    image.header.stamp = rclcpp::Time(stamp);
+    image.header.frame_id = "camera_optical";
+    image.width = image.height = 1;
+    image.encoding = "32FC1";
+    image.step = 4;
+    image.data = {0, 0, 0, 64};  // Float32 depth of 2 m.
+    auto info = std::make_shared<Info>();
+    info->header = image.header;
+    info->width = info->height = 1;
+    info->k = {100., 0., 0., 0., 100., 0., 0., 0., 1.};
+    n.infos_.push_back(info);
+
+    const Quat downward(Eigen::AngleAxisd(pi / 2, Vec3::UnitY()));
+    ASSERT_GT(n.insert_depth(image, {stamp, {0, 0, 2}, downward}), 0u);
+    EXPECT_EQ(n.depth_fusion_["ground_returns"].asInt(), 1);
+    const auto ground = n.grid_.snapshot(1024);
+    EXPECT_GT(ground.free, 0u);
+    EXPECT_EQ(ground.occupied, 0u);
+    for (const auto &point : ground.points)
+      EXPECT_GE(point[2], .125f);
+
+    n.clear();
+    EXPECT_EQ(n.insert_depth(image, {stamp, {0, 0, 2}, Quat::Identity()}), 0u);
+    EXPECT_EQ(n.depth_fusion_["isolated_returns"].asInt(), 1);
+    EXPECT_EQ(n.grid_.candidate_count(), 1u);
+    EXPECT_EQ(n.grid_.snapshot(1024).occupied, 0u);
+    EXPECT_TRUE(n.depth_last_observation_["valid_yaw_sectors"].empty());
+    EXPECT_GT(n.grid_.snapshot(1024).uncertain, 0u);
+  }
+
+  static void ground_filter_applies_to_lidar_and_cloud() {
+    VoxelMapperNode n;
+    n.grid_.ground_filter = GroundFilter(0., .1, n.grid_.resolution);
+    const int64_t stamp = n.ns();
+    const StampedPose pose{stamp, Vec3(0, 0, .1), Quat::Identity()};
+    n.history_.add(pose);
+    Scan scan;
+    scan.range_min = .25;
+    scan.range_max = 10.;
+    scan.angle_increment = .1;
+    scan.ranges = {1., 1., 1.};
+    EXPECT_EQ(n.insert_scan(scan, stamp), 0u);
+    EXPECT_EQ(n.lidar_fusion_["ground_returns"].asInt(), 3);
+    EXPECT_EQ(n.grid_.snapshot(1024).observed, 0u);
+
+    std_msgs::msg::Header header;
+    header.stamp = rclcpp::Time(stamp);
+    header.frame_id = "base_link";
+    n.insert_cloud(cloud_message(header, {{1.f, 0.f, 0.f, 1.f},
+                                          {2.f, 0.f, 1.f, 1.f}}, false), pose);
+    EXPECT_EQ(n.cloud_fusion_["ground_returns"].asInt(), 1);
+    EXPECT_EQ(n.grid_.snapshot(1024).occupied, 1u);
+  }
 };
 TEST(MapperHealth, DuplicateAndDelayedPoseDoNotResetOrRefreshMap) {
   MapperTestAccess::duplicate_and_old_pose();
@@ -181,5 +240,11 @@ TEST(MapperHealth, DepthBeforeCameraInfoWaitsWithoutFusingNominalIntrinsics) {
 }
 TEST(MapperHealth, ProjectionIncludesAircraftAndLowScanBandOutsideTaskCrop) {
   MapperTestAccess::projection_follows_aircraft_outside_local_crop();
+}
+TEST(MapperHealth, GroundDepthRetainsFreePrefixAndIsolatedDepthDoesNotCountForCoverage) {
+  MapperTestAccess::ground_and_isolated_depth_returns();
+}
+TEST(MapperHealth, GroundCutoffAppliesToLaserAndCloudInMapCoordinates) {
+  MapperTestAccess::ground_filter_applies_to_lidar_and_cloud();
 }
 } // namespace powerplant
