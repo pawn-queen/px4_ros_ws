@@ -171,6 +171,8 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_attitude_scan_kd_z", 1.4);
   n.declare_parameter<double>("motion_attitude_scan_hover_thrust", .5);
   n.declare_parameter<double>("motion_attitude_scan_max_tilt_rad", 1.0471975511965976);
+  n.declare_parameter<double>("motion_attitude_scan_dwell_s", 1.5);
+  n.declare_parameter<double>("motion_attitude_scan_step_deg", 10.0);
   n.declare_parameter<double>("initial_scan_move_length_m", .3);
   n.declare_parameter<double>("initial_scan_move_wait_s", 4.);
   n.declare_parameter<bool>("explore_topology_enabled", true);

@@ -341,6 +341,8 @@ private:
   bool airborne_admission_enabled() const;
   void note_airborne_blockage();
   bool begin_initial_scan_descent();
+  bool begin_attitude_scan_sweep();
+  bool update_attitude_scan_sweep();
   bool begin_airborne_observation(PlanResult &);
   bool begin_airborne_approach(const PlanResult &);
   bool admission_evidence_still_valid(int64_t, const std::optional<MotionSafetyBox> &) const;
@@ -408,6 +410,11 @@ private:
       attitude_setpoint_pub_;
   bool attitude_scan_active_ = false;
   AttitudeOffset attitude_offset_;
+  std::vector<AttitudeOffset> attitude_scan_offsets_;
+  size_t attitude_scan_index_ = 0;
+  int64_t attitude_scan_segment_started_ = 0;
+  bool attitude_scan_sweep_ = false;
+  bool attitude_scan_done_ = false;
   AttitudeControllerConfig attitude_controller_config_;
   rclcpp::Publisher<Command>::SharedPtr command_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_, event_pub_;

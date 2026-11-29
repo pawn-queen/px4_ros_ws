@@ -1358,6 +1358,8 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // The certified descent changes the hold but not the map/coverage state.
   // Re-enter the scan at the new hold so the targeted poses and their
   // certificates see a coverage state equivalent to the C baseline.
+  if (update_attitude_scan_sweep())
+    return true;
   if (initial_scan_rescan_target_) {
     const auto hold = motion_->report();
     if (!hold.valid || !hold.stopped ||
@@ -1437,6 +1439,8 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     if (coverage_ok && begin_initial_scan_descent())
       return true;
     if (context && begin_airborne_observation(*result))
+      return true;
+    if (coverage_ok && begin_attitude_scan_sweep())
       return true;
     if (!coverage_ok)
       return false;
@@ -1637,6 +1641,51 @@ bool OffboardMissionNode::begin_initial_scan_descent() {
   update_motion_input(lower, hold.sample.yaw_rad, true, "certified initial-scan descent");
   initial_scan_rescan_target_ = lower;
   scan_wait_ = "certified initial-scan descent";
+  return true;
+}
+
+bool OffboardMissionNode::begin_attitude_scan_sweep() {
+  if (attitude_scan_sweep_ || attitude_scan_done_ ||
+      !b("motion_attitude_scan_enabled"))
+    return false;
+  const double step = d("motion_attitude_scan_step_deg") * pi / 180.;
+  attitude_scan_offsets_ = {{step, 0.}, {-step, 0.}, {0., step}, {0., -step}};
+  attitude_scan_index_ = 0;
+  attitude_scan_segment_started_ = 0;
+  attitude_scan_sweep_ = true;
+  event("attitude_scan_sweep_started");
+  return true;
+}
+
+bool OffboardMissionNode::update_attitude_scan_sweep() {
+  if (!attitude_scan_sweep_)
+    return false;
+  auto fields = object();
+  fields["index"] = integer(attitude_scan_index_);
+  if (!attitude_scan_segment_started_) {
+    attitude_offset_ = attitude_scan_offsets_[attitude_scan_index_];
+    attitude_scan_segment_started_ = ns();
+    fields["roll_rad"] = number(attitude_offset_.roll_rad, 6);
+    fields["pitch_rad"] = number(attitude_offset_.pitch_rad, 6);
+    event("attitude_scan_segment_started", fields);
+    return true;
+  }
+  if (age(attitude_scan_segment_started_) < d("motion_attitude_scan_dwell_s"))
+    return true;
+  ++attitude_scan_index_;
+  if (attitude_scan_index_ < attitude_scan_offsets_.size()) {
+    attitude_offset_ = attitude_scan_offsets_[attitude_scan_index_];
+    attitude_scan_segment_started_ = ns();
+    fields["roll_rad"] = number(attitude_offset_.roll_rad, 6);
+    fields["pitch_rad"] = number(attitude_offset_.pitch_rad, 6);
+    event("attitude_scan_segment_started", fields);
+    return true;
+  }
+  attitude_offset_ = {};
+  attitude_scan_sweep_ = false;
+  attitude_scan_done_ = true;
+  event("attitude_scan_sweep_finished");
+  explore_plan_stamp_ = 0;
   return true;
 }
 
