@@ -602,6 +602,8 @@ private:
     observation["position_enu_m"] = vector_json(pose.position, 6);
     observation["yaw_enu_rad"] = yaw(pose.orientation);
     observation["tilt_rad"] = tilt(pose.orientation);
+    const Vec3 forward = pose.orientation * Vec3::UnitX();
+    observation["pitch_rad"] = std::atan2(forward.z(), forward.head<2>().norm());
     observation["valid_pixel_fraction"] = selected.valid_fraction;
     observation["sampled_pixel_count"] = integer(selected.pixels.size());
     observation["candidate_ray_count"] = integer(selected.candidate_rays);

@@ -132,6 +132,21 @@ struct P1MissionTestAccess {
     blocked.update_scan();
     EXPECT_EQ(blocked.phase_, Phase::Scan);
   }
+  static void targeted_scan_requires_first_leg_preflight() {
+    OffboardMissionNode n;
+    prepare(n);
+    n.set_parameter(rclcpp::Parameter("motion_envelope_admission_enabled", true));
+    n.enter_scan(*n.position_);
+    sensors(n);
+    observe_all(n);
+    ASSERT_GE(n.scan_coverage_.fraction(), .9);
+    ASSERT_TRUE(n.scan_first_segment_ready());
+    EXPECT_TRUE(n.update_scan());
+    EXPECT_EQ(n.phase_, Phase::Scan);
+    EXPECT_TRUE(n.waypoints_.empty());
+    EXPECT_FALSE(n.initial_scan_handoff_);
+    EXPECT_EQ(n.scan_moves_, 0);
+  }
   static void replay_invalid_observation() {
     OffboardMissionNode n;
     prepare(n);
@@ -591,6 +606,9 @@ TEST(P2MissionPlanning, RejectedReturnMotionRetainsReasonAndAllowsNewDecision) {
 }
 TEST(P1Mission, CoverageAndKnownFreeSegmentReplaceStepCountCompletion) {
   P1MissionTestAccess::scan_completion();
+}
+TEST(P1Mission, TargetedInitialScanRequiresExactDeparturePreflight) {
+  P1MissionTestAccess::targeted_scan_requires_first_leg_preflight();
 }
 TEST(P1Mission, ReplayedInvalidAndOldFramesDoNotFillCoverage) {
   P1MissionTestAccess::replay_invalid_observation();

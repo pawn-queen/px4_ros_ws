@@ -113,6 +113,8 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_tracking_position_tolerance_m", .2);
   n.declare_parameter<double>("motion_tracking_velocity_tolerance_mps", .25);
   n.declare_parameter<bool>("motion_tracking_soft_guard_enabled", false);
+  n.declare_parameter<bool>("motion_envelope_admission_enabled", false);
+  n.declare_parameter<bool>("motion_targeted_initial_scan_enabled", true);
   n.declare_parameter<double>("motion_tracking_soft_trigger_ratio", .60);
   n.declare_parameter<double>("motion_tracking_soft_recover_ratio", .35);
   n.declare_parameter<double>("motion_tracking_recovery_wait_s", 3.);
@@ -124,6 +126,10 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_body_radius_m", .35);
   n.declare_parameter<double>("motion_body_z_min_m", 0.);
   n.declare_parameter<double>("motion_body_z_max_m", .5);
+  // Airborne/attitude planning envelope; takeoff/ground keeps motion_body_*.
+  n.declare_parameter<double>("motion_airborne_body_radius_m", .489);
+  n.declare_parameter<double>("motion_airborne_body_z_min_m", -.184);
+  n.declare_parameter<double>("motion_airborne_body_z_max_m", .489);
   n.declare_parameter<int64_t>("motion_max_check_voxels", 20000);
   n.declare_parameter<double>("motion_max_velocity_variance_m2ps2", 1.);
   n.declare_parameter<double>("motion_yaw_rate_radps", .2);
@@ -157,6 +163,7 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_landing_reserve_s", 10.);
   n.declare_parameter<double>("offboard_warmup_min_s", 2.);
   n.declare_parameter<int64_t>("initial_scan_max_moves", 4);
+  n.declare_parameter<double>("initial_scan_descent_m", .5);
   n.declare_parameter<double>("initial_scan_move_length_m", .3);
   n.declare_parameter<double>("initial_scan_move_wait_s", 4.);
   n.declare_parameter<bool>("explore_topology_enabled", true);

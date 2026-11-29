@@ -28,6 +28,11 @@ struct MotionRuntimeInput {
   uint64_t generation = 0;
   uint64_t session = 0;
   double settle_dwell_s = .3;
+  double minimum_short_leg_m = 0.;
+  // A preselected strict-airborne leg must keep this timing, target and yaw.
+  std::optional<double> admission_duration_scale;
+  // Prepare the exact leg while continuing to publish the certified HOLD.
+  bool admission_preflight = false;
   // Zero means no count limit; each individual recovery still has a deadline.
   uint32_t max_tracking_recovery_attempts = 0;
   std::string reason;

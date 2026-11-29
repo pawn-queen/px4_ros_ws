@@ -1,4 +1,5 @@
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
+#include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 
 namespace powerplant {
@@ -55,6 +56,7 @@ bool same_limits(const MotionLimits &a, const MotionLimits &b) {
   SAME_LIMIT(tracking_guard.recovery_min_samples);
   SAME_LIMIT(rounded_envelope);
   SAME_LIMIT(reference_governor);
+  SAME_LIMIT(robust_airborne_admission);
   SAME_LIMIT(reference_duration_scale);
   SAME_LIMIT(policy_id);
   SAME_LIMIT(policy_revision);
@@ -82,6 +84,26 @@ bool same_domain(const MotionSafetyDomain &a, const MotionSafetyDomain &b) {
          same_motion_authorization(a,b);
 }
 
+bool same_admission_intent(const MotionRuntimeInput &a,
+                           const MotionRuntimeInput &b) {
+  return a.admission_preflight == b.admission_preflight &&
+      a.admission_duration_scale == b.admission_duration_scale &&
+      (!a.admission_duration_scale ||
+       ((a.target.array() == b.target.array()).all() && a.target_yaw == b.target_yaw));
+}
+
+bool plan_matches_admission_intent(const MotionPlan &plan,
+                                   const MotionRuntimeInput &input) {
+  if (plan.route.size() != 2 || plan.legs.size() != 1)
+    return false;
+  const auto &leg = plan.legs.front();
+  return plan.reference_duration_scale == *input.admission_duration_scale &&
+      (plan.route.back() - input.target).norm() <= 1e-9 &&
+      (leg.goal - input.target).norm() <= 1e-9 &&
+      std::abs(wrap_pi(plan.goal_yaw_rad - input.target_yaw)) <= 1e-9 &&
+      std::abs(wrap_pi(leg.initial_yaw_rad + leg.yaw_delta_rad - input.target_yaw)) <= 1e-9;
+}
+
 bool publication_context_matches(const MotionRuntimeInput &source,
                                   const MotionRuntimeInput &latest) {
   if (&source == &latest)
@@ -95,6 +117,8 @@ bool publication_context_matches(const MotionRuntimeInput &source,
         source.state.sample_stamp_ns == latest.state.sample_stamp_ns;
   const bool same_context = latest.enabled && latest.session == source.session &&
       latest.generation == source.generation && latest.permit == source.permit &&
+      latest.minimum_short_leg_m == source.minimum_short_leg_m &&
+      same_admission_intent(source, latest) &&
       latest.request_strict_promotion == source.request_strict_promotion &&
       latest.max_tracking_recovery_attempts == source.max_tracking_recovery_attempts &&
       latest.state.epoch == source.state.epoch &&
@@ -117,7 +141,7 @@ bool publication_context_matches(const MotionRuntimeInput &source,
 
 MotionRuntime::MotionRuntime(Clock clock, Publish publish, Prepare prepare, Land land)
     : clock_(std::move(clock)), publish_(std::move(publish)),
-      prepare_(prepare ? std::move(prepare) : Prepare(build_motion_plan)),
+      prepare_(prepare ? std::move(prepare) : Prepare(build_motion_plan_nominal)),
       land_(std::move(land)),
       thread_([this] { run(); }), work_thread_([this] { work_loop(); }) {}
 
@@ -160,12 +184,18 @@ void MotionRuntime::input(MotionRuntimeInput value) {
       } else if (value.domain.authorization_revision<promotion.target_revision) {
         value.domain.certificate_kind=MotionCertificateKind::None;
       }
-      if (promotion.target_limits && !same_limits(value.limits, *promotion.target_limits))
+      auto incoming_limits = value.limits;
+      if (promotion.target_limits)
+        incoming_limits.robust_airborne_admission = promotion.target_limits->robust_airborne_admission;
+      if (promotion.target_limits && !same_limits(incoming_limits, *promotion.target_limits))
         value.domain.certificate_kind=MotionCertificateKind::None;
     }
     auto input = std::make_shared<const MotionRuntimeInput>(std::move(value));
     previous = std::move(input_);
     input_ = std::move(input);
+    if (report_.admission_prepared_generation &&
+        (!previous || !publication_context_matches(*previous, *input_)))
+      report_.admission_prepared_generation.reset();
     if (planning_budget_ &&
         (!input_->state.healthy || !same_planning_context(*planning_budget_, *input_)))
       planning_budget_.reset();
@@ -320,10 +350,34 @@ void MotionRuntime::work_loop() {
         const bool governor = work.input->limits.reference_governor &&
             work.input->domain.certificate_kind == MotionCertificateKind::LiftoffTransition;
         bool preview_rejected = false;
-        for (double scale : {1., 1.25}) {
+        if (work.input->admission_preflight && !work.input->admission_duration_scale) {
+          result.prepared.reason = "MOTION_ADMISSION_PREFLIGHT_REQUIRES_EXACT_INTENT";
+        } else if (work.input->admission_duration_scale) {
+          auto limits = work.input->limits;
+          limits.reference_duration_scale = *work.input->admission_duration_scale;
+          if (!limits.robust_airborne_admission ||
+              work.input->domain.certificate_kind != MotionCertificateKind::AirborneStrict) {
+            result.prepared.reason = "MOTION_ADMISSION_REQUIRES_AIRBORNE_STRICT";
+          } else {
+            result.prepared = prepare_(work.input->domain, work.anchor,
+                {work.anchor.position_enu, work.input->target}, work.input->target_yaw,
+                limits, cancelled);
+            if (result.prepared.plan &&
+                !plan_matches_admission_intent(*result.prepared.plan, *work.input)) {
+              result.prepared = {};
+              result.prepared.reason = "MOTION_ADMISSION_INTENT_MISMATCH";
+            }
+          }
+        } else if (work.input->limits.robust_airborne_admission) {
+          result.prepared = prepare_airborne_leg(
+              work.input->domain, work.anchor, work.input->target,
+              work.input->target_yaw, work.input->limits,
+              work.input->minimum_short_leg_m, cancelled, prepare_);
+        } else for (double scale : {1., 1.25}) {
           if (!governor && scale != 1.) break;
           auto limits = work.input->limits;
-          limits.reference_duration_scale = scale;
+          if (governor)
+            limits.reference_duration_scale = scale;
           result.prepared = prepare_(work.input->domain, work.anchor,
               {work.anchor.position_enu, work.input->target},
               work.input->target_yaw, limits, cancelled);
@@ -368,7 +422,10 @@ void MotionRuntime::run() {
   Vec3 observed_position_axes = Vec3::Zero(),
        observed_velocity_axes = Vec3::Zero();
   std::optional<PlanningBudget> observed_context;
-  std::shared_ptr<const MotionRuntimeInput> failed_context;
+  std::shared_ptr<const MotionRuntimeInput> completed_preparation_context;
+  bool prepared_for_admission = false;
+  std::optional<MotionPlanBlockage> failed_blockage;
+  Vec3 accepted_start = Vec3::Zero(), accepted_goal = Vec3::Zero();
   std::string prepare_failure;
   int64_t stopped_since = 0;
   MotionTrackingRecovery tracking_recovery;
@@ -395,7 +452,7 @@ void MotionRuntime::run() {
       outstanding = 0;
       retire_work(active_work);
       retire_input(accepted_context);
-      retire_input(failed_context);
+      retire_input(completed_preparation_context);
       stopped_since = 0;
       retire_input(in);
       std::this_thread::sleep_until(next);
@@ -412,7 +469,7 @@ void MotionRuntime::run() {
           outstanding = 0;
           retire_work(active_work);
           retire_input(accepted_context);
-          retire_input(failed_context);
+          retire_input(completed_preparation_context);
           initialized = false;
           const auto &t = *in->px4_takeoff;
           takeoff_monitor.reset(t.config, t.started_ros_ns, t.started_steady_ns);
@@ -470,7 +527,7 @@ void MotionRuntime::run() {
         outstanding = 0;
         retire_work(active_work);
         retire_input(accepted_context);
-        retire_input(failed_context);
+        retire_input(completed_preparation_context);
         executor_.reset(checked_state, in->limits);
         executor_.use_async_validation(true);
         initialized = true;
@@ -497,8 +554,8 @@ void MotionRuntime::run() {
       }
       if (!std::isfinite(in->settle_dwell_s) || in->settle_dwell_s < 0)
         throw std::invalid_argument("INVALID_MOTION_SETTLE_DWELL");
-      if (failed_context && !publication_context_matches(*failed_context, *in))
-        retire_input(failed_context);
+      if (completed_preparation_context && !publication_context_matches(*completed_preparation_context, *in))
+        retire_input(completed_preparation_context);
       if (active_work &&
           !publication_context_matches(*active_work->input, *in)) {
         cancel_work();
@@ -519,10 +576,11 @@ void MotionRuntime::run() {
                                         in->domain, result->authorized,
                                         result->reason);
       }
-      if (!in->permit || accepted != in->generation)
+      if (!in->permit || in->admission_preflight || accepted != in->generation)
         executor_.request_stop(in->reason.empty() ? "route transition" : in->reason);
       if (accepted_context &&
-          (!same_limits(accepted_context->limits, in->limits) ||
+          (!same_admission_intent(*accepted_context, *in) ||
+           !same_limits(accepted_context->limits, in->limits) ||
            !same_column(accepted_context->domain.column, in->domain.column) ||
            !same_motion_authorization(accepted_context->domain,in->domain) ||
            accepted_context->state.epoch != in->state.epoch ||
@@ -540,7 +598,7 @@ void MotionRuntime::run() {
         outstanding = 0;
         retire_work(active_work);
         retire_input(accepted_context);
-        retire_input(failed_context);
+        retire_input(completed_preparation_context);
         accepted_position_sigma = accepted_velocity_sigma = inf;
         accepted_position_axes.setConstant(inf);
         accepted_velocity_axes.setConstant(inf);
@@ -586,7 +644,7 @@ void MotionRuntime::run() {
         cancel_work();
         outstanding = 0;
         retire_work(active_work);
-        retire_input(failed_context);
+        retire_input(completed_preparation_context);
         if (result) { retire_input(result->work.input); result.reset(); }
         accepted = std::numeric_limits<uint64_t>::max();
       }
@@ -691,7 +749,7 @@ void MotionRuntime::run() {
         retire_input(replaced);
         if (promoted) {
           cancel_work();outstanding=0;retire_work(active_work);
-          retire_input(accepted_context);retire_input(failed_context);
+          retire_input(accepted_context);retire_input(completed_preparation_context);
           if (result) { retire_input(result->work.input);result.reset(); }
           accepted=std::numeric_limits<uint64_t>::max();
           accepted_position_sigma=accepted_velocity_sigma=inf;
@@ -707,10 +765,40 @@ void MotionRuntime::run() {
           update.valid && update.stopped && settled &&
           accepted != in->generation) {
         std::string reason;
-        if (result->prepared.plan && executor_.accept_prepared(
-                *result->prepared.plan, result->work.anchor, checked_state,
-                in->domain, in->limits, now, steady, &reason)) {
+        bool current = false, adopted = false, preflight_ready = false;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          current = input_ && reset_serial_ == observed_reset &&
+                    publication_context_matches(*in, *input_);
+          if (current && result->prepared.plan) {
+            if (in->admission_preflight) {
+              const auto &anchor = result->work.anchor;
+              preflight_ready = update.mode == MotionMode::Hold &&
+                  update.certificate_kind == MotionCertificateKind::AirborneStrict &&
+                  (update.sample.position_enu - anchor.position_enu).norm() <= 1e-9 &&
+                  std::abs(wrap_pi(update.sample.yaw_rad - anchor.yaw_rad)) <= 1e-9;
+              if (!preflight_ready)
+                reason = "MOTION_PREPARED_ANCHOR_CHANGED";
+            } else {
+              adopted = executor_.accept_prepared(
+                  *result->prepared.plan, result->work.anchor, checked_state,
+                  in->domain, in->limits, now, steady, &reason);
+            }
+          }
+        }
+        if (!current) {
+          retire_input(result->work.input);
+          result.reset();
+        } else if (preflight_ready) {
+          retire_input(completed_preparation_context);
+          completed_preparation_context = result->work.input;
+          prepared_for_admission = true;
+          prepare_failure.clear();
+          failed_blockage.reset();
+        } else if (adopted) {
           accepted = in->generation;
+          accepted_start = result->work.anchor.position_enu;
+          accepted_goal = result->prepared.plan->route.back();
           retire_input(accepted_context);
           accepted_context = in;
           accepted_position_sigma = result->work.anchor.position_sigma_m;
@@ -727,8 +815,10 @@ void MotionRuntime::run() {
           update.reason = "MOTION_PLAN_UNAVAILABLE: " +
               (result->prepared.plan ? reason : result->prepared.reason);
           prepare_failure = update.reason;
-          retire_input(failed_context);
-          failed_context = in;
+          prepared_for_admission = false;
+          failed_blockage = result->prepared.blockage;
+          retire_input(completed_preparation_context);
+          completed_preparation_context = in;
         }
       }
       if (active_work && active_work->kind == WorkKind::Validate &&
@@ -748,9 +838,10 @@ void MotionRuntime::run() {
         } else if (!tracking_recovery.blocked() && in->permit &&
                    update.valid && update.stopped && settled &&
                    accepted != in->generation) {
-          if (failed_context)
-            update.reason = prepare_failure;
-          else {
+          if (completed_preparation_context) {
+            if (!prepared_for_admission)
+              update.reason = prepare_failure;
+          } else {
             Work work;
             work.anchor = checked_state;
             work.preview_state = checked_state;
@@ -812,6 +903,21 @@ void MotionRuntime::run() {
       // session diagnostics without advancing recovery dwell a second time.
       tracking_recovery.update(update, checked_state, in->limits.tracking_guard,
                                steady, in->max_tracking_recovery_attempts);
+      if (in->limits.robust_airborne_admission) {
+        if (completed_preparation_context && update.mode == MotionMode::Hold) {
+          if (prepared_for_admission && in->admission_preflight && update.valid &&
+              update.stopped && !tracking_recovery.blocked())
+            update.admission_prepared_generation = in->generation;
+          else if (!prepared_for_admission)
+            update.admission_blockage = failed_blockage;
+        }
+        if (accepted == in->generation && update.valid) {
+          update.admission_generation = accepted;
+          update.admission_start_enu = accepted_start;
+          update.admission_goal_enu = accepted_goal;
+          update.admission_sample_stamp_ns = checked_state.sample_stamp_ns;
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (input_ && publication_context_matches(*in, *input_) &&

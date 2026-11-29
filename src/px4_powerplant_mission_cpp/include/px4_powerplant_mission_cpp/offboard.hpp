@@ -1,4 +1,5 @@
 #pragma once
+#include "px4_powerplant_mission_cpp/targeted_observation.hpp"
 #include "px4_powerplant_mission_cpp/inspection.hpp"
 #include "px4_powerplant_mission_cpp/map_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
@@ -47,6 +48,37 @@ struct TargetObservation {
   int64_t stamp = 0;
 };
 struct PlanResult {
+  struct Observation {
+    struct Candidate {
+      TargetedObservationPose pose;
+      double required_s, return_s;
+      std::optional<MotionSafetyBox> return_footprint;
+      double duration_scale = 1.;
+    };
+    Path blocked_route;
+    double yaw_rad = 0.;
+    Keys missing;
+    std::vector<Candidate> candidates;
+  };
+  std::optional<Observation> observation;
+  struct Approach {
+    Vec3 goal;
+    double yaw_rad, required_s;
+    std::optional<MotionSafetyBox> return_footprint;
+    double duration_scale = 1.;
+    std::optional<MotionSafetyBox> outbound_footprint;
+    std::optional<MotionSafetyBox> first_leg_footprint;
+  };
+  std::optional<Approach> approach;
+  std::optional<Approach> initial_departure;
+  size_t predicted_scan_poses = 0, scan_motion_proofs = 0, scan_retreat_proofs = 0;
+  struct RouteEvidence {
+    double outbound_s, return_s;
+    std::optional<MotionSafetyBox> outbound_footprint, return_footprint;
+  };
+  std::optional<RouteEvidence> explore_route_evidence;
+  std::map<int, RouteEvidence> inspection_route_evidence;
+  std::map<std::string, size_t> admission_rejections;
   Phase phase = Phase::Idle;
   int64_t revision = -1;
   std::optional<ExplorationPlan> frontier;
@@ -192,6 +224,13 @@ private:
           latest_depth_observation_sample_ = 0;
   Vec3 latest_depth_observation_position_ = Vec3::Zero();
   double latest_depth_observation_yaw_ = 0;
+  struct FusedDepthEvidence {
+    int64_t id, sample_ns, sequence;
+    Vec3 position;
+    double yaw_rad, tilt_rad;
+    std::optional<double> pitch_rad;
+  };
+  std::deque<FusedDepthEvidence> admission_depth_evidence_;
   int64_t explore_revision_ = -1, return_revision_ = -1, target_revision_ = -1;
   int64_t explore_task_started_ = 0, explore_task_steady_ = 0;
   int64_t explore_plan_stamp_ = 0, return_plan_stamp_ = 0,
@@ -250,6 +289,8 @@ private:
   std::string inspection_result_ = "UNCONFIRMED", inspection_wait_;
   int64_t inspection_aligned_since_ = 0;
   int scan_moves_ = 0;
+  bool initial_scan_descent_attempted_ = false;
+  std::optional<Vec3> initial_scan_rescan_target_;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
   Vec3 route_origin_ = Vec3::Zero();
@@ -262,6 +303,48 @@ private:
   double motion_target_yaw_ = 0;
   bool motion_permit_ = false;
   std::string motion_input_reason_;
+  struct ActiveAirborneObservation {
+    PlanResult::Observation plan;
+    size_t candidate = 0;
+    int64_t aligned_ns = 0, observation_id = 0;
+    int64_t map_epoch = 0, localization_epoch = 0, authorization_revision = 0, camera_revision = 0;
+    int64_t return_proof_revision = 0, start_map_revision = 0;
+    uint64_t generation = 0;
+    int64_t tracking_sample_ns = 0, stop_sample_ns = 0;
+    std::string action;
+    bool aborting = false;
+  };
+  std::optional<ActiveAirborneObservation> airborne_observation_;
+  ObservationStay admission_stay_;
+  std::optional<TargetedObservationPose> last_admission_scan_pose_;
+  std::optional<PlanResult::Observation> admission_retry_;
+  uint64_t stopped_admission_generation_ = 0;
+  bool admission_approach_ = false;
+  struct InitialScanHandoff {
+    PlanResult::Approach departure;
+    Vec3 anchor;
+    double anchor_yaw;
+    int64_t map_epoch, map_revision, localization_epoch, camera_revision;
+    uint64_t authorization_revision;
+    std::optional<ExplorationPlan> viewpoint;
+    bool dispatched = false;
+  };
+  std::optional<InitialScanHandoff> initial_scan_handoff_;
+  std::vector<TargetedObservationPose> initial_scan_attempted_;
+  bool initial_scan_probe_used_ = false;
+  bool targeted_initial_scan_enabled() const;
+  bool update_targeted_initial_scan(bool coverage_ok);
+  bool handle_initial_scan_handoff();
+  void reject_initial_scan_handoff(const std::string &);
+  bool airborne_admission_enabled() const;
+  void note_airborne_blockage();
+  bool begin_initial_scan_descent();
+  bool begin_airborne_observation(PlanResult &);
+  bool begin_airborne_approach(const PlanResult &);
+  bool admission_evidence_still_valid(int64_t, const std::optional<MotionSafetyBox> &) const;
+  bool update_airborne_observation(const MotionUpdate &);
+  bool finish_airborne_leg(const MotionUpdate &, const Vec3 &);
+  bool update_admission_deadline();
   MotionLimits motion_limits() const;
   MotionLimits strict_motion_limits() const;
   MotionState motion_state() const;
@@ -383,7 +466,7 @@ private:
   void initialize();
   void reset_scan();
   void enter_scan(const Vec3 &);
-  void update_scan();
+  bool update_scan();
   std::pair<bool, std::string> scan_pose_ready(bool hover) const;
   std::pair<bool, std::string> scan_data_ready() const;
   bool localization_ready() const;

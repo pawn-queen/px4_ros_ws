@@ -262,8 +262,12 @@ powerplant_offboard_mission:
     motion_sigma_multiplier: 2.0
     motion_map_margin_m: 0.05
     motion_body_radius_m: 0.35
+    # Takeoff-region body envelope, unchanged by the attitude-scan planning.
     motion_body_z_min_m: 0.0
     motion_body_z_max_m: 0.5
+    motion_airborne_body_radius_m: 0.489
+    motion_airborne_body_z_min_m: -0.184
+    motion_airborne_body_z_max_m: 0.489
     motion_max_check_voxels: 20000
     motion_max_velocity_variance_m2ps2: 1.0
     motion_yaw_rate_radps: 0.2

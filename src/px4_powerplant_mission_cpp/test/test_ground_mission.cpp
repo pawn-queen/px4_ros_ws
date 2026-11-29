@@ -446,7 +446,7 @@ struct GroundMissionTestAccess {
     n.takeoff_safety_stage_=MotionCertificateKind::AirborneStrict;
     auto strict=n.motion_limits();
     EXPECT_DOUBLE_EQ(strict.tracking_position_tolerance_m,.10);
-    EXPECT_DOUBLE_EQ(strict.body_radius_m,.50);
+    EXPECT_DOUBLE_EQ(strict.body_radius_m,.489);
     EXPECT_DOUBLE_EQ(strict.tracking_guard.trigger_ratio,.60);
     EXPECT_FALSE(strict.reference_governor);
     n.phase_=Phase::Takeoff;

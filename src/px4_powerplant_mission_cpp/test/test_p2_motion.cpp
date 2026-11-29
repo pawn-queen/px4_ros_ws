@@ -1,5 +1,7 @@
 #include "px4_powerplant_mission_cpp/motion.hpp"
+#include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
+#include "px4_powerplant_mission_cpp/targeted_observation.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -272,6 +274,155 @@ TEST(P2Motion, ClosedCollisionEnvelopeRejectsUnknownFaceTouchAndOccupiedColumn) 
   map->occupied.insert({0, 0, 0});
   EXPECT_FALSE(motion_box_is_authorized(domain, {Vec3(.25, .1, .1), Vec3(.25, .2, .2)}, 100, &reason));
   EXPECT_EQ(reason, "OCCUPIED_MOTION_ENVELOPE");
+}
+
+TEST(P2MotionAdmission, CorridorNominallyClearCanLackTheAdmittedStoppingEnvelope) {
+  auto domain = free_domain();
+  auto corridor = std::make_shared<PlanningMap>(*domain.map);
+  for (auto cell = corridor->free.begin(); cell != corridor->free.end();) {
+    if ((*cell)[1] < -3 || (*cell)[1] > 2)
+      cell = corridor->free.erase(cell);
+    else
+      ++cell;
+  }
+  domain.map = corridor;
+  const auto state = state_at(Vec3(0., .07, 2.));
+  const Path path{state.position_enu, Vec3(1., .07, 2.)};
+  MotionLimits limits;
+  limits.max_state_age_s = .12;
+  limits.tracking_velocity_tolerance_mps = .03;
+  const auto nominal = build_motion_plan(domain, state, path, 0., limits);
+  ASSERT_TRUE(nominal.plan) << nominal.reason;
+
+  limits.robust_airborne_admission = true;
+  const auto rejected = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(rejected.plan);
+  EXPECT_EQ(rejected.reason, "UNKNOWN_MOTION_ENVELOPE");
+  ASSERT_TRUE(rejected.blockage);
+  EXPECT_TRUE(rejected.blockage->complete);
+  EXPECT_TRUE(rejected.blockage->unknown_only);
+  EXPECT_FALSE(rejected.blockage->unknown_keys.empty());
+  EXPECT_TRUE(std::is_sorted(rejected.blockage->unknown_keys.begin(),
+                             rejected.blockage->unknown_keys.end()));
+  auto ranking = limits;
+  ranking.collect_admission_blockage = false;
+  const auto ranked = build_motion_plan(domain, state, path, 0., ranking);
+  EXPECT_FALSE(ranked.plan);
+  EXPECT_EQ(ranked.reason, "UNKNOWN_MOTION_ENVELOPE");
+  EXPECT_FALSE(ranked.blockage);
+
+  auto obstructed = std::make_shared<PlanningMap>(*corridor);
+  obstructed->occupied.insert({1, 0, 8}); // A later key than the first unknown.
+  domain.map = obstructed;
+  const auto mixed = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(mixed.plan);
+  EXPECT_EQ(mixed.reason, "OCCUPIED_MOTION_ENVELOPE");
+  ASSERT_TRUE(mixed.blockage);
+  EXPECT_FALSE(mixed.blockage->unknown_only);
+
+  domain.map = corridor;
+  domain.map_fresh = false;
+  const auto stale = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(stale.plan);
+  EXPECT_EQ(stale.reason, "MOTION_MAP_STALE");
+  ASSERT_TRUE(stale.blockage);
+  EXPECT_FALSE(stale.blockage->unknown_only);
+
+  domain.map_fresh = true;
+  limits.max_check_voxels = 1;
+  const auto exhausted = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(exhausted.plan);
+  EXPECT_EQ(exhausted.reason, "MOTION_CHECK_BUDGET_EXCEEDED");
+  ASSERT_TRUE(exhausted.blockage);
+  EXPECT_FALSE(exhausted.blockage->complete);
+  EXPECT_FALSE(exhausted.blockage->unknown_only);
+}
+
+TEST(P2MotionAdmission, IntervalProofContainsLiveDelayedMeasurementsThroughHold) {
+  auto domain = free_domain();
+  const auto initial = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  limits.max_state_age_s = .12;
+  const auto plan = make_plan(domain, initial, Vec3(.75, 0., 2.), limits);
+  ASSERT_EQ(plan.safety_boxes.size(), 17u);
+  ASSERT_TRUE(plan.robust_airborne_admission);
+
+  MotionExecutor executor;
+  executor.reset(initial, limits);
+  std::string reason;
+  EXPECT_FALSE(executor.accept(plan, initial, domain, limits, start_ros,
+                               start_steady, &reason));
+  EXPECT_EQ(reason, "MOTION_REQUIRES_STOPPED_START");
+  ASSERT_TRUE(executor.update(initial, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, initial, domain, limits, start_ros,
+                              start_steady, &reason)) << reason;
+  for (double now = .02; now < plan.duration_s + .32; now += .02) {
+    auto measured = initial;
+    const double sample_time = std::max(0., now - .09);
+    track_sample(measured, sample_motion_plan(plan, sample_time), sample_time);
+    measured.position_enu.y() += .07;
+    measured.velocity_enu.y() -= .03;
+    const int64_t nanos = int64_t(std::llround(now * 1e9));
+    const auto live = executor.update(measured, domain, start_ros + nanos,
+                                      start_steady + nanos);
+    ASSERT_TRUE(live.valid) << now << ' ' << live.reason;
+    ASSERT_TRUE(live.stopping_envelope);
+    const auto &interval = plan.safety_boxes[std::min(16u,
+        unsigned(std::floor(now / plan.duration_s * 16)))];
+    EXPECT_TRUE((live.stopping_envelope->minimum.array() >= interval.minimum.array()).all());
+    EXPECT_TRUE((live.stopping_envelope->maximum.array() <= interval.maximum.array()).all());
+  }
+  EXPECT_EQ(executor.mode(), MotionMode::Hold);
+
+  auto obstructed = std::make_shared<PlanningMap>(*domain.map);
+  obstructed->occupied.insert(key(plan.route.back(), obstructed->resolution));
+  domain.map = obstructed;
+  ++domain.revision;
+  EXPECT_FALSE(motion_plan_is_authorized(domain, plan, plan.duration_s, limits, &reason));
+  EXPECT_EQ(reason, "OCCUPIED_MOTION_ENVELOPE");
+}
+
+TEST(P2MotionAdmission, AgingNavigationBrakesBeforeTheHardTimeout) {
+  const auto domain = free_domain();
+  auto state = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  limits.max_state_age_s = 1.;
+  const auto plan = make_plan(domain, state, state.position_enu + Vec3(1., 0., 0.), limits);
+  MotionExecutor executor;
+  executor.reset(state, limits);
+  ASSERT_TRUE(executor.update(state, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, state, domain, limits, start_ros, start_steady));
+  for (const double now : {.08, .16, .24}) {
+    state.receipt_steady_ns = start_steady + int64_t(now * 1e9);
+    const auto live = executor.update(state, domain, start_ros + int64_t(now * 1e9),
+                                      state.receipt_steady_ns);
+    ASSERT_EQ(live.mode, MotionMode::Tracking) << live.reason;
+  }
+  const auto stop = executor.update(state, domain, start_ros + 290000000,
+                                     start_steady + 290000000);
+  EXPECT_TRUE(stop.valid);
+  EXPECT_EQ(stop.mode, MotionMode::Braking);
+  EXPECT_EQ(stop.reason, "MOTION_ADMISSION_NAVIGATION_AGE_BRAKING");
+}
+
+TEST(P2MotionAdmission, VelocityTracksTheTighterContinuationLimitBeforeHardFault) {
+  const auto domain = free_domain();
+  auto state = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const auto plan = make_plan(domain, state, state.position_enu + Vec3(1., 0., 0.), limits);
+  MotionExecutor executor;
+  executor.reset(state, limits);
+  ASSERT_TRUE(executor.update(state, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, state, domain, limits, start_ros, start_steady));
+  track_sample(state, sample_motion_plan(plan, .04), .04);
+  state.velocity_enu.y() = .16;
+  const auto stop = executor.update(state, domain, state.sample_stamp_ns, state.receipt_steady_ns);
+  EXPECT_TRUE(stop.valid);
+  EXPECT_EQ(stop.mode, MotionMode::Braking);
+  EXPECT_EQ(stop.reason, "MOTION_ADMISSION_VELOCITY_ERROR_BRAKING");
 }
 
 TEST(P2Motion, SurveyedColumnAllowsTakeoffWithoutFabricatingFreeVoxels) {
@@ -2113,4 +2264,172 @@ TEST(P2ReferenceGovernor, NoCandidateUsesBoundedRecoveryAndKeepsIssuedHold) {
   EXPECT_EQ(preparations.load(), 2); // Exactly the two fixed-duration previews.
   EXPECT_TRUE(failed.sample.position_enu.isApprox(in.state.position_enu, 1e-12));
   EXPECT_TRUE(failed.sample.velocity_enu.isZero());
+}
+
+TEST(P2MotionAdmission, TriesTimingBeforeShorteningAndPreservesTheChosenProof) {
+  const auto hold = state_at();
+  const Vec3 goal = hold.position_enu + Vec3(2, 0, 0);
+  auto limits = MotionLimits{};
+  limits.robust_airborne_admission = true;
+  const auto domain = free_domain();
+  std::vector<std::pair<double, double>> trials;
+  const auto prepare = [&](const auto &map, const auto &anchor, const Path &path,
+                           double yaw, const auto &timing, const auto &cancel) {
+    const double length = (path.back() - anchor.position_enu).norm();
+    trials.emplace_back(length, timing.reference_duration_scale);
+    if (length == 1. && timing.reference_duration_scale == 1.25)
+      return build_motion_plan(map, anchor, path, yaw, timing, cancel);
+    MotionPlanResult rejected;
+    rejected.reason = "UNKNOWN_MOTION_ENVELOPE";
+    return rejected;
+  };
+  const auto result = prepare_airborne_leg(domain, hold, goal, 0., limits, .7, {}, prepare);
+  const std::vector<std::pair<double, double>> expected{{2., 1.}, {2., 1.25},
+                                                        {1., 1.}, {1., 1.25}};
+  EXPECT_EQ(trials, expected);
+  ASSERT_TRUE(result.plan) << result.reason;
+  EXPECT_DOUBLE_EQ(result.plan->route.back().x(), 1.);
+  EXPECT_DOUBLE_EQ(result.plan->reference_duration_scale, 1.25);
+}
+
+TEST(P2MotionRuntime, LockedAdmissionDoesNotReuseLateProofOrTryAlternatives) {
+  const Vec3 goal(.65, 0., 2.);
+  std::atomic<bool> first_started{false}, unexpected_request{false};
+  std::atomic<int> preparations{0};
+  MotionRuntime runtime(
+      monotonic_now, [](const MotionSample &, int64_t) {},
+      [&](const MotionSafetyDomain &domain, const MotionState &hold,
+          const Path &path, double heading, const MotionLimits &limits,
+          const Cancel &) {
+        if (++preparations == 1) {
+          unexpected_request = limits.reference_duration_scale != 1.25 ||
+              (path.back() - goal).norm() > 1e-9;
+          first_started = true;
+          // Deliberately produce an old successful result after cancellation.
+          std::this_thread::sleep_for(std::chrono::milliseconds(120));
+          return build_motion_plan(domain, hold, path, heading, limits);
+        }
+        if (limits.reference_duration_scale != 1. || (path.back() - goal).norm() > 1e-9)
+          unexpected_request = true;
+        MotionPlanResult rejected;
+        rejected.reason = "UNKNOWN_MOTION_ENVELOPE";
+        return rejected;
+      });
+  MotionRuntimeInput input;
+  input.state = state_at();
+  input.domain = free_domain();
+  input.target = goal;
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 1;
+  input.settle_dwell_s = 0.;
+  input.minimum_short_leg_m = .25;
+  input.limits.robust_airborne_admission = true;
+  input.admission_duration_scale = 1.25;
+  input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+  runtime.input(input);
+  ASSERT_TRUE(eventually([&] { return first_started.load(); }));
+
+  // Use the same generation so the duration lock itself has to reject the old
+  // proof. A failed exact candidate must never shorten or change scale.
+  input.admission_duration_scale = 1.;
+  ASSERT_TRUE(eventually([&] {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input(input);
+    return runtime.report().reason == "MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE";
+  }));
+  const auto report = runtime.report();
+  EXPECT_TRUE(report.valid);
+  EXPECT_EQ(report.mode, MotionMode::Hold);
+  EXPECT_FALSE(report.admission_generation);
+  EXPECT_EQ(preparations.load(), 2);
+  EXPECT_FALSE(unexpected_request.load());
+  runtime.disable();
+}
+
+TEST(P2MotionRuntime, LockedAdmissionPreflightPublishesHoldUntilReleased) {
+  std::atomic<bool> released{false}, moved_in_preflight{false};
+  std::atomic<int> preparations{0};
+  const Vec3 start(0., 0., 2.);
+  MotionRuntime runtime(
+      monotonic_now,
+      [&](const MotionSample &sample, int64_t) {
+        if (!released && (sample.position_enu - start).norm() > 1e-9)
+          moved_in_preflight = true;
+      },
+      [&](const MotionSafetyDomain &domain, const MotionState &hold,
+          const Path &path, double heading, const MotionLimits &limits,
+          const Cancel &cancelled) {
+        ++preparations;
+        return build_motion_plan(domain, hold, path, heading, limits, cancelled);
+      });
+  MotionRuntimeInput input;
+  input.state = state_at(start);
+  input.domain = free_domain();
+  input.target = Vec3(.65, 0., 2.);
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 3;
+  input.settle_dwell_s = 0.;
+  input.limits.robust_airborne_admission = true;
+  input.admission_duration_scale = 1.25;
+  input.admission_preflight = true;
+  const auto feed = [&] {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input(input);
+  };
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().admission_prepared_generation == input.generation;
+  }));
+  const auto ready = runtime.report();
+  EXPECT_TRUE(ready.valid && ready.stopped);
+  EXPECT_EQ(ready.mode, MotionMode::Hold);
+  EXPECT_FALSE(ready.admission_generation);
+  EXPECT_FALSE(moved_in_preflight.load());
+  EXPECT_EQ(preparations.load(), 1);
+
+  released = true;
+  input.admission_preflight = false;
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().admission_generation == input.generation;
+  }));
+  const auto flown = runtime.report();
+  EXPECT_EQ(flown.mode, MotionMode::Tracking);
+  EXPECT_FALSE(flown.admission_prepared_generation);
+  EXPECT_DOUBLE_EQ(flown.reference_duration_scale, 1.25);
+  EXPECT_TRUE(flown.admission_goal_enu.isApprox(input.target));
+  EXPECT_FALSE(moved_in_preflight.load());
+  EXPECT_EQ(preparations.load(), 2);
+  runtime.disable();
+}
+
+TEST(P2MotionAdmission, ObservationRanksVisibleUnknownAndKeepsTheStationDeadline) {
+  PlanningMap map;
+  map.resolution = 1.;
+  map.bounds = {Key{-2, -2, -2}, Key{3, 2, 2}};
+  map.free = {{0, 0, 0}, {1, 0, 0}};
+  const Vec3 hold(.5, .5, .5);
+  ExplorationConfig config;
+  config.camera_calibrated = true;
+  const Keys missing{{2, 0, 0}};
+  const auto options = targeted_observation_poses(map, config, hold, 0., missing);
+  ASSERT_FALSE(options.empty());
+  EXPECT_TRUE(options.front().position.isApprox(hold));
+  EXPECT_EQ(options.front().visible_count, 1u);
+  map.occupied.insert({1, 0, 0});
+  const auto alternate = targeted_observation_poses(map, config, hold, 0., missing);
+  ASSERT_FALSE(alternate.empty());
+  EXPECT_TRUE(std::none_of(alternate.begin(), alternate.end(),
+                           [&](const auto &pose) { return pose.position.isApprox(hold); }));
+
+  ObservationStay stay{start_ros};
+  EXPECT_FALSE(stay.can_try(start_ros, 20., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros, 30., 10., 9., 2.));
+  stay.record_result(true);
+  EXPECT_FALSE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 1.));
+  stay.record_result(false);
+  EXPECT_FALSE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 1.));
 }

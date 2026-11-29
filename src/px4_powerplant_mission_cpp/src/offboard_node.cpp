@@ -651,8 +651,10 @@ void OffboardMissionNode::on_fusion(const std::string &text) {
     if (accepted) {
       auto status = parse(text);
       observe_fused_camera(status);
-      if (old_epoch != maps_.map_epoch)
+      if (old_epoch != maps_.map_epoch) {
         latest_depth_observation_id_ = 0;
+        admission_depth_evidence_.clear();
+      }
       observe_viewpoint_depth(status);
       if (phase_ == Phase::Scan)
         observe_scan_depth(status);
@@ -808,6 +810,16 @@ void OffboardMissionNode::observe_viewpoint_depth(const JsonValue &status) {
     latest_depth_observation_sample_ = p["sample_stamp_ns"].asInt64();
     latest_depth_observation_position_ = position;
     latest_depth_observation_yaw_ = p["yaw_enu_rad"].asDouble();
+    if (airborne_admission_enabled() || targeted_initial_scan_enabled()) {
+      std::optional<double> pitch;
+      if (p["pitch_rad"].isNumeric() && std::isfinite(p["pitch_rad"].asDouble()))
+        pitch = p["pitch_rad"].asDouble();
+      admission_depth_evidence_.push_back({latest_depth_observation_id_, latest_depth_observation_sample_,
+                                           maps_.status_sequence, position, latest_depth_observation_yaw_,
+                                           p["tilt_rad"].asDouble(), pitch});
+      if (admission_depth_evidence_.size() > 64)
+        admission_depth_evidence_.pop_front();
+    }
   }
 }
 void OffboardMissionNode::on_detection(const std::string &text) {
@@ -903,6 +915,12 @@ void OffboardMissionNode::publish_status(std::optional<Vec3> target,
       ? d("motion_takeoff_bootstrap_duration_s") : 0;
   if (motion_) {
     const auto m = motion_->report();
+    if (airborne_admission_enabled() && !airborne_observation_ && m.admission_generation &&
+        *m.admission_generation == motion_generation_ &&
+        (m.admission_goal_enu - m.admission_start_enu).norm() > 1e-6) {
+      p["motion_admission_generation"] = integer(*m.admission_generation);
+      p["motion_admission_sample_stamp_ns"] = integer(m.admission_sample_stamp_ns);
+    }
     append_motion_evidence(p, m);
     p["motion_publications"] = integer(motion_->publications());
   }

@@ -272,6 +272,187 @@ def first_waypoint_evidence(target, sample, tolerance, localization_healthy, map
             "gazebo_position_enu": list(sample["truth"]) if paired else None}
 
 
+def _finite_enu(value):
+    return (isinstance(value, (list, tuple)) and len(value) == 3
+            and all(type(component) in (int, float) and math.isfinite(component)
+                    for component in value))
+
+
+def _stop_envelope_crosses_column(envelope, column):
+    if not isinstance(envelope, dict):
+        return False
+    minimum, maximum = envelope.get("minimum_m"), envelope.get("maximum_m")
+    if not (_finite_enu(minimum) and _finite_enu(maximum)) or any(
+            low > high for low, high in zip(minimum, maximum)):
+        return False
+    radius = 0.0
+    shape = envelope.get("shape")
+    if shape == "reference_box_plus_cylinder":
+        reference_minimum = envelope.get("reference_minimum_m")
+        reference_maximum = envelope.get("reference_maximum_m")
+        radius = envelope.get("horizontal_radius_m")
+        if not (_finite_enu(reference_minimum) and _finite_enu(reference_maximum)
+                and type(radius) in (int, float) and math.isfinite(radius) and radius >= 0):
+            return False
+        if any(low > high for low, high in zip(reference_minimum, reference_maximum)):
+            return False
+    elif shape == "aabb":
+        reference_minimum, reference_maximum = minimum, maximum
+    else:
+        return False
+    center = column["center_enu_m"]
+    farthest = [max(abs(low - c), abs(high - c)) for low, high, c in
+                zip(reference_minimum[:2], reference_maximum[:2], center[:2])]
+    # Motion status rounds each envelope coordinate to six decimal places.
+    tolerance = 2e-6
+    return (math.hypot(*farthest) + radius > column["radius_m"] + tolerance
+            or minimum[2] < column["z_min_m"] - tolerance
+            or maximum[2] > column["z_max_m"] + tolerance)
+
+
+def motion_envelope_admission_evidence(states, events, navigation, column, settle_speed):
+    """Count distinct translated legs with a strict crossing and a measured stop."""
+    navigation_by_sample = {row["sample_ns"]: row for row in navigation
+                            if row.get("covariance_valid") is True
+                            and _finite_enu(row.get("position"))
+                            and _finite_enu(row.get("velocity"))}
+    phases = {"EXPLORE", "TARGETING_CYCLE", "RETURN_HOME"}
+    legs = {}
+    for row in states:
+        generation = row.get("motion_admission_generation")
+        phase = row.get("phase")
+        if (type(generation) is not int or generation <= 0 or phase not in phases
+                or row.get("motion_mode") != "TRACKING"):
+            continue
+        leg = legs.setdefault(generation, {"generation": generation, "phase": phase,
+                                          "crossing": None, "measured_stop": None})
+        sample = navigation_by_sample.get(row.get("motion_admission_sample_stamp_ns",
+                                                  row.get("odom_sample_stamp_ns")))
+        envelope = row.get("motion_stopping_envelope_enu")
+        if (leg["crossing"] is None and sample is not None
+                and row.get("motion_stop_certificate_valid") is True
+                and _stop_envelope_crosses_column(envelope, column)):
+            position = sample["position"]
+            center = column["center_enu_m"]
+            leg["crossing"] = {"navigation_sample_ns": sample["sample_ns"],
+                "navigation_position_enu_m": position,
+                "vehicle_center_outside_column": (math.dist(position[:2], center[:2]) > column["radius_m"]
+                    or not column["z_min_m"] <= position[2] <= column["z_max_m"]),
+                "stopping_envelope_enu": envelope}
+    for event in events:
+        generation = event.get("generation")
+        if (event.get("event") != "motion_admission_leg_stopped"
+                or type(generation) is not int or generation not in legs):
+            continue
+        sample = navigation_by_sample.get(event.get("stop_sample_ns"))
+        leg = legs[generation]
+        crossing = leg["crossing"]
+        if (sample is not None and math.hypot(*sample["velocity"]) <= settle_speed
+                and (crossing is None or sample["sample_ns"] > crossing["navigation_sample_ns"])):
+            leg["measured_stop"] = {"navigation_sample_ns": sample["sample_ns"],
+                "navigation_position_enu_m": sample["position"],
+                "navigation_velocity_enu_mps": sample["velocity"]}
+    ordered = [legs[generation] for generation in sorted(legs)]
+    later_crossings = [leg["generation"] for leg in ordered[1:]
+                       if leg["crossing"] is not None and leg["measured_stop"] is not None]
+    checks = {"first_admitted_translation_reached_measured_stop": bool(ordered and ordered[0]["measured_stop"]),
+              "at_least_two_later_admitted_legs_crossed_column_and_stopped": len(later_crossings) >= 2}
+    return {"passed": all(checks.values()), "checks": checks, "surveyed_operating_column": column,
+            "settle_speed_mps": settle_speed, "later_crossing_generations": later_crossings,
+            "admitted_translation_legs": ordered}
+
+
+def initial_scan_admission_evidence(events, targeted):
+    scan_events = [row for row in events if row.get("phase") == "HOVER_SCAN"]
+    begins = [row for row in scan_events if row.get("event") == "phase_changed"]
+    completions = [row for row in scan_events if row.get("event") == "initial_scan_complete"]
+    complete = completions[-1] if completions else {}
+    started_at = begins[0].get("event_stamp_ns") if begins else None
+    ended_at = complete.get("event_stamp_ns")
+    elapsed = ((ended_at - started_at) * 1e-9
+               if type(started_at) is int and type(ended_at) is int and 0 < started_at <= ended_at else None)
+    checks = {"initial_scan_completion_observed": elapsed is not None}
+    report = {"workflow": "targeted" if targeted else "legacy_yaw", "checks": checks,
+              "elapsed_sim_s": elapsed,
+              "completion": {key: complete[key] for key in (
+                  "event_stamp_ns", "coverage_fraction", "accepted_observations", "known_grid_cells",
+                  "generation", "goal_enu_m", "yaw_rad", "reference_duration_scale") if key in complete}}
+    if not targeted:
+        return {**report, "passed": all(checks.values())}
+
+    def positive_generation(row):
+        value = row.get("generation")
+        return value if type(value) is int and value > 0 else None
+
+    def finite_scale(row):
+        value = row.get("reference_duration_scale")
+        return type(value) in (int, float) and math.isfinite(value) and value >= 1.0
+
+    intents = [row for row in scan_events if row.get("event") == "initial_scan_intent_checked"
+               and row.get("intent") == "first_leg"]
+    accepted = [row for row in intents if row.get("authorized") is True]
+    rejected = [row for row in intents if row.get("authorized") is False]
+    generation = positive_generation(complete)
+    matching_intent = next((row for row in accepted if generation is not None
+                            and positive_generation(row) == generation
+                            and _finite_enu(row.get("goal_enu_m"))
+                            and row["goal_enu_m"] == complete.get("goal_enu_m")
+                            and type(row.get("yaw_rad")) in (int, float) and math.isfinite(row["yaw_rad"])
+                            and row["yaw_rad"] == complete.get("yaw_rad")
+                            and finite_scale(row) and finite_scale(complete)
+                            and row["reference_duration_scale"] == complete["reference_duration_scale"]
+                            and type(row.get("event_stamp_ns")) is int and type(ended_at) is int
+                            and 0 < row["event_stamp_ns"] <= ended_at
+                            and row.get("motion_stop_certificate_valid") is True), None)
+    checks["completed_first_leg_matches_authorized_intent"] = (
+        matching_intent is not None and complete.get("motion_stop_certificate_valid") is True)
+    first_stop = next((row for row in events if row.get("phase") == "EXPLORE"
+                       and row.get("event") == "motion_admission_leg_stopped"), {})
+    checks["first_exploration_stop_matches_initial_intent"] = (
+        matching_intent is not None and positive_generation(first_stop) == generation
+        and first_stop.get("goal_enu_m") == complete.get("goal_enu_m")
+        and first_stop.get("yaw_rad") == complete.get("yaw_rad")
+        and first_stop.get("reference_duration_scale") == complete.get("reference_duration_scale")
+        and first_stop.get("motion_stop_certificate_valid") is True
+        and type(first_stop.get("event_stamp_ns")) is int
+        and first_stop["event_stamp_ns"] > ended_at)
+    reasons = {}
+    for row in rejected:
+        reason = row.get("reason") or "unspecified"
+        reasons[reason] = reasons.get(reason, 0) + 1
+
+    action_starts = [row for row in scan_events if row.get("event") == "initial_scan_targeted_action_started"]
+    action_finishes = [row for row in scan_events if row.get("event") == "initial_scan_targeted_action_finished"]
+    starts = {positive_generation(row): row for row in action_starts}
+    finishes = {positive_generation(row): row for row in action_finishes}
+    matched_actions = []
+    for action_generation, start in starts.items():
+        finish = finishes.get(action_generation, {})
+        start_stamp, finish_stamp = start.get("event_stamp_ns"), finish.get("event_stamp_ns")
+        if (action_generation is None or start.get("action") not in ("yaw", "height", "lateral")
+                or start["action"] != finish.get("action")
+                or start.get("motion_stop_certificate_valid") is not True
+                or finish.get("motion_stop_certificate_valid") is not True
+                or type(start_stamp) is not int or type(finish_stamp) is not int
+                or not 0 < start_stamp <= finish_stamp
+                or any(type(finish.get(key)) is not int or finish[key] < 0
+                       for key in ("new_free", "new_occupied"))):
+            continue
+        matched_actions.append({"generation": action_generation, "action": start["action"],
+                                "goal_enu_m": start.get("goal_enu_m"), "yaw_rad": start.get("yaw_rad"),
+                                "elapsed_sim_s": (finish_stamp - start_stamp) * 1e-9,
+                                "new_free": finish["new_free"], "new_occupied": finish["new_occupied"],
+                                "tilt_rad": finish.get("tilt_rad"), "pitch_rad": finish.get("pitch_rad"),
+                                "observation_sample_ns": finish.get("observation_sample_ns"),
+                                "stop_sample_ns": finish.get("stop_sample_ns")})
+    checks["targeted_actions_have_authorized_start_and_finish_evidence"] = (
+        len(matched_actions) == len(action_starts) == len(action_finishes))
+    report.update(first_leg_checks=len(intents), first_leg_authorized_checks=len(accepted),
+                  first_leg_rejections_by_reason=reasons, targeted_actions_started=len(action_starts),
+                  targeted_actions_finished=len(action_finishes), targeted_actions=matched_actions)
+    return {**report, "passed": all(checks.values())}
+
+
 def landing_completion_evidence(state, status, landed, clock_ns, clock_wall,
                                 now_wall, max_age_s, disarmed_state=1):
     """Require independent PX4 measurements, not only the task phase string."""
@@ -564,6 +745,8 @@ def parse_args():
     p.add_argument("--startup-timeout", type=float, default=90)
     p.add_argument("--takeoff-region-radius-m", type=float, default=None,
                    help="override the confirmed operating column radius for this run")
+    p.add_argument("--takeoff-height", type=float, default=5.0,
+                   help="powerplant initial takeoff/scan hover height")
     p.add_argument("--takeoff-region-height-m", type=float, default=None,
                    help="override the confirmed operating column height for this run")
     p.add_argument("--px4-instance", type=int, default=0,
@@ -571,6 +754,10 @@ def parse_args():
     p.add_argument("--ros-domain", type=int, default=25)
     p.add_argument("--agent-port", type=int, default=8889)
     p.add_argument("--inject-obstacle", action="store_true")
+    p.add_argument("--motion-envelope-admission", action="store_true",
+                   help="require distinct certified column crossings and measured stops in an actual powerplant mission")
+    p.add_argument("--legacy-initial-scan", action="store_true",
+                   help="use the original yaw initial scan for comparison with motion-envelope admission still active")
     p.add_argument("--gui", action="store_true")
     p.add_argument("--prepare-only", action="store_true")
     args = p.parse_args()
@@ -630,6 +817,11 @@ def parse_args():
         p.error('governor ablation requires a frozen profile and scan scope')
     if args.image_chain_only and args.inject_obstacle:
         p.error("--image-chain-only does not execute a flight or inject obstacles")
+    if args.motion_envelope_admission and (args.scenario != "powerplant"
+            or args.stop_after != "mission" or args.image_chain_only):
+        p.error("--motion-envelope-admission requires --scenario powerplant --stop-after mission")
+    if args.legacy_initial_scan and not args.motion_envelope_admission:
+        p.error("--legacy-initial-scan requires --motion-envelope-admission")
     if args.output_dir is None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         args.output_dir = WORKSPACE / "log" / f"p2_sitl_{args.scenario}_{stamp}"
@@ -821,13 +1013,16 @@ def prepare(args):
     motion_source = args.motion_profile or (WORKSPACE/"src/px4_powerplant_mission/config/p2_simulation.yaml")
     motion_profile = yaml.safe_load(motion_source.read_text())
     profile = motion_profile["powerplant_offboard_mission"]["ros__parameters"]
+    if getattr(args, "motion_envelope_admission", False):
+        profile["motion_envelope_admission_enabled"] = True
+        profile["motion_targeted_initial_scan_enabled"] = not getattr(args, "legacy_initial_scan", False)
     body_audit=verified_body_envelope(args.px4_root/"Tools/simulation/gz/models",{**mission,**profile},
                                       BODY_ENVELOPE_JSON)
     mission.update({
         "auto_start": False, "takeoff_region_confirmed": args.scenario!="powerplant",
         "takeoff_region_radius_m": 1.5,
         "takeoff_region_height_m": 6.2 if args.scenario=="powerplant" else 4.2,
-        "takeoff_height_m": 5.0 if args.scenario=="powerplant" else 3.0,
+        "takeoff_height_m": args.takeoff_height if args.scenario=="powerplant" else 3.0,
         "return_home_height_m": 5.0 if args.scenario=="powerplant" else 3.0,
         "inspection_altitude_m": 5.0 if args.scenario=="powerplant" else 3.0,
         "inspection_photo_dir": str(output / "photos"),
@@ -1065,6 +1260,9 @@ def prepare(args):
             "height_m":mission["takeoff_region_height_m"],"relative_takeoff_m":mission["takeoff_height_m"]},
         "takeoff_startup_configuration": takeoff_startup_evidence({**mission, **profile}, {}),
     }
+    if getattr(args, "motion_envelope_admission", False):
+        manifest["motion_envelope_admission_acceptance"] = True
+        manifest["initial_scan_workflow"] = "legacy_yaw" if getattr(args, "legacy_initial_scan", False) else "targeted"
     (output / "manifest.json").write_text(json_dumps(manifest, ensure_ascii=False, indent=2))
     return env, commands, manifest
 
@@ -2483,7 +2681,25 @@ def monitor(args, processes):
                     checks["takeoff_guard_caused_real_auto_land"]=position_takeoff["fault_injection"]["passed"]
                 else:
                     checks["position_takeoff_and_strict_handoff_verified"]=position_takeoff["passed"]
+            admission_report = {}
+            if getattr(args, "motion_envelope_admission", False):
+                audit = json.loads((args.output_dir / "takeoff_domain_audit.json").read_text())
+                admission = motion_envelope_admission_evidence(
+                    self.status_history, self.events, self.navigation_rows, audit["operating_column"],
+                    float(self.motion_parameters["motion_settle_speed_mps"]))
+                admission_file = args.output_dir / "motion_envelope_admission_evidence.json"
+                admission_file.write_text(json_dumps(admission, indent=2, allow_nan=False))
+                checks["actual_multi_station_envelope_admission"] = admission["passed"]
+                admission_report["motion_envelope_admission_evidence"] = admission
+                targeted = not getattr(args, "legacy_initial_scan", False)
+                initial_scan = initial_scan_admission_evidence(self.events, targeted)
+                initial_scan_file = args.output_dir / "initial_scan_admission_evidence.json"
+                initial_scan_file.write_text(json_dumps(initial_scan, indent=2, allow_nan=False))
+                if targeted:
+                    checks["actual_targeted_initial_scan_admission"] = initial_scan["passed"]
+                admission_report["initial_scan_admission_evidence"] = initial_scan
             return {"passed": all(checks.values()), "exit_reason": reason, "checks": checks,
+                    **admission_report,
                     "position_takeoff_evidence":position_takeoff,"mapping_diagnostics":mapping_diagnostics,
                     "acceptance_scope":acceptance_scope(args),"flight_acceptance_executed":self.started,
                     "full_mission_acceptance":bool(not limited and all(checks.values())),

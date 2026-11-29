@@ -1,6 +1,8 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
+#include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/mission_motion_proof.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include <utility>
 namespace powerplant {
 TaskRoi OffboardMissionNode::task_roi() const {
   TaskRoi roi;
@@ -287,15 +289,22 @@ bool OffboardMissionNode::set_local_route(const Path &path, double limit) {
   for (size_t j = 1; j < path.size(); ++j)
     if ((path[j] - actual.back()).norm() >= 1e-6)
       actual.push_back(path[j]);
+  const bool robust = airborne_admission_enabled();
+  if (robust) {
+    actual = compact_airborne_route(actual);
+    if (actual.size() > 2)
+      actual.resize(2);
+  }
   auto local = local_segment(actual, limit);
-  auto checked = build_motion_plan(
-      motion_domain(), motion_state(), local,
-      phase_ == Phase::Explore ? explore_yaw_ : yaw_, motion_limits());
-  if (checked.plan)
+  if (!robust) {
+    auto checked = build_motion_plan(
+        motion_domain(), motion_state(), local,
+        phase_ == Phase::Explore ? explore_yaw_ : yaw_, motion_limits());
+    if (!checked.plan) {
+      explore_wait_ = "MOTION_PLAN_UNAVAILABLE: " + checked.reason;
+      return false;
+    }
     local = checked.plan->route;
-  else {
-    explore_wait_ = "MOTION_PLAN_UNAVAILABLE: " + checked.reason;
-    return false;
   }
   if (local.size() < 2) {
     explore_wait_ = "MOTION_PLAN_UNAVAILABLE: EMPTY_LOCAL_ROUTE";
@@ -320,6 +329,11 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   refresh_motion_geometry();
   auto map = planning_domain_map();
   auto c = config();
+  const bool initial_scan = phase == Phase::Explore && targeted_initial_scan_enabled();
+  const auto initial_anchor = initial_scan ? scan_original_anchor_ : std::nullopt;
+  const auto attempted_scan_poses = initial_scan ? initial_scan_attempted_ :
+      std::vector<TargetedObservationPose>{};
+  const double scan_yaw_rate = d("initial_scan_yaw_rate_radps");
   if (phase == Phase::Explore && explore_global_search_)
     c.max_search_radius_m = std::max(
         c.max_search_radius_m, (double(map.free.size()) + 1) * map.resolution);
@@ -357,21 +371,37 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
     rgb_camera = inspection_camera(*rgb_infos_.back(), true);
   const auto domain = motion_domain();
   const auto current_state = motion_state();
-  const auto state = motion_
+  auto state = motion_
       ? motion_->planning_state(current_state, uint64_t(mission_started_))
       : current_state;
-  const auto limits = motion_limits();
+  if (initial_scan) {
+    const auto hold = motion_->report();
+    start = hold.sample.position_enu;
+    state.position_enu = start;
+    state.yaw_rad = hold.sample.yaw_rad;
+    c.current_yaw_rad = state.yaw_rad;
+  }
+  auto limits = motion_limits();
+  limits.robust_airborne_admission = airborne_admission_enabled() || initial_scan;
+  const double minimum_leg = d("target_acceptance_m") + map.resolution;
+  const double settle = d("motion_settle_dwell_s");
+  const double observation_wait = c.viewpoint_dwell_s + d("initial_scan_heading_timeout_s");
+  auto retry = std::exchange(admission_retry_, std::nullopt);
   const double capture_cost =
       d("inspection_capture_timeout_s") * i("inspection_max_view_attempts");
   plan_submitted_ns_ = ns();
   planning_ = true;
   planning_phase_ = phase;
+  const int64_t submit_ros_ns = ns(), submit_steady_ns = steady_ns();
   planner_.submit([map = std::move(map), c, start, home, phase, revision,
                    remaining, variance, growth, epoch, camera_revision,
+                   submit_ros_ns, submit_steady_ns,
                    surfaces = std::move(surfaces), goals, ids, guide,
                    rebuild_topology, previous_topology, inspection_session,
                    rgb_camera, domain, state, limits,
-                   capture_cost, domain_revision, roi_revision,
+                   capture_cost, domain_revision, roi_revision, minimum_leg, settle, observation_wait,
+                   retry = std::move(retry), initial_scan, initial_anchor, attempted_scan_poses,
+                   scan_yaw_rate,
                    access_available](const auto &token) mutable {
     PlanResult out;
     out.phase = phase;
@@ -387,19 +417,103 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
     out.source_start = start;
     out.home = home;
     Cancel cancelled = [token] { return token->load(); };
+    const double input_age_s = std::max(
+        state.sample_stamp_ns > 0 && submit_ros_ns >= state.sample_stamp_ns
+            ? double(submit_ros_ns - state.sample_stamp_ns) * 1e-9 : 0.,
+        state.receipt_steady_ns > 0 && submit_steady_ns >= state.receipt_steady_ns
+            ? double(submit_steady_ns - state.receipt_steady_ns) * 1e-9 : 0.);
     try {
       // Candidate timing also rejects nominal sweep geometry. The executor
       // separately maintains the reaction/stopping certificate at 50Hz.
       const auto time_only = c.path_time_s;
-      c.path_time_s = [time_only, domain, state, limits, cancelled,
-                        horizon = c.max_local_path_m](
+      std::vector<AirborneRouteTime::FirstLeg> approaches;
+      Keys tried_prefixes;
+      Keys explained_prefixes;
+      auto certified_time = [&](const Path &route, double initial, double goal, bool face) {
+        auto ranking_limits = limits;
+        ranking_limits.collect_admission_blockage = false;
+        return airborne_route_time(domain, state, route, initial, goal, face, ranking_limits,
+                                   c.max_local_path_m, minimum_leg, settle, cancelled,
+                                   input_age_s);
+      };
+      const auto retain_blockage = [&](const Path &route, double initial, double yaw, bool face) {
+        if (out.observation || route.size() < 2 || explained_prefixes.size() >= 6 ||
+            !explained_prefixes.insert(key(route[1], map.resolution / 2.)).second)
+          return;
+        auto proof = airborne_route_time(domain, state, route, initial, yaw, face, limits,
+                                         c.max_local_path_m, minimum_leg, settle, cancelled,
+                                         input_age_s);
+        if (!proof.first_leg_blockage || !proof.first_leg_blockage->unknown_only)
+          return;
+        const auto &keys = proof.first_leg_blockage->unknown_keys;
+        out.observation = PlanResult::Observation{route, yaw, Keys(keys.begin(), keys.end()), {}};
+      };
+      if (retry && retry->blocked_route.size() > 1) {
+        retry->blocked_route.front() = start;
+        const auto &goal = retry->blocked_route[1];
+        const auto proof = certified_time({start, goal}, state.yaw_rad, retry->yaw_rad, phase == Phase::Return);
+        if (retry->missing.empty() && proof.duration_s && proof.first_leg &&
+            (proof.first_leg->goal - start).norm() > 1e-6 && phase != Phase::Return) {
+          const auto &first = *proof.first_leg;
+          const auto retreat = plan_known_free_path(map, first.goal, home, c, cancelled);
+          const auto back = certified_time(retreat, first.yaw_rad, first.yaw_rad, true);
+          if (back.duration_s && first.duration_s + *back.duration_s + c.reserve_s <= remaining) {
+            out.approach = PlanResult::Approach{first.goal, first.yaw_rad,
+                first.duration_s + *back.duration_s + c.reserve_s, back.footprint,
+                first.duration_scale, proof.footprint};
+            if (initial_scan)
+              out.initial_departure = out.approach;
+            return out;
+          }
+        }
+        if (proof.failure_reason == "UNKNOWN_MOTION_ENVELOPE")
+          retain_blockage({start, goal}, state.yaw_rad, retry->yaw_rad, phase == Phase::Return);
+      }
+      c.path_time_s = [&](
                           const Path &route, double initial, double goal,
                           bool face) -> std::optional<double> {
+        if (limits.robust_airborne_admission) {
+          auto proof = certified_time(route, initial, goal, face);
+          if (!proof.duration_s) {
+            const std::string category = proof.first_leg ? "later-leg " : "first-leg ";
+            const std::string direction = face ? "return " : "outbound ";
+            ++out.admission_rejections[direction + category + proof.failure_reason];
+          }
+          const bool outbound = !route.empty() && (route.front() - start).norm() <= 1e-6 && !face;
+          if (!proof.duration_s && outbound && approaches.size() < 6) {
+            auto first = proof.first_leg;
+            if (!first || (first->goal - start).norm() < minimum_leg) {
+              // A voxel route often begins with a short snap to its first
+              // cell centre. Prove a useful straight prefix before giving
+              // up on this candidate because the far portion is blocked.
+              const auto short_route = local_segment(route,
+                  std::min(c.max_local_path_m, minimum_leg + map.resolution));
+              if (short_route.size() > 1 && tried_prefixes.size() < 12 &&
+                  (short_route.back() - start).norm() >= minimum_leg &&
+                  tried_prefixes.insert(key(short_route.back(), map.resolution / 2.)).second) {
+                const auto short_proof = certified_time({start, short_route.back()}, initial, goal, false);
+                first = short_proof.first_leg;
+                if (short_proof.failure_reason == "UNKNOWN_MOTION_ENVELOPE")
+                  retain_blockage({start, short_route.back()}, initial, goal, false);
+              }
+            }
+            if (first && (first->goal - start).norm() >= minimum_leg &&
+                std::none_of(approaches.begin(), approaches.end(), [&](const auto &entry) {
+                  return (entry.goal - first->goal).norm() < map.resolution / 2.;
+                }))
+              approaches.push_back(*first);
+          }
+          if (!proof.first_leg && proof.failure_reason == "UNKNOWN_MOTION_ENVELOPE" &&
+              (!face || phase == Phase::Return) && !route.empty() &&
+              (route.front() - start).norm() <= 1e-6)
+            retain_blockage(route, initial, goal, face);
+          return proof.duration_s;
+        }
         // Facing a return leg can only lengthen its time law. Proving the
         // fastest no-yaw translation conservatively includes its slower sweep.
         if (!complete_and_local_motion_are_authorized(
                 domain, state, route, initial, face ? initial : goal,
-                limits, horizon, cancelled))
+                limits, c.max_local_path_m, cancelled))
           return {};
         return time_only(route, initial, goal, face);
       };
@@ -441,6 +555,18 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         out.detail = decision.detail;
         out.frontier_count = decision.frontier_count;
         out.candidate_count = decision.candidate_count;
+        if (limits.robust_airborne_admission && out.frontier) {
+          const auto &view = *out.frontier;
+          const auto go = certified_time(view.full_path_xyz, state.yaw_rad, view.goal_yaw_rad, false);
+          const auto back = certified_time(view.return_path_xyz, view.goal_yaw_rad, view.goal_yaw_rad, true);
+          if (go.duration_s && back.duration_s) {
+            out.explore_route_evidence = PlanResult::RouteEvidence{*go.duration_s, *back.duration_s,
+                                                                 go.footprint, back.footprint};
+            if (initial_scan && go.first_leg && (go.first_leg->goal - start).norm() >= map.resolution)
+              approaches.insert(approaches.begin(), *go.first_leg);
+          } else
+            out.frontier.reset();
+        }
       } else if (phase == Phase::Return) {
         out.path = plan_known_free_path(map, start, home, c, cancelled);
         if (!out.path.empty() && !c.path_time_s(out.path, c.current_yaw_rad,
@@ -460,9 +586,96 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           // Budget decides what can be executed this flight, not which
           // reachable modeled patches count toward its coverage obligation.
           out.inspection_classification_views.push_back(view);
-          if (*go + *back + c.reserve_s + capture_cost <= remaining)
+          if (*go + *back + c.reserve_s + capture_cost <= remaining) {
+            if (limits.robust_airborne_admission) {
+              const auto outbound = certified_time(view.path, state.yaw_rad, view.yaw_rad, false);
+              const auto returning = certified_time(view.return_path, view.yaw_rad, view.yaw_rad, true);
+              out.inspection_route_evidence.emplace(view.view_id,
+                  PlanResult::RouteEvidence{*go, *back, outbound.footprint, returning.footprint});
+            }
             out.inspection_views.push_back(view);
+          }
         }
+      }
+      if (initial_scan && out.frontier && approaches.empty()) {
+        const auto &view = *out.frontier;
+        const auto prefix = local_segment(view.full_path_xyz,
+                                          std::min(c.max_local_path_m, minimum_leg + map.resolution));
+        if (prefix.size() > 1) {
+          const auto local = certified_time({start, prefix.back()}, state.yaw_rad,
+                                            view.goal_yaw_rad, false);
+          if (local.first_leg && (local.first_leg->goal - start).norm() >= map.resolution)
+            approaches.insert(approaches.begin(), *local.first_leg);
+          else if (local.failure_reason == "UNKNOWN_MOTION_ENVELOPE")
+            retain_blockage({start, prefix.back()}, state.yaw_rad, view.goal_yaw_rad, false);
+        }
+      }
+      const bool no_route = (initial_scan || !out.frontier) &&
+          out.path.empty() && out.inspection_views.empty();
+      if (no_route && phase != Phase::Return) {
+        for (const auto &approach : approaches) {
+          const auto home_path = plan_known_free_path(map, approach.goal, home, c, cancelled);
+          auto back = certified_time(home_path, approach.yaw_rad, approach.yaw_rad, true);
+          if (!back.duration_s || approach.duration_s + *back.duration_s + c.reserve_s > remaining)
+            continue;
+          auto outbound = certified_time({start, approach.goal}, state.yaw_rad, approach.yaw_rad, false);
+          if (!outbound.duration_s || !outbound.first_leg ||
+              (outbound.first_leg->goal - approach.goal).norm() > 1e-6 ||
+              *outbound.duration_s + *back.duration_s + c.reserve_s > remaining)
+            continue;
+          out.approach = PlanResult::Approach{approach.goal, approach.yaw_rad,
+              *outbound.duration_s + *back.duration_s + c.reserve_s, back.footprint,
+              outbound.first_leg->duration_scale, outbound.footprint,
+              outbound.first_leg_footprint};
+          break;
+        }
+      }
+      if (initial_scan && out.approach)
+        out.initial_departure = out.approach;
+      if (out.observation && no_route && !out.approach) {
+        auto &observation = *out.observation;
+        auto hold = state;
+        hold.position_enu = start;
+        hold.velocity_enu.setZero();
+        hold.yaw_rate_radps = 0.;
+        const auto poses = targeted_observation_poses(map, c, start, hold.yaw_rad,
+                                                      observation.missing, cancelled, initial_anchor);
+        out.predicted_scan_poses = poses.size();
+        auto scan_limits = limits;
+        scan_limits.collect_admission_blockage = false;
+        if (initial_scan)
+          scan_limits.max_yaw_rate_radps = std::min(scan_limits.max_yaw_rate_radps, scan_yaw_rate);
+        std::array<unsigned, 3> trials{};
+        for (const auto &pose : poses) {
+          if (std::any_of(attempted_scan_poses.begin(), attempted_scan_poses.end(), [&](const auto &attempt) {
+                return (pose.position - attempt.position).norm() <= map.resolution / 2. &&
+                    std::abs(wrap_pi(pose.yaw_rad - attempt.yaw_rad)) < .02;
+              }))
+            continue;
+          const Vec3 offset = pose.position - start;
+          auto &trial = trials[offset.head<2>().norm() > map.resolution / 2. ? 2 :
+                              std::abs(offset.z()) > map.resolution / 2. ? 1 : 0];
+          if (trial >= 4)
+            continue;
+          ++trial;
+          auto scan = prepare_airborne_leg(domain, hold, pose.position, pose.yaw_rad,
+                                           scan_limits, 0., cancelled, build_motion_plan_nominal);
+          if (!scan.plan)
+            continue;
+          ++out.scan_motion_proofs;
+          // The retreat can differ from the blocked route that motivated this scan.
+          const auto from_scan = plan_known_free_path(map, pose.position, home, c, cancelled);
+          auto back = certified_time(from_scan, pose.yaw_rad, pose.yaw_rad, true);
+          const double cost = scan.plan->duration_s + settle + observation_wait;
+          if (back.duration_s) {
+            ++out.scan_retreat_proofs;
+            if (cost + *back.duration_s + c.reserve_s <= remaining)
+              observation.candidates.push_back({pose, cost, *back.duration_s, back.footprint,
+                                                scan.plan->reference_duration_scale});
+          }
+        }
+      } else {
+        out.observation.reset();
       }
     } catch (const PlanningCancelled &) {
       throw;
@@ -536,6 +749,12 @@ bool OffboardMissionNode::plan_changes_relevant(
   }
   if (result.revision == maps_.observation_revision)
     return false;
+  if (result.explore_route_evidence &&
+      (!admission_evidence_still_valid(result.revision, result.explore_route_evidence->outbound_footprint) ||
+       !admission_evidence_still_valid(result.revision, result.explore_route_evidence->return_footprint)))
+    return reject("stopping_envelope_evidence_changed");
+  if (!result.frontier && (result.approach || result.observation))
+    return false; // Adoption checks each candidate's certified retreat.
   if (!result.frontier)
     return reject("global_failure_without_region");
   Keys changed;
@@ -670,12 +889,22 @@ void OffboardMissionNode::prepare_explore() {
     if (result->phase != phase_)
       return;
     std::string reject_reason;
+    if (!result->frontier && !result->approach)
+      note_airborne_blockage();
     if (plan_changes_relevant(*result, &reject_reason)) {
       ++rejected_plan_results_;
       explore_plan_stamp_ = 0;
       explore_wait_ = "planning dependencies changed; recomputing viewpoint";
       auto fields = object();
       fields["reason"] = reject_reason;
+      fields["planner_result"] = planning_failure_name(result->failure);
+      fields["detail"] = result->detail;
+      if (!result->admission_rejections.empty()) {
+        auto reasons = object();
+        for (const auto &[reason, count] : result->admission_rejections)
+          reasons[reason] = integer(count);
+        fields["admission_rejections"] = reasons;
+      }
       fields["plan_latency_s"] = std::max(0.0, (ns() - plan_submitted_ns_) * 1e-9);
       fields["frontier_count"] = integer(int64_t(result->frontier_count));
       fields["candidate_count"] = integer(int64_t(result->candidate_count));
@@ -693,6 +922,8 @@ void OffboardMissionNode::prepare_explore() {
     roi_unknown_remaining_ = result->roi_unknown_remaining;
     roi_count_revision_ = result->task_roi_revision;
     if (!result->frontier) {
+      if (begin_airborne_approach(*result) || begin_airborne_observation(*result))
+        return;
       waypoints_.clear();
       explore_failure_ = result->failure;
       explore_wait_ = result->detail;
@@ -701,6 +932,16 @@ void OffboardMissionNode::prepare_explore() {
       fields["detail"] = result->detail;
       fields["frontier_count"] = integer(result->frontier_count);
       fields["candidate_count"] = integer(result->candidate_count);
+      if (result->observation) {
+        fields["unknown_stop_cells"] = integer(result->observation->missing.size());
+        fields["certified_scan_candidates"] = integer(result->observation->candidates.size());
+      }
+      if (!result->admission_rejections.empty()) {
+        auto reasons = object();
+        for (const auto &[reason, count] : result->admission_rejections)
+          reasons[reason] = integer(count);
+        fields["admission_rejections"] = reasons;
+      }
       event("explore_plan_unavailable", fields);
       if (result->failure == PlanningFailure::NoLocalCandidate &&
           !explore_global_search_) {
@@ -735,8 +976,10 @@ void OffboardMissionNode::prepare_explore() {
     const auto outbound = c.path_time_s(full, yaw_, plan.goal_yaw_rad, false);
     const auto returning = c.path_time_s(
         plan.return_path_xyz, plan.goal_yaw_rad, plan.goal_yaw_rad, true);
-    const double out = outbound ? *outbound + c.viewpoint_dwell_s : inf;
-    const double back = returning ? *returning : inf;
+    const bool robust = airborne_admission_enabled();
+    const double out = outbound ? std::max(*outbound + c.viewpoint_dwell_s,
+                                         robust ? plan.outbound_time_s : 0.) : inf;
+    const double back = returning ? std::max(*returning, robust ? plan.return_time_s : 0.) : inf;
     const double needed = out + back + c.reserve_s;
     if (plan.roi_mode == TaskRoiMode::Access) {
       const auto local = local_segment(full, c.max_local_path_m);
@@ -857,6 +1100,7 @@ void OffboardMissionNode::prepare_return() {
   if (!map_fresh()) {
     waypoints_.clear();
     explore_wait_ = "waiting for fresh 3D map to return";
+    note_airborne_blockage();
     return;
   }
   if (!waypoints_.empty() && !remaining_path_safe()) {
@@ -895,6 +1139,9 @@ void OffboardMissionNode::prepare_return() {
       check.insert(check.end(), result->path.begin() + 1, result->path.end());
     if (result->path.empty() ||
         !path_is_known_free(planning_domain_map(), check, config())) {
+      if (begin_airborne_observation(*result))
+        return;
+      note_airborne_blockage();
       waypoints_.clear();
       explore_wait_ = "no known-free 3D return path; holding";
       if (result->revision != maps_.observation_revision)
@@ -967,6 +1214,9 @@ void OffboardMissionNode::prepare_target() {
       target_plan_stamp_ = 0;
       return;
     }
+    if (result->inspection_views.empty() &&
+        (begin_airborne_approach(*result) || begin_airborne_observation(*result)))
+      return;
     inspection_.classify_views(result->inspection_classification_views);
     inspection_classified_revision_ = inspection_.model_revision();
     if (result->inspection_views.empty()) {
@@ -988,8 +1238,17 @@ void OffboardMissionNode::prepare_target() {
       auto go = current.path_time_s(view.path, yaw_, view.yaw_rad, false);
       auto back = current.path_time_s(view.return_path, view.yaw_rad,
                                       view.yaw_rad, true);
-      if (!go || !back ||
-          *go + *back + current.reserve_s +
+      double outbound_s = go.value_or(inf), return_s = back.value_or(inf);
+      if (airborne_admission_enabled()) {
+        const auto evidence = result->inspection_route_evidence.find(view.view_id);
+        if (evidence == result->inspection_route_evidence.end() ||
+            !admission_evidence_still_valid(result->revision, evidence->second.outbound_footprint) ||
+            !admission_evidence_still_valid(result->revision, evidence->second.return_footprint))
+          continue;
+        outbound_s = std::max(outbound_s, evidence->second.outbound_s);
+        return_s = std::max(return_s, evidence->second.return_s);
+      }
+      if (outbound_s + return_s + current.reserve_s +
                   d("inspection_capture_timeout_s") *
                       i("inspection_max_view_attempts") >
               remaining_flight())
@@ -999,18 +1258,26 @@ void OffboardMissionNode::prepare_target() {
           !path_is_known_free(planning_domain_map(), view.return_path,
                               config()))
         continue;
-      auto checked =
-          build_motion_plan(motion_domain(), motion_state(), view.path,
-                            view.yaw_rad, motion_limits());
-      if (!checked.plan)
-        continue;
-      attempted_inspection_views_.insert(view.view_id);
+      if (airborne_admission_enabled()) {
+        if (!set_local_route(view.path, current.max_local_path_m)) {
+          if (!reached(view.position))
+            continue;
+          waypoints_ = {view.position};
+        }
+        admission_approach_ = (waypoints_.back() - view.position).norm() > 1e-6;
+      } else {
+        auto checked = build_motion_plan(motion_domain(), motion_state(), view.path,
+                                         view.yaw_rad, motion_limits());
+        if (!checked.plan)
+          continue;
+        route_origin_ = *position_;
+        waypoints_.assign(checked.plan->route.begin() + 1, checked.plan->route.end());
+        if (waypoints_.empty())
+          waypoints_.push_back(view.position);
+      }
+      if (!admission_approach_)
+        attempted_inspection_views_.insert(view.view_id);
       inspection_view_ = view;
-      route_origin_ = *position_;
-      waypoints_.assign(checked.plan->route.begin() + 1,
-                        checked.plan->route.end());
-      if (waypoints_.empty())
-        waypoints_.push_back(view.position);
       goal_ids_.clear();
       goal_ids_[waypoints_.size() - 1] = view.view_id;
       waypoint_ = 0;
@@ -1048,6 +1315,637 @@ std::pair<Path, std::vector<int>> OffboardMissionNode::remaining_goals() const {
       }
   }
   return {goals, ids};
+}
+
+bool OffboardMissionNode::airborne_admission_enabled() const {
+  return b("motion_envelope_admission_enabled") &&
+      (phase_ == Phase::Explore || phase_ == Phase::Target || phase_ == Phase::Return);
+}
+
+bool OffboardMissionNode::targeted_initial_scan_enabled() const {
+  return phase_ == Phase::Scan && b("motion_envelope_admission_enabled") &&
+      b("motion_targeted_initial_scan_enabled");
+}
+
+static void add_first_leg_geometry(JsonValue &fields, const PlanResult::Approach &depart) {
+  if (!depart.first_leg_footprint)
+    return;
+  fields["first_leg_box_min"] = vector_json(depart.first_leg_footprint->minimum, 6);
+  fields["first_leg_box_max"] = vector_json(depart.first_leg_footprint->maximum, 6);
+}
+
+static double admission_input_age_s(const MotionState &state, int64_t ros_now,
+                                    int64_t steady_now) {
+  return std::max(
+      state.sample_stamp_ns > 0 && ros_now >= state.sample_stamp_ns
+          ? double(ros_now - state.sample_stamp_ns) * 1e-9 : 0.,
+      state.receipt_steady_ns > 0 && steady_now >= state.receipt_steady_ns
+          ? double(steady_now - state.receipt_steady_ns) * 1e-9 : 0.);
+}
+
+static JsonValue initial_intent_fields(const PlanResult::Approach &depart, uint64_t generation) {
+  auto fields = object();
+  fields["intent"] = "first_leg";
+  fields["goal_enu_m"] = vector_json(depart.goal, 6);
+  fields["yaw_rad"] = number(depart.yaw_rad, 6);
+  fields["reference_duration_scale"] = number(depart.duration_scale, 6);
+  fields["generation"] = integer(generation);
+  add_first_leg_geometry(fields, depart);
+  return fields;
+}
+
+bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
+  // The certified descent changes the hold but not the map/coverage state.
+  // Re-enter the scan at the new hold so the targeted poses and their
+  // certificates see a coverage state equivalent to the C baseline.
+  if (initial_scan_rescan_target_) {
+    const auto hold = motion_->report();
+    if (!hold.valid || !hold.stopped ||
+        hold.certificate_kind != MotionCertificateKind::AirborneStrict)
+      return true;
+    initial_scan_rescan_target_.reset();
+    // Anchor the rebuilt scan on the measured hold, not the planned point.
+    const Vec3 anchor = hold.sample.position_enu;
+    enter_scan(anchor);
+    // The C baseline is one certified descent; keep further descent for the
+    // separate multi-DOF branch.
+    initial_scan_descent_attempted_ = true;
+    auto fields = object();
+    fields["anchor_enu"] = vector_json(anchor, 6);
+    event("initial_scan_rescan_started", fields);
+    return true;
+  }
+  if (coverage_ok && rotating_) {
+    rotating_ = false;
+    hover_since_ = 0;
+    stop_motion("settle before checking actual exploration departure");
+  }
+  if (planning_) {
+    stop_motion("holding while the first exploration leg is checked");
+    auto result = planner_.take();
+    if (!result)
+      return true;
+    planning_ = false;
+    scan_wait_ = result->detail;
+    const auto hold = motion_->report();
+    const bool context = hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
+        hold.certificate_kind == MotionCertificateKind::AirborneStrict &&
+        result->map_epoch == maps_.map_epoch &&
+        result->camera_revision == camera_revision_ &&
+        result->navigation_domain_revision == navigation_domain_revision_ &&
+        result->task_roi_revision == task_roi_revision_ &&
+        (hold.sample.position_enu - result->source_start).norm() <= 1e-6 &&
+        std::abs(wrap_pi(hold.sample.yaw_rad - result->configuration.current_yaw_rad)) <= 1e-6;
+    if (coverage_ok && context && result->initial_departure &&
+        remaining_flight() >= result->initial_departure->required_s &&
+        admission_evidence_still_valid(result->revision, result->initial_departure->outbound_footprint) &&
+        admission_evidence_still_valid(result->revision, result->initial_departure->return_footprint)) {
+      initial_scan_handoff_ = InitialScanHandoff{*result->initial_departure, result->source_start,
+          hold.sample.yaw_rad, maps_.map_epoch, maps_.observation_revision, localization_epoch_,
+          camera_revision_, hold.authorization_revision, std::move(result->frontier)};
+      scan_wait_ = "waiting for exact first exploration leg preflight";
+      return true;
+    }
+    auto fields = object();
+    fields["intent"] = "first_leg";
+    fields["authorized"] = false;
+    fields["reason"] = !context ? "admission context changed" :
+        result->detail.empty() ? "first leg or certified retreat unavailable" : result->detail;
+    fields["initial_missing"] = integer(result->observation ? result->observation->missing.size() : 0);
+    if (result->observation) {
+      auto cells = array();
+      for (const auto &key : result->observation->missing) {
+        if (cells.size() >= 4096)
+          break;
+        cells.append(vector_json(center(key, maps_.map.resolution), 3));
+      }
+      fields["missing_cells"] = cells;
+      fields["missing_resolution_m"] = number(maps_.map.resolution, 6);
+    }
+    fields["predicted_scan_poses"] = integer(result->predicted_scan_poses);
+    fields["scan_motion_proofs"] = integer(result->scan_motion_proofs);
+    fields["scan_retreat_proofs"] = integer(result->scan_retreat_proofs);
+    auto rejections = object();
+    for (const auto &[reason, count] : result->admission_rejections)
+      rejections[reason] = integer(count);
+    fields["admission_rejections"] = rejections;
+    if (result->initial_departure)
+      add_first_leg_geometry(fields, *result->initial_departure);
+    fields["navigation_age_s"] = number(
+        admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
+    event("initial_scan_intent_checked", fields);
+    if (coverage_ok && begin_initial_scan_descent())
+      return true;
+    if (context && begin_airborne_observation(*result))
+      return true;
+    if (!coverage_ok)
+      return false;
+  }
+  if (!coverage_ok && (initial_scan_probe_used_ || rotating_ || !hover_since_ ||
+                       age(hover_since_) < d("initial_scan_hover_s")))
+    return false;
+  const auto hold = motion_->report();
+  if (!motion_stopped() || !hold.valid || !hold.stopped ||
+      hold.certificate_kind != MotionCertificateKind::AirborneStrict) {
+    scan_wait_ = "waiting for strict HOLD before checking the actual first leg";
+    return coverage_ok;
+  }
+  if (age(explore_plan_stamp_) >= d("explore_min_replan_interval_s")) {
+    initial_scan_probe_used_ = true;
+    explore_plan_stamp_ = ns();
+    stop_motion("holding while the first exploration leg is checked");
+    submit_plan(Phase::Explore);
+    scan_wait_ = "checking the actual first exploration leg";
+  }
+  return coverage_ok || planning_;
+}
+
+void OffboardMissionNode::reject_initial_scan_handoff(const std::string &reason) {
+  auto fields = initial_intent_fields(initial_scan_handoff_->departure, motion_generation_);
+  fields["authorized"] = false;
+  fields["reason"] = reason;
+  fields["navigation_age_s"] = number(
+      admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
+  event("initial_scan_intent_checked", fields);
+  initial_scan_handoff_.reset();
+  phase_ = Phase::Scan;
+  waypoints_.clear();
+  admission_approach_ = false;
+  explore_goal_.reset();
+  scan_wait_ = reason;
+  explore_plan_stamp_ = ns();
+  stop_motion(reason);
+}
+
+bool OffboardMissionNode::handle_initial_scan_handoff() {
+  if (!initial_scan_handoff_)
+    return false;
+  const auto report = motion_->report();
+  const auto &intent = *initial_scan_handoff_;
+  if (phase_ == Phase::Explore && report.admission_generation &&
+      *report.admission_generation == motion_generation_)
+    initial_scan_handoff_->dispatched = true;
+  if (intent.dispatched)
+    return false;
+  if (!(age(scan_entered_) < d("initial_scan_timeout_s")) ||
+      intent.map_epoch != maps_.map_epoch || intent.localization_epoch != localization_epoch_ ||
+      intent.camera_revision != camera_revision_ || intent.authorization_revision != report.authorization_revision ||
+      remaining_flight() < intent.departure.required_s ||
+      !admission_evidence_still_valid(intent.map_revision, intent.departure.outbound_footprint) ||
+      !admission_evidence_still_valid(intent.map_revision, intent.departure.return_footprint) ||
+      (report.mode == MotionMode::Hold &&
+       ((report.sample.position_enu - intent.anchor).norm() > 1e-6 ||
+        std::abs(wrap_pi(report.sample.yaw_rad - intent.anchor_yaw)) > 1e-6))) {
+    reject_initial_scan_handoff("first exploration leg certificate context changed");
+    return true;
+  }
+  if (motion_permit_ && (motion_target_ - intent.departure.goal).norm() <= 1e-6 &&
+      report.mode == MotionMode::Hold && report.reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0) {
+    reject_initial_scan_handoff(report.reason);
+    return true;
+  }
+  if (phase_ != Phase::Scan)
+    return false;
+  const auto [data_ready, data_reason] = scan_data_ready();
+  if (!data_ready || !camera_ready()) {
+    reject_initial_scan_handoff(data_ready ? "camera evidence changed" : data_reason);
+    return true;
+  }
+  const auto [stop, reason] = safety_required(intent.departure.goal);
+  if (stop) {
+    reject_initial_scan_handoff(reason);
+    return true;
+  }
+  if (!motion_stopped())
+    return true;
+  motion_brake_requested_ = false;
+  update_motion_input(intent.departure.goal, intent.departure.yaw_rad, true, "first exploration leg preflight");
+  if (!report.valid || !report.stopped || report.mode != MotionMode::Hold ||
+      report.certificate_kind != MotionCertificateKind::AirborneStrict ||
+      !report.admission_prepared_generation || *report.admission_prepared_generation != motion_generation_)
+    return true;
+
+  auto fields = initial_intent_fields(intent.departure, motion_generation_);
+  fields["authorized"] = true;
+  fields["reason"] = "exact first leg prepared from strict HOLD";
+  fields["navigation_age_s"] = number(
+      admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
+  event("initial_scan_intent_checked", fields);
+  fields["coverage_fraction"] = scan_coverage_.fraction();
+  fields["accepted_observations"] = integer(scan_accepted_observations_);
+  fields["known_grid_cells"] = integer(grid_known_);
+  event("initial_scan_complete", fields);
+  auto accepted = std::move(*initial_scan_handoff_);
+  enter_explore();
+  initial_scan_handoff_ = std::move(accepted);
+  const auto &departure = initial_scan_handoff_->departure;
+  waypoints_ = {departure.goal};
+  route_origin_ = initial_scan_handoff_->anchor;
+  explore_yaw_ = departure.yaw_rad;
+  if (const auto &view = initial_scan_handoff_->viewpoint) {
+    explore_goal_ = view->goal_xyz;
+    selected_region_id_ = view->selected_region_id;
+    set_roi_mode(view->roi_mode);
+  }
+  admission_approach_ = !explore_goal_ || (*explore_goal_ - departure.goal).norm() > 1e-6;
+  publish_path();
+  update_motion_input(departure.goal, departure.yaw_rad, true, "verified first exploration leg");
+  return true;
+}
+
+void OffboardMissionNode::note_airborne_blockage() {
+  if (airborne_admission_enabled() && !admission_stay_.started_ns)
+    admission_stay_.started_ns = ns();
+}
+
+bool OffboardMissionNode::admission_evidence_still_valid(
+    int64_t revision, const std::optional<MotionSafetyBox> &footprint) const {
+  if (!map_fresh())
+    return false;
+  if (!footprint || revision == maps_.observation_revision)
+    return true;
+  Keys changed;
+  if (!maps_.changes_since(revision, changed))
+    return false;
+  const double resolution = maps_.map.resolution;
+  for (const auto &cell : changed) {
+    if (maps_.map.free.count(cell) && !maps_.map.occupied.count(cell))
+      continue;
+    const Vec3 p = center(cell, resolution);
+    if ((p.array() + resolution / 2. + 1e-9 >= footprint->minimum.array()).all() &&
+        (p.array() - resolution / 2. - 1e-9 <= footprint->maximum.array()).all())
+      return false;
+  }
+  return true;
+}
+
+bool OffboardMissionNode::begin_initial_scan_descent() {
+  if (initial_scan_descent_attempted_)
+    return false;
+  initial_scan_descent_attempted_ = true;
+  const double drop = d("initial_scan_descent_m");
+  auto fields = object();
+  fields["drop_m"] = number(drop, 6);
+  const auto hold = motion_->report();
+  if (!(drop > 0.) || !hold.valid || !hold.stopped ||
+      hold.mode != MotionMode::Hold ||
+      hold.certificate_kind != MotionCertificateKind::AirborneStrict) {
+    fields["accepted"] = false;
+    fields["reason"] = drop > 0. ? "no strict HOLD" : "descent disabled";
+    event("initial_scan_certified_descent", fields);
+    return false;
+  }
+  const Vec3 start = hold.sample.position_enu;
+  const Vec3 lower = start - Vec3(0., 0., drop);
+  const double age = admission_input_age_s(motion_state(), ns(), steady_ns());
+  fields["age_s"] = number(age, 6);
+  auto plan = build_motion_plan(motion_domain(), motion_state(), {start, lower},
+                                hold.sample.yaw_rad, motion_limits(), {}, age);
+  if (!plan.plan) {
+    fields["accepted"] = false;
+    fields["reason"] = plan.reason;
+    event("initial_scan_certified_descent", fields);
+    return false;
+  }
+  if (plan.plan->duration_s + d("motion_landing_reserve_s") > remaining_flight()) {
+    fields["accepted"] = false;
+    fields["reason"] = "insufficient return reserve for descent";
+    event("initial_scan_certified_descent", fields);
+    return false;
+  }
+  fields["accepted"] = true;
+  fields["duration_s"] = number(plan.plan->duration_s, 6);
+  if (!plan.plan->safety_boxes.empty()) {
+    MotionSafetyBox box = plan.plan->safety_boxes.front();
+    for (const auto &other : plan.plan->safety_boxes) {
+      box.minimum = box.minimum.cwiseMin(other.minimum);
+      box.maximum = box.maximum.cwiseMax(other.maximum);
+    }
+    fields["box_min"] = vector_json(box.minimum, 6);
+    fields["box_max"] = vector_json(box.maximum, 6);
+  }
+  event("initial_scan_certified_descent", fields);
+  scan_anchor_ = lower;
+  // The targeted scan poses are anchored at the original scan anchor. After
+  // the certified descent the new hold is the anchor, so update it too;
+  // otherwise the lower scan band (and its certified candidates) is lost.
+  scan_original_anchor_ = lower;
+  ++scan_moves_;
+  scan_move_started_ = ns();
+  rotating_ = false;
+  hover_since_ = 0;
+  update_motion_input(lower, hold.sample.yaw_rad, true, "certified initial-scan descent");
+  initial_scan_rescan_target_ = lower;
+  scan_wait_ = "certified initial-scan descent";
+  return true;
+}
+
+bool OffboardMissionNode::begin_airborne_observation(PlanResult &result) {
+  const bool initial = targeted_initial_scan_enabled();
+  if ((!airborne_admission_enabled() && !initial) || !result.observation || !motion_)
+    return false;
+  note_airborne_blockage();
+  const auto hold = motion_->report();
+  if (!hold.valid || !hold.stopped || hold.mode != MotionMode::Hold ||
+      hold.certificate_kind != MotionCertificateKind::AirborneStrict ||
+      !motion_stopped() || !map_fresh() ||
+      (*position_ - result.source_start).norm() > maps_.map.resolution / 2.)
+    return false;
+  auto &observation = *result.observation;
+  const auto usable = [&](const auto &item) {
+    const auto same_pose = [&](const TargetedObservationPose &previous) {
+      return (item.pose.position - previous.position).norm() <= maps_.map.resolution / 2. &&
+          std::abs(wrap_pi(item.pose.yaw_rad - previous.yaw_rad)) <= .02;
+    };
+    const bool repeated = initial ?
+        std::any_of(initial_scan_attempted_.begin(), initial_scan_attempted_.end(), same_pose) :
+        last_admission_scan_pose_ && same_pose(*last_admission_scan_pose_);
+    const bool unchanged = (item.pose.position - hold.sample.position_enu).norm() <= 1e-6 &&
+        std::abs(wrap_pi(item.pose.yaw_rad - hold.sample.yaw_rad)) <= .02;
+    if (repeated || unchanged ||
+        !admission_evidence_still_valid(result.revision, item.return_footprint))
+      return false;
+    if (initial)
+      return scan_moves_ < std::min(4, i("initial_scan_max_moves")) &&
+          item.required_s <= d("initial_scan_timeout_s") - age(scan_entered_) &&
+          item.required_s <= remaining_flight() - config().reserve_s - item.return_s;
+    return admission_stay_.can_try(ns(), remaining_flight(), item.return_s,
+                                   config().reserve_s, item.required_s);
+  };
+  auto candidate = observation.candidates.end();
+  double best_gain = 0.;
+  for (auto item = observation.candidates.begin(); item != observation.candidates.end(); ++item) {
+    const double gain = (item->pose.visible_count + .25 * item->pose.potential_count) / item->required_s;
+    if (gain > best_gain && usable(*item)) {
+      candidate = item;
+      best_gain = gain;
+    }
+  }
+  if (candidate == observation.candidates.end())
+    return false;
+
+  const size_t selected = size_t(candidate - observation.candidates.begin());
+  const Vec3 offset = candidate->pose.position - hold.sample.position_enu;
+  const double half_cell = maps_.map.resolution / 2.;
+  const std::string action = offset.head<2>().norm() > half_cell ? "lateral" :
+      std::abs(offset.z()) > half_cell ? "height" : "yaw";
+  airborne_observation_.emplace(ActiveAirborneObservation{
+      std::move(observation), selected, 0, latest_depth_observation_id_, maps_.map_epoch,
+      localization_epoch_, int64_t(hold.authorization_revision), camera_revision_,
+      maps_.observation_revision, maps_.observation_revision, 0, 0, 0, action});
+  waypoints_.clear();
+  admission_approach_ = false;
+  const auto &scan = airborne_observation_->plan.candidates[selected];
+  if (initial) {
+    ++scan_moves_;
+    initial_scan_attempted_.push_back(scan.pose);
+    scan_wait_ = "targeted " + airborne_observation_->action + " observation";
+    return true;
+  }
+  last_admission_scan_pose_ = scan.pose;
+  auto fields = object();
+  fields["initial_missing"] = integer(airborne_observation_->plan.missing.size());
+  fields["attempt"] = integer(admission_stay_.attempts + 1);
+  fields["goal_enu_m"] = vector_json(scan.pose.position);
+  fields["yaw_rad"] = number(scan.pose.yaw_rad, 6);
+  fields["return_margin_s"] = number(remaining_flight() - config().reserve_s - scan.return_s, 6);
+  event("motion_admission_scan_started", fields);
+  return true;
+}
+
+bool OffboardMissionNode::begin_airborne_approach(const PlanResult &result) {
+  if (!airborne_admission_enabled() || !result.approach || !motion_ || !motion_stopped() ||
+      !admission_evidence_still_valid(result.revision, result.approach->return_footprint))
+    return false;
+  const auto &approach = *result.approach;
+  const auto hold = motion_->report();
+  if (remaining_flight() < approach.required_s || !hold.valid || !hold.stopped ||
+      hold.certificate_kind != MotionCertificateKind::AirborneStrict ||
+      (*position_ - result.source_start).norm() > maps_.map.resolution / 2.)
+    return false;
+  admission_approach_ = set_local_route({*position_, approach.goal}, config().max_local_path_m);
+  if (admission_approach_) {
+    explore_yaw_ = approach.yaw_rad;
+    if (phase_ == Phase::Target)
+      inspection_view_.reset();
+  }
+  return admission_approach_;
+}
+
+bool OffboardMissionNode::update_airborne_observation(const MotionUpdate &report) {
+  auto &observation = *airborne_observation_;
+  const auto &scan = observation.plan.candidates[observation.candidate];
+  const bool initial = targeted_initial_scan_enabled();
+  const bool expired = initial ? !(age(scan_entered_) < d("initial_scan_timeout_s")) :
+      admission_stay_.remaining_s(ns()) <= 0.;
+  const auto [stop, reason] = safety_required(scan.pose.position);
+  const bool context_valid = !expired && observation.map_epoch == maps_.map_epoch &&
+      observation.localization_epoch == localization_epoch_ &&
+      observation.camera_revision == camera_revision_ &&
+      observation.authorization_revision == int64_t(report.authorization_revision) &&
+      admission_evidence_still_valid(observation.return_proof_revision, scan.return_footprint) &&
+      remaining_flight() > config().reserve_s + scan.return_s;
+  if (context_valid)
+    observation.return_proof_revision = maps_.observation_revision;
+  const bool rejected = observation.generation && report.mode == MotionMode::Hold &&
+      report.reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0 &&
+      (motion_target_ - scan.pose.position).norm() <= 1e-6 &&
+      std::abs(wrap_pi(motion_target_yaw_ - scan.pose.yaw_rad)) < .02;
+  const bool strict_hold = report.valid && report.stopped && report.mode == MotionMode::Hold &&
+      report.certificate_kind == MotionCertificateKind::AirborneStrict;
+  if (context_valid && !rejected && !stop && !observation.aborting) {
+    if (motion_stopped())
+      motion_brake_requested_ = false;
+    safety(false, "");
+    if (!observation.generation && (!strict_hold || !motion_stopped()))
+      return true;
+    update_motion_input(scan.pose.position, scan.pose.yaw_rad, true, "targeted observation");
+    if (!observation.generation) {
+      observation.generation = motion_generation_;
+      if (initial) {
+        auto fields = object();
+        fields["generation"] = integer(observation.generation);
+        fields["action"] = observation.action;
+        fields["goal_enu_m"] = vector_json(scan.pose.position, 6);
+        fields["yaw_rad"] = number(scan.pose.yaw_rad, 6);
+        fields["reference_duration_scale"] = number(scan.duration_scale, 6);
+        fields["attempt"] = integer(scan_moves_);
+        event("initial_scan_targeted_action_started", fields);
+      }
+    }
+    const bool admitted = report.admission_generation &&
+        *report.admission_generation == observation.generation;
+    if (admitted && report.mode == MotionMode::Tracking && !observation.tracking_sample_ns)
+      observation.tracking_sample_ns = report.admission_sample_stamp_ns;
+    const bool settled = admitted && strict_hold &&
+        motion_stopped() && reached(scan.pose.position, maps_.map.resolution / 2.) &&
+        std::abs(wrap_pi(yaw_ - scan.pose.yaw_rad)) <= d("yaw_acceptance_rad");
+    if (!settled)
+      return true;
+    if (!observation.aligned_ns) {
+      observation.aligned_ns = ns();
+      observation.stop_sample_ns = report.admission_sample_stamp_ns;
+    }
+  } else {
+    observation.aborting = true;
+    const std::string abort_reason = expired ? "targeted observation deadline" :
+        rejected ? report.reason : reason.empty() ? "targeted observation invalidated" : reason;
+    safety(true, abort_reason);
+    stop_motion(abort_reason);
+    if (!strict_hold || !motion_stopped())
+      return true;
+  }
+
+  const int64_t now = ns();
+  const int64_t dwell = int64_t(d("explore_viewpoint_dwell_s") * 1e9);
+  const Vec3 travel = report.admission_goal_enu - report.admission_start_enu;
+  const auto match = std::find_if(admission_depth_evidence_.rbegin(), admission_depth_evidence_.rend(),
+      [&](const FusedDepthEvidence &frame) {
+        if (frame.id <= observation.observation_id || frame.sequence > maps_.committed_status_sequence())
+          return false;
+        const bool endpoint = frame.sample_ns >= observation.aligned_ns + dwell &&
+            (frame.position - scan.pose.position).norm() <= maps_.map.resolution / 2. &&
+            std::abs(wrap_pi(frame.yaw_rad - scan.pose.yaw_rad)) <= d("yaw_acceptance_rad");
+        const bool in_motion = observation.tracking_sample_ns > 0 &&
+            frame.sample_ns >= observation.tracking_sample_ns &&
+            frame.sample_ns <= observation.stop_sample_ns;
+        if (!in_motion)
+          return endpoint && stamp_reason(frame.sample_ns, now, d("initial_scan_max_sensor_age_s"),
+                                          d("max_future_stamp_skew_s")).empty();
+        const double fraction = travel.squaredNorm() > 1e-12 ?
+            std::clamp((frame.position - report.admission_start_enu).dot(travel) / travel.squaredNorm(), 0., 1.) : 0.;
+        const Vec3 nearest = report.admission_start_enu + fraction * travel;
+        return (frame.position - nearest).norm() <= d("initial_scan_max_position_error_m");
+      });
+  const bool fresh_observation = !observation.aborting && match != admission_depth_evidence_.rend();
+  size_t freed = 0, occupied = 0;
+  if (fresh_observation && maps_.observation_revision > observation.start_map_revision) {
+    Keys changed;
+    if (maps_.changes_since(observation.start_map_revision, changed)) {
+      for (const auto &cell : observation.plan.missing) {
+        if (!changed.count(cell))
+          continue;
+        occupied += maps_.map.occupied.count(cell);
+        freed += maps_.map.free.count(cell) && !maps_.map.occupied.count(cell);
+      }
+    }
+  }
+  if (!observation.aborting && !freed && !occupied &&
+      age(observation.aligned_ns) < d("initial_scan_heading_timeout_s") + d("explore_viewpoint_dwell_s"))
+    return true;
+  if (!initial)
+    admission_stay_.record_result(freed > 0 && occupied == 0);
+  auto fields = object();
+  fields["generation"] = integer(observation.generation);
+  fields["action"] = observation.action;
+  fields["new_free"] = integer(freed);
+  fields["new_occupied"] = integer(occupied);
+  fields["attempt"] = integer(initial ? scan_moves_ : admission_stay_.attempts);
+  fields["stop_sample_ns"] = integer(observation.stop_sample_ns);
+  fields["observation_sample_ns"] = fresh_observation ? integer(match->sample_ns) : JsonValue();
+  if (fresh_observation) {
+    fields["observation_position_enu_m"] = vector_json(match->position, 6);
+    fields["observation_yaw_rad"] = number(match->yaw_rad, 6);
+    fields["tilt_rad"] = number(match->tilt_rad, 6);
+    if (match->pitch_rad)
+      fields["pitch_rad"] = number(*match->pitch_rad, 6);
+  }
+  fields["reason"] = observation.aborting ? "scan stopped" :
+      occupied ? "occupied" : freed ? "new free evidence" : "no usable evidence";
+  if (!initial || observation.generation)
+    event(initial ? "initial_scan_targeted_action_finished" : "motion_admission_scan_finished", fields);
+
+  if (freed && !occupied) {
+    admission_retry_.emplace();
+    admission_retry_->blocked_route = std::move(observation.plan.blocked_route);
+    admission_retry_->yaw_rad = observation.plan.yaw_rad;
+  }
+  if (initial) {
+    scan_anchor_ = report.sample.position_enu;
+    rotating_ = false;
+    hover_since_ = 0;
+  }
+  airborne_observation_.reset();
+  explore_plan_stamp_ = target_plan_stamp_ = return_plan_stamp_ = 0;
+  return false;
+}
+
+bool OffboardMissionNode::finish_airborne_leg(const MotionUpdate &report, const Vec3 &requested) {
+  if (waypoints_.empty())
+    return false;
+  if (!report.valid || !report.stopped || report.mode != MotionMode::Hold ||
+      !report.admission_generation || *report.admission_generation != motion_generation_ ||
+      (report.sample.position_enu - report.admission_goal_enu).norm() > 1e-6 ||
+      !reached(report.admission_goal_enu))
+    return false;
+
+  const bool moved = (report.admission_goal_enu - report.admission_start_enu).norm() > 1e-6;
+  if (moved && *report.admission_generation != stopped_admission_generation_) {
+    stopped_admission_generation_ = *report.admission_generation;
+    auto fields = object();
+    fields["generation"] = integer(stopped_admission_generation_);
+    fields["start_enu_m"] = vector_json(report.admission_start_enu, 6);
+    fields["goal_enu_m"] = vector_json(report.admission_goal_enu, 6);
+    fields["yaw_rad"] = number(report.sample.yaw_rad, 6);
+    fields["stop_sample_ns"] = integer(report.admission_sample_stamp_ns);
+    fields["reference_duration_scale"] = number(report.reference_duration_scale, 6);
+    event("motion_admission_leg_stopped", fields);
+    admission_stay_ = {};
+    last_admission_scan_pose_.reset();
+  }
+  if ((report.admission_goal_enu - requested).norm() > 1e-6) {
+    ++motion_generation_;
+    return false;
+  }
+  if (initial_scan_handoff_ && initial_scan_handoff_->dispatched)
+    initial_scan_handoff_.reset();
+  if (admission_approach_ && waypoint_ + 1 == waypoints_.size()) {
+    waypoints_.clear();
+    admission_approach_ = false;
+    inspection_view_.reset();
+    return false;
+  }
+  return true;
+}
+
+bool OffboardMissionNode::update_admission_deadline() {
+  if (!airborne_admission_enabled() || !admission_stay_.started_ns ||
+      admission_stay_.remaining_s(ns()) > 0.)
+    return false;
+  const auto report = motion_->report();
+  if (!airborne_observation_ && report.mode == MotionMode::Tracking &&
+      report.admission_generation && *report.admission_generation == motion_generation_)
+    return false;
+  if (!airborne_observation_ && report.valid && report.stopped && report.mode == MotionMode::Hold &&
+      report.admission_generation && *report.admission_generation == motion_generation_ &&
+      (report.admission_start_enu - report.admission_goal_enu).norm() > 1e-6 &&
+      (report.sample.position_enu - report.admission_goal_enu).norm() < 1e-6 &&
+      reached(report.admission_goal_enu))
+    return false; // Record the completed leg before evaluating any new station.
+  if (report.valid && (report.mode == MotionMode::Tracking || report.mode == MotionMode::Braking)) {
+    stop_motion("motion admission station deadline; finish the certified stop");
+    return true;
+  }
+  const std::string reason = "motion admission station deadline exhausted";
+  auto fields = object();
+  fields["reason"] = reason;
+  fields["attempts"] = integer(admission_stay_.attempts);
+  event("motion_admission_fallback", fields);
+  if (phase_ == Phase::Target)
+    finish_inspection(reason);
+  else if (phase_ == Phase::Explore)
+    enter_return(reason);
+  else if (return_goal_ && reached(*return_goal_) && motion_stopped() && report.valid &&
+           report.mode == MotionMode::Hold &&
+           report.certificate_kind == MotionCertificateKind::AirborneStrict) {
+    // The normal return dwell and authorization own descent at home.
+    airborne_observation_.reset();
+    admission_stay_ = {};
+    prepare_return();
+  } else {
+    fault(reason + "; no certified return, configured PX4 takeover required");
+  }
+  return true;
 }
 Path OffboardMissionNode::inspection_goals(const Vec3 &target) const {
   if (!position_)

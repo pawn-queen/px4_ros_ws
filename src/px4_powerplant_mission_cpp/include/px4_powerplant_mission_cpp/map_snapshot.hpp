@@ -46,6 +46,7 @@ struct MapSnapshotReceiver {
   bool commit(const std::string &frame, int64_t now,
               int64_t monotonic_now = 0);
   bool fresh(int64_t now, double max_age, int64_t monotonic_now = 0) const;
+  int64_t committed_status_sequence() const { return committed_status_sequence_; }
   // Main-thread query only. False means the basis cannot be verified (epoch,
   // resolution or bounded history gap); callers must reject the old plan.
   bool changes_since(int64_t previous, Keys &changed) const;

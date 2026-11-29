@@ -426,15 +426,15 @@ MotionLimits OffboardMissionNode::strict_motion_limits() const {
       d("motion_tracking_velocity_tolerance_mps");
   l.sigma_multiplier = d("motion_sigma_multiplier");
   l.map_margin_m = d("motion_map_margin_m");
-  l.body_radius_m = d("motion_body_radius_m");
+  l.body_radius_m = d("motion_airborne_body_radius_m");
   l.tracking_guard.enabled = b("motion_tracking_soft_guard_enabled");
   l.tracking_guard.trigger_ratio = d("motion_tracking_soft_trigger_ratio");
   l.tracking_guard.recover_ratio = d("motion_tracking_soft_recover_ratio");
   l.tracking_guard.recovery_wait_s = d("motion_tracking_recovery_wait_s");
   l.tracking_guard.recovery_dwell_s = d("motion_tracking_recovery_dwell_s");
   l.tracking_guard.recovery_min_samples = uint32_t(i("motion_tracking_recovery_min_samples"));
-  l.body_z_min_m = d("motion_body_z_min_m");
-  l.body_z_max_m = d("motion_body_z_max_m");
+  l.body_z_min_m = d("motion_airborne_body_z_min_m");
+  l.body_z_max_m = d("motion_airborne_body_z_max_m");
   l.stop_speed_mps = d("motion_settle_speed_mps");
   l.max_state_age_s = std::min(d("max_localization_age_s"),d("motion_input_timeout_s"));
   l.max_control_gap_s = d("motion_reaction_time_s");
@@ -452,6 +452,8 @@ MotionLimits OffboardMissionNode::motion_limits() const {
   if (b("takeoff_ground_support_enabled") &&
       takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict) {
     l = takeoff_transition_limits(l, s("takeoff_transition_policy_id"));
+    // takeoff_transition_limits owns the takeoff/ground body envelope; the
+    // 60 deg airborne envelope stays in strict_motion_limits only.
     l.reference_governor = b("takeoff_reference_governor_enabled");
   }
   if (phase_ == Phase::Takeoff &&
@@ -560,36 +562,68 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     update_px4_takeoff_input();
     return;
   }
-  if ((target - motion_target_).norm() > 1e-6 ||
-      std::abs(wrap_pi(heading - motion_target_yaw_)) > .02 ||
+
+  const bool targeted_scan = targeted_initial_scan_enabled() &&
+      (airborne_observation_ || initial_scan_handoff_);
+  Vec3 command_target = target;
+  double command_yaw = heading;
+  std::optional<double> duration_scale;
+  const auto lock_intent = [&](const Vec3 &goal, double yaw, double scale) {
+    if ((target - goal).norm() <= 1e-6 && std::abs(wrap_pi(heading - yaw)) <= 1e-6) {
+      command_target = goal;
+      command_yaw = yaw;
+      duration_scale = scale;
+    }
+  };
+  if (initial_scan_handoff_ && (targeted_scan || phase_ == Phase::Explore)) {
+    const auto &departure = initial_scan_handoff_->departure;
+    lock_intent(departure.goal, departure.yaw_rad, departure.duration_scale);
+  }
+  const bool departure_preflight = phase_ == Phase::Scan && initial_scan_handoff_ &&
+      duration_scale.has_value();
+  if (!duration_scale && airborne_observation_ && (targeted_scan || airborne_admission_enabled())) {
+    const auto &observation = *airborne_observation_;
+    const auto &scan = observation.plan.candidates[observation.candidate];
+    lock_intent(scan.pose.position, scan.pose.yaw_rad, scan.duration_scale);
+  }
+  const bool unmatched_scan = permit && targeted_scan && !duration_scale;
+  permit = permit && !unmatched_scan;
+
+  if ((command_target - motion_target_).norm() > 1e-6 ||
+      std::abs(wrap_pi(command_yaw - motion_target_yaw_)) > .02 ||
       permit != motion_permit_)
     ++motion_generation_;
-  motion_target_ = target;
-  motion_target_yaw_ = heading;
+  motion_target_ = command_target;
+  motion_target_yaw_ = command_yaw;
   motion_permit_ = permit;
-  motion_input_reason_ = reason;
+  motion_input_reason_ = unmatched_scan ? "waiting for exact scan or departure intent" : reason;
   refresh_motion_geometry();
   MotionRuntimeInput in;
   in.state = motion_state();
   in.domain = motion_domain();
   in.limits = motion_limits();
+  in.limits.robust_airborne_admission = airborne_admission_enabled() || targeted_scan;
+  in.admission_duration_scale = duration_scale;
+  in.admission_preflight = departure_preflight;
+  if (in.limits.robust_airborne_admission && !duration_scale && !airborne_observation_ && in.domain.map)
+    in.minimum_short_leg_m = d("target_acceptance_m") + in.domain.map->resolution;
   if (s("takeoff_transition_policy_id") != "legacy")
     in.strict_limits = strict_motion_limits();
   if (phase_ == Phase::Takeoff && takeoff_bootstrap_active_)
     in.limits.minimum_leg_duration_s = d("motion_takeoff_bootstrap_duration_s");
-  if (phase_ == Phase::Scan)
+  if (phase_ == Phase::Scan && !initial_scan_handoff_)
     in.limits.max_yaw_rate_radps = std::min(in.limits.max_yaw_rate_radps,
                                             d("initial_scan_yaw_rate_radps"));
   in.settle_dwell_s=d("motion_settle_dwell_s");
   in.session = uint64_t(mission_started_);
-  in.target = target;
-  in.target_yaw = heading;
+  in.target = command_target;
+  in.target_yaw = command_yaw;
   in.enabled = active_ && phase_ != Phase::Fault && phase_ != Phase::Landing;
   in.permit = permit && !motion_brake_requested_ &&
               vehicle_.arming_state == Status::ARMING_STATE_ARMED &&
               vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD;
   in.generation = motion_generation_;
-  in.reason = reason;
+  in.reason = motion_input_reason_;
   in.request_strict_promotion = takeoff_strict_requested_;
   if (phase_ == Phase::Takeoff &&
       takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict)

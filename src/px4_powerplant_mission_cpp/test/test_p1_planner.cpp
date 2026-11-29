@@ -1,5 +1,6 @@
 #include "px4_powerplant_mission_cpp/core.hpp"
 #include "px4_powerplant_mission_cpp/planning_index.hpp"
+#include "px4_powerplant_mission_cpp/targeted_observation.hpp"
 #include "px4_powerplant_mission_cpp/topology.hpp"
 #include <gtest/gtest.h>
 
@@ -29,6 +30,88 @@ double length(const Path &path) {
   return sum;
 }
 } // namespace
+
+TEST(TargetedObservation, CandidateOffsetsStayAroundTheOriginalAnchor) {
+  const auto map = corridor();
+  auto c = config();
+  c.camera_calibrated = true;
+  c.yaw_bins = 1;
+  const Keys missing{{6, 2, 2}};
+  const Vec3 anchor(2.5, 2.5, 2.5);
+  const auto poses = targeted_observation_poses(map, c, anchor, 0., missing);
+  const auto has_position = [](const auto &views, const Vec3 &point) {
+    return std::any_of(views.begin(), views.end(), [&](const auto &pose) {
+      return pose.position.isApprox(point) && pose.visible_count == 1 &&
+             pose.potential_count == 0;
+    });
+  };
+  ASSERT_EQ(poses.size(), 21u);
+  EXPECT_TRUE(has_position(poses, anchor));
+  const std::array<Vec3, 8> directions{
+      Vec3(1, 0, 0), Vec3(1, 1, 0).normalized(), Vec3(0, 1, 0),
+      Vec3(-1, 1, 0).normalized(), Vec3(-1, 0, 0), Vec3(-1, -1, 0).normalized(),
+      Vec3(0, -1, 0), Vec3(1, -1, 0).normalized()};
+  for (double distance : {1., 2.}) {
+    EXPECT_TRUE(has_position(poses, anchor + Vec3(0., 0., distance)));
+    EXPECT_TRUE(has_position(poses, anchor - Vec3(0., 0., distance)));
+    for (const auto &direction : directions)
+      EXPECT_TRUE(has_position(poses, anchor + direction * distance));
+  }
+
+  const Vec3 moved = anchor + Vec3::UnitX();
+  const Vec3 outside_original = moved + 2. * Vec3::UnitX();
+  const auto anchored = targeted_observation_poses(map, c, moved, 0., missing, {}, anchor);
+  EXPECT_TRUE(has_position(anchored, moved));
+  EXPECT_FALSE(has_position(anchored, outside_original));
+  const auto recentered = targeted_observation_poses(map, c, moved, 0., missing);
+  EXPECT_TRUE(has_position(recentered, outside_original));
+}
+
+TEST(TargetedObservation, UnknownIsOnlyPotentialAndOccupiedCutsOffTheRay) {
+  auto map = corridor();
+  auto c = config();
+  c.camera_calibrated = true;
+  const Keys missing{{6, 2, 2}};
+  for (int y = 0; y < 5; ++y)
+    for (int z = 0; z < 5; ++z)
+      map.free.erase({4, y, z});
+  const auto uncertain = targeted_observation_poses(map, c, start, 0., missing);
+  ASSERT_FALSE(uncertain.empty());
+  EXPECT_TRUE(std::all_of(uncertain.begin(), uncertain.end(), [](const auto &pose) {
+    return pose.visible_count == 0 && pose.potential_count == 1;
+  }));
+
+  map.free.insert({4, 2, 2});
+  const auto mixed = targeted_observation_poses(map, c, start, 0., missing);
+  ASSERT_FALSE(mixed.empty());
+  EXPECT_EQ(mixed.front().visible_count, 1u);
+  EXPECT_TRUE(std::any_of(mixed.begin(), mixed.end(), [](const auto &pose) {
+    return pose.visible_count == 0 && pose.potential_count == 1;
+  }));
+  EXPECT_FALSE(map.free.count(*missing.begin()));
+
+  for (int y = 0; y < 5; ++y)
+    for (int z = 0; z < 5; ++z)
+      map.occupied.insert({4, y, z});
+  EXPECT_TRUE(targeted_observation_poses(map, c, start, 0., missing).empty());
+}
+
+TEST(TargetedObservation, YawSearchUsesTheCameraFieldOfView) {
+  auto map = corridor();
+  auto c = config();
+  c.camera_calibrated = true;
+  c.yaw_bins = 4;
+  const Keys missing{{1, 5, 2}};
+  const auto poses = targeted_observation_poses(map, c, start, 0., missing);
+  ASSERT_FALSE(poses.empty());
+  EXPECT_TRUE(poses.front().position.isApprox(start));
+  EXPECT_NEAR(poses.front().yaw_rad, pi / 2., 1e-12);
+  EXPECT_EQ(poses.front().visible_count, 1u);
+  EXPECT_FALSE(std::any_of(poses.begin(), poses.end(), [&](const auto &pose) {
+    return pose.position.isApprox(start) && pose.yaw_rad == 0.;
+  }));
+}
+
 TEST(TaskRoiPlanner, NavigationBoundsArePureAndPreserveUnknownBorder) {
   auto map = corridor();
   const auto original = map.bounds;

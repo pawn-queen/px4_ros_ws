@@ -4,6 +4,12 @@ namespace powerplant {
 void OffboardMissionNode::cancel_jobs() {
   planner_.cancel();
   planning_ = false;
+  airborne_observation_.reset();
+  initial_scan_handoff_.reset();
+  admission_approach_ = false;
+  admission_stay_ = {};
+  last_admission_scan_pose_.reset();
+  admission_retry_.reset();
   recorder_.cancel();
   photo_pending_ = false;
 }
@@ -171,10 +177,22 @@ void OffboardMissionNode::tick() {
   consume_registered_observation();
   if (phase_ == Phase::Target)
     consume_photo_result();
-  if (motion_ && motion_->report().mode == MotionMode::Hold &&
+  if (motion_ && !airborne_observation_ &&
+      (!initial_scan_handoff_ || initial_scan_handoff_->dispatched) &&
+      motion_->report().mode == MotionMode::Hold &&
       motion_->report().reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0 &&
       !waypoints_.empty()) {
     explore_wait_ = motion_->report().reason;
+    note_airborne_blockage();
+    const auto blockage = motion_->report().admission_blockage;
+    if (blockage && blockage->unknown_only && airborne_admission_enabled()) {
+      admission_retry_.emplace();
+      admission_retry_->blocked_route = {*position_, waypoints_[waypoint_]};
+      admission_retry_->yaw_rad = motion_target_yaw_;
+      admission_retry_->missing.insert(blockage->unknown_keys.begin(), blockage->unknown_keys.end());
+    }
+    admission_approach_ = false;
+    initial_scan_handoff_.reset();
     waypoints_.clear();
     inspection_view_.reset();
     target_plan_stamp_ = explore_plan_stamp_ = return_plan_stamp_ = 0;
@@ -251,7 +269,28 @@ void OffboardMissionNode::tick() {
   }
   if (phase_ == Phase::Explore && exploration_task_budget_exhausted())
     enter_return("local exploration task budget reached; ROI coverage incomplete");
-  if (phase_ == Phase::Explore)
+  if (airborne_observation_ && update_airborne_observation(motion_->report())) {
+    publish_status();
+    return;
+  }
+  if (targeted_initial_scan_enabled() && !(age(scan_entered_) < d("initial_scan_timeout_s"))) {
+    const auto report = motion_->report();
+    stop_motion("initial scan deadline; finish the certified stop");
+    if (report.valid && report.certificate_kind == MotionCertificateKind::AirborneStrict &&
+        motion_stopped())
+      enter_return("initial scan deadline: " + scan_wait_);
+    publish_status();
+    return;
+  }
+  if (handle_initial_scan_handoff() || update_admission_deadline()) {
+    publish_status();
+    return;
+  }
+  if (targeted_initial_scan_enabled() && update_scan()) {
+    publish_status();
+    return;
+  }
+  if (phase_ == Phase::Explore && !initial_scan_handoff_)
     prepare_explore();
   else if (phase_ == Phase::Return)
     prepare_return();
@@ -260,6 +299,11 @@ void OffboardMissionNode::tick() {
     return;
   }
   prepare_target();
+  if (airborne_observation_) {
+    update_airborne_observation(motion_->report());
+    publish_status();
+    return;
+  }
   auto [target, heading] = select_target();
   if (!active_ || phase_ == Phase::Fault) {
     publish_status();
@@ -271,7 +315,9 @@ void OffboardMissionNode::tick() {
     motion_brake_requested_ = false;
   update_motion_input(target, heading, !stop, reason);
   engage();
-  if (!stop && (phase_ == Phase::Scan || motion_stopped()))
+  if (!stop && (phase_ == Phase::Scan || motion_stopped()) &&
+      !targeted_initial_scan_enabled() &&
+      (!airborne_admission_enabled() || finish_airborne_leg(motion_->report(), target)))
     update_phase(target, heading);
   const auto report = motion_ ? motion_->report() : MotionUpdate{};
   publish_status(target, report.valid
@@ -302,6 +348,8 @@ std::optional<Vec3> OffboardMissionNode::home_air() const {
 }
 void OffboardMissionNode::reset_scan() {
   scan_anchor_.reset();
+  initial_scan_attempted_.clear();
+  initial_scan_probe_used_ = false;
   scan_.reset();
   scan_entered_ = hover_since_ = 0;
   rotating_ = false;
@@ -324,7 +372,11 @@ void OffboardMissionNode::enter_scan(const Vec3 &target) {
   phase_ = Phase::Scan;
   scan_anchor_ = target;
   scan_original_anchor_ = target;
+  initial_scan_attempted_.clear();
+  initial_scan_probe_used_ = false;
+  explore_plan_stamp_ = 0;
   scan_moves_ = 0;
+  initial_scan_descent_attempted_ = false;
   scan_move_started_ = ns();
   scan_ = YawScan{yaw_, std::max(0.0, d("initial_scan_yaw_dwell_s")),
                   std::max(4, i("initial_scan_yaw_steps")), 0, 0};
@@ -425,13 +477,14 @@ bool OffboardMissionNode::scan_first_segment_ready() const {
   }
   return false;
 }
-void OffboardMissionNode::update_scan() {
+bool OffboardMissionNode::update_scan() {
   if (!scan_)
-    return;
+    return false;
+  const bool targeted = targeted_initial_scan_enabled();
   const double timeout = d("initial_scan_timeout_s");
-  if (timeout > 0 && age(scan_entered_) > timeout) {
+  if (!targeted && timeout > 0 && age(scan_entered_) > timeout) {
     enter_landing("initial scan timeout: " + scan_wait_);
-    return;
+    return true;
   }
   const auto [pose, pose_reason] = scan_pose_ready(!rotating_);
   const auto [data, data_reason] = scan_data_ready();
@@ -444,12 +497,15 @@ void OffboardMissionNode::update_scan() {
   const bool data_ok = data;
   const bool camera_ok = camera_ready();
   const bool coverage_ok = scan_coverage_.fraction() >= required;
-  const bool segment_ok = data_ok && camera_ok && coverage_ok &&
+  const bool segment_ok = !targeted && data_ok && camera_ok && coverage_ok &&
                           scan_first_segment_ready();
   RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
       "scan gate: pose=%d(%s) data=%d(%s) camera=%d coverage=%.3f segment=%d rotating=%d yaw_rate=%.3f speed=%.3f",
       pose, pose_reason.c_str(), data_ok, data_reason.c_str(), camera_ok,
       scan_coverage_.fraction(), segment_ok, rotating_, yaw_rate_, speed_);
+  if (targeted && ((data_ok && camera_ok) || planning_) &&
+      update_targeted_initial_scan(data_ok && camera_ok && coverage_ok))
+    return true;
   // Completion is evidence-based. A nominal sequence of yaw targets alone
   // cannot authorize exploration, nor can repeated old images fill sectors.
   if (data_ok && camera_ok && coverage_ok && segment_ok) {
@@ -461,13 +517,13 @@ void OffboardMissionNode::update_scan() {
     if (!settled.first) {
       hover_since_ = 0;
       scan_wait_ = "coverage complete; " + settled.second;
-      return;
+      return false;
     }
     if (!hover_since_)
       hover_since_ = ns();
     if (age(hover_since_) < d("initial_scan_yaw_dwell_s")) {
       scan_wait_ = "coverage complete; settling before exploration";
-      return;
+      return false;
     }
     auto event_fields = object();
     event_fields["coverage_fraction"] = scan_coverage_.fraction();
@@ -476,9 +532,9 @@ void OffboardMissionNode::update_scan() {
     event_fields["known_grid_cells"] = integer(grid_known_);
     event("initial_scan_complete", event_fields);
     enter_explore();
-    return;
+    return true;
   }
-  if (data && camera_ready() && scan_coverage_.fraction() >= required &&
+  if (!targeted && data_ok && camera_ok && coverage_ok &&
       motion_stopped() && scan_original_anchor_ &&
       scan_moves_ < i("initial_scan_max_moves") &&
       age(scan_move_started_) >= d("initial_scan_move_wait_s")) {
@@ -518,15 +574,19 @@ void OffboardMissionNode::update_scan() {
       auto fields = object();
       fields["reason"] = scan_wait_;
       event("initial_scan_paused", fields);
+      if (targeted) {
+        stop_motion(scan_wait_);
+        return true;
+      }
     }
-    return;
+    return false;
   }
   if (!rotating_) {
     if (!hover_since_)
       hover_since_ = ns();
     if (age(hover_since_) < d("initial_scan_hover_s")) {
       scan_wait_ = "holding stable hover for lidar contour";
-      return;
+      return false;
     }
     rotating_ = true;
     hover_since_ = 0;
@@ -558,7 +618,7 @@ void OffboardMissionNode::update_scan() {
   const bool heading_timeout =
       reached_heading && scan_->reached_since &&
       age(scan_->reached_since) >= d("initial_scan_heading_timeout_s");
-  if (dwell_complete || heading_timeout) {
+  if ((dwell_complete || heading_timeout) && (!targeted || motion_stopped())) {
     ++scan_->index;
     scan_heading_ = scan_coverage_.next_unseen(yaw_, 2 * pi / scan_->steps);
     scan_heading_started_ = ns();
@@ -576,6 +636,7 @@ void OffboardMissionNode::update_scan() {
   else
     scan_wait_ =
         "coverage sufficient; waiting for a known-free initial segment";
+  return false;
 }
 void OffboardMissionNode::enter_explore() {
   update_roi_access_budget();
@@ -867,6 +928,11 @@ std::pair<Vec3, double> OffboardMissionNode::select_target() {
                       d("initial_scan_max_sensor_age_s")) &&
         scan_lidar_base_ && maps_.lidar_count > *scan_lidar_base_)
       return {*scan_anchor_, scan_heading_};
+    if (targeted_initial_scan_enabled()) {
+      const auto hold = motion_->report();
+      if (hold.valid && hold.mode == MotionMode::Hold)
+        return {hold.sample.position_enu, hold.sample.yaw_rad};
+    }
     return {*scan_anchor_, yaw_};
   }
   if (phase_ == Phase::Explore || phase_ == Phase::Return ||
@@ -877,7 +943,9 @@ std::pair<Vec3, double> OffboardMissionNode::select_target() {
       target = waypoints_[waypoint_];
     }
     double y = d("cruise_yaw_enu_rad");
-    if (phase_ == Phase::Target && target_)
+    if (admission_approach_ && !inspection_view_ && phase_ == Phase::Target)
+      y = explore_yaw_;
+    else if (phase_ == Phase::Target && target_)
       y = inspection_view_ ? inspection_view_->yaw_rad
                            : face(target_->position);
     else if (phase_ == Phase::Explore)

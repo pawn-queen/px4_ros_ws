@@ -298,6 +298,11 @@ std::pair<bool, std::string>
 OffboardMissionNode::safety_required(const Vec3 &target) {
   if (!motion_health_reason().empty())
     return {true, motion_health_reason()};
+  if (phase_ == Phase::Scan && airborne_observation_) {
+    if (!map_fresh())
+      return {true, "3D observed voxel map missing or stale"};
+    return {false, ""}; // The executor authorizes the complete scan sweep.
+  }
   if (phase_ == Phase::Takeoff || phase_ == Phase::Scan) {
     auto reason = takeoff_space_reason();
     return {!reason.empty(), reason};
@@ -307,10 +312,12 @@ OffboardMissionNode::safety_required(const Vec3 &target) {
     return {false, ""};
   if (!map_fresh())
     return {true, "3D observed voxel map missing or stale"};
-  if (waypoints_.empty())
+  if (waypoints_.empty() && !airborne_observation_)
     return {true, explore_wait_.empty() ? "waiting for known-free route"
                                         : explore_wait_};
-  if (!remaining_path_safe())
+  if (airborne_observation_ ?
+          !position_ || !path_is_known_free(planning_domain_map(), {*position_, target}, config()) :
+          !remaining_path_safe())
     return {true, "local 3D route entered unknown or occupied space"};
   if (phase_ != Phase::Target || !b("safety_stop_enabled") ||
       !avoidance_enabled() || !position_ || !grid_)

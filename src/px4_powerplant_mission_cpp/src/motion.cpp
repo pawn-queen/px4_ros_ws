@@ -5,6 +5,8 @@ namespace powerplant {
 namespace {
 constexpr double max_first_derivative = 1.875;
 constexpr double max_second_derivative = 5.773502691896258;
+constexpr size_t motion_intervals_per_leg = 16;
+constexpr size_t max_missing_motion_cells = 2048;
 
 double rounded_sigma(double value) {
   if (!std::isfinite(value) || value < 0)
@@ -219,8 +221,45 @@ bool plan_authorization_matches(const MotionSafetyDomain &domain,
          (domain.ground_support ? domain.ground_support->survey_revision : 0) == plan.survey_revision;
 }
 
+bool robust_airborne_admission(const MotionSafetyDomain &domain,
+                               const MotionLimits &limits) {
+  return limits.robust_airborne_admission &&
+         domain.certificate_kind == MotionCertificateKind::AirborneStrict;
+}
+
+double airborne_admission_sample_age(const MotionLimits &limits) {
+  // Limit nominal progression to navigation no older than the calibrated
+  // reaction allowance. The hard freshness limit and measured stop box also
+  // cover BRAKING/HOLD and continue to use the original input age.
+  return std::min(limits.max_state_age_s, limits.reaction_time_s);
+}
+
+bool airborne_admission_age_requires_stop(double measured_age, const MotionLimits &limits) {
+  const double maximum = airborne_admission_sample_age(limits);
+  // Allow one normal 50 Hz reference update before hitting the proved limit.
+  return measured_age + std::min(.02, maximum / 4.) >= maximum;
+}
+
+Vec3 airborne_admission_velocity_error(const MotionState &state, const MotionLimits &limits) {
+  return Vec3::Constant(.5 * limits.tracking_velocity_tolerance_mps) +
+         limits.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
+}
+
+struct MissingMotionCells {
+  Keys keys;
+  bool truncated = false;
+
+  void record(const Key &key) {
+    if (keys.size() < max_missing_motion_cells)
+      keys.insert(key);
+    else if (!keys.count(key))
+      truncated = true;
+  }
+};
+
 bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
-                   size_t &budget, std::string &reason) {
+                   size_t &budget, std::string &reason,
+                   MissingMotionCells *missing = nullptr) {
   if (domain.certificate_kind == MotionCertificateKind::None) {
     reason = "MOTION_AUTHORIZATION_REGRESSION";
     return false;
@@ -281,6 +320,7 @@ bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
           domain.ground_support->plane_z_m + domain.ground_support->plane_error_m);
   if ((entire_surveyed || entire_supported) && (!domain.map || domain.map->occupied.empty()))
     return true; // Complete surveyed shape, with no actual occupied veto to query.
+  bool contains_unknown = false;
   for (int64_t x = first[0]; x <= last[0]; ++x)
     for (int64_t y = first[1]; y <= last[1]; ++y)
       for (int64_t z = first[2]; z <= last[2]; ++z) {
@@ -304,13 +344,20 @@ bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
         const bool supported = entire_supported || (contact_kind(domain.certificate_kind) &&
                                ground_contains(domain, minimum, maximum));
         if (!observed && !surveyed && !supported) {
+          if (missing && domain.map && domain.map_fresh) {
+            missing->record(k);
+            contains_unknown = true;
+            continue; // A later occupied cell must veto targeted scanning too.
+          }
           reason = !domain.map_fresh && domain.map
                        ? "MOTION_MAP_STALE"
                        : "UNKNOWN_MOTION_ENVELOPE";
           return false;
         }
       }
-  return true;
+  if (contains_unknown)
+    reason = "UNKNOWN_MOTION_ENVELOPE";
+  return !contains_unknown;
 }
 
 Vec3 brake_acceleration(const MotionLimits &l) {
@@ -417,20 +464,19 @@ bool validate_plan_boxes(const MotionSafetyDomain &domain,
 }
 
 size_t first_remaining_box(const MotionPlan &plan, double elapsed) {
-  constexpr size_t intervals = 16;
   size_t offset = 0;
   for (const auto &leg : plan.legs) {
     if (elapsed >= leg.duration_s) {
       elapsed -= leg.duration_s;
-      offset += intervals;
+      offset += motion_intervals_per_leg;
       continue;
     }
     const double u = leg.duration_s > 0 ? elapsed / leg.duration_s : 1;
-    const size_t phase = std::min(intervals - 1,
-                                  size_t(std::floor(std::clamp(u, 0.0, 1.0) * intervals)));
+    const size_t phase = std::min(motion_intervals_per_leg - 1,
+        size_t(std::floor(std::clamp(u, 0.0, 1.0) * motion_intervals_per_leg)));
     return std::min(plan.safety_boxes.size(), offset + phase);
   }
-  return plan.safety_boxes.size();
+  return std::min(plan.safety_boxes.size(), offset);
 }
 
 Path merge_collinear(const Path &path) {
@@ -453,34 +499,143 @@ Path merge_collinear(const Path &path) {
   return out;
 }
 
-bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
-                  const MotionState &state, const MotionLimits &limits,
-                  std::vector<MotionSafetyBox> &boxes, std::string &reason,
-                  const Cancel &cancel) {
-  // Position is monotonic and velocity has its sole interior extremum at
-  // u=.5. These are interval bounds, not point-sampled collision checks.
-  constexpr int intervals = 16;
-  for (int i = 0; i < intervals; ++i) {
-    check_cancel(cancel);
-    const double u0 = double(i) / intervals, u1 = double(i + 1) / intervals;
-    auto first = sample_leg(leg, u0 * leg.duration_s);
-    auto last = sample_leg(leg, u1 * leg.duration_s);
-    Vec3 vmin = first.velocity_enu.cwiseMin(last.velocity_enu);
-    Vec3 vmax = first.velocity_enu.cwiseMax(last.velocity_enu);
-    if (u0 <= .5 && u1 >= .5) {
-      const auto middle = sample_leg(leg, .5 * leg.duration_s);
-      vmin = vmin.cwiseMin(middle.velocity_enu);
-      vmax = vmax.cwiseMax(middle.velocity_enu);
+struct MotionReferenceBounds {
+  Vec3 position_min, position_max, velocity_min, velocity_max;
+
+  explicit MotionReferenceBounds(const MotionSample &sample)
+      : position_min(sample.position_enu), position_max(sample.position_enu),
+        velocity_min(sample.velocity_enu), velocity_max(sample.velocity_enu) {}
+
+  void include(const MotionSample &sample) {
+    position_min = position_min.cwiseMin(sample.position_enu);
+    position_max = position_max.cwiseMax(sample.position_enu);
+    velocity_min = velocity_min.cwiseMin(sample.velocity_enu);
+    velocity_max = velocity_max.cwiseMax(sample.velocity_enu);
+  }
+
+  void include(const QuinticMotionLeg &leg, double first, double last) {
+    // Position is monotonic. Velocity has its only interior extremum at u=.5.
+    include(sample_leg(leg, first));
+    include(sample_leg(leg, last));
+    const double middle = leg.duration_s / 2;
+    if (first < middle && middle < last)
+      include(sample_leg(leg, middle));
+  }
+};
+
+MotionSafetyBox motion_interval_envelope(
+    const QuinticMotionLeg &leg, const std::vector<QuinticMotionLeg> &prefix,
+    size_t interval, const MotionState &state, const MotionLimits &limits,
+    bool robust, double input_age_s = -1.) {
+  const double duration = leg.duration_s;
+  const double first = duration * (double(interval) / motion_intervals_per_leg);
+  const double last = duration * (double(std::min(interval + 1, motion_intervals_per_leg)) /
+                                  motion_intervals_per_leg);
+  const double age = robust
+      ? std::clamp(input_age_s >= 0. ? input_age_s
+                                    : airborne_admission_sample_age(limits),
+                   0., airborne_admission_sample_age(limits))
+      : 0;
+  MotionReferenceBounds bounds(sample_leg(leg, last));
+  bounds.include(leg, std::max(0., first - age), last);
+  if (robust) {
+    // Input timestamps can refer to earlier legs even after the command has
+    // advanced. Before the first leg the accepted HOLD reference is constant.
+    double lookback = age - first;
+    for (auto prev = prefix.rbegin(); prev != prefix.rend() && lookback > 0; ++prev) {
+      bounds.include(*prev, std::max(0., prev->duration_s - lookback), prev->duration_s);
+      lookback -= prev->duration_s;
     }
-    const auto box = reserve_box(first.position_enu.cwiseMin(last.position_enu),
-                                 first.position_enu.cwiseMax(last.position_enu),
-                                 vmin, vmax, state, limits);
+    // Bound the measured state allowed by the tracking gate relative to its
+    // sample-time reference. reserve_box then applies the same independent
+    // stop margin it uses around the reference/measurement union at runtime.
+    const Vec3 position_error = Vec3::Constant(limits.tracking_position_tolerance_m) +
+                                limits.sigma_multiplier * motion_position_axis_sigma_m(state);
+    const Vec3 velocity_error = airborne_admission_velocity_error(state, limits);
+    bounds.position_min -= position_error;
+    bounds.position_max += position_error;
+    bounds.velocity_min -= velocity_error;
+    bounds.velocity_max += velocity_error;
+  }
+  return reserve_box(bounds.position_min, bounds.position_max,
+                     bounds.velocity_min, bounds.velocity_max, state, limits, age);
+}
+
+QuinticMotionLeg make_leg(const Vec3 &start, const Vec3 &goal, double initial_yaw,
+                          double goal_yaw, const MotionLimits &limits) {
+  const double yaw_delta = wrap_pi(goal_yaw - initial_yaw);
+  return {start, goal, initial_yaw, yaw_delta, leg_time(goal - start, yaw_delta, limits)};
+}
+
+bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
+                 const std::vector<QuinticMotionLeg> &prefix, bool terminal,
+                 const MotionState &state, const MotionLimits &limits,
+                 std::vector<MotionSafetyBox> &boxes, std::string &reason,
+                 const Cancel &cancel, double input_age_s = -1.) {
+  const bool robust = robust_airborne_admission(domain, limits);
+  const size_t count = motion_intervals_per_leg + (robust && terminal);
+  for (size_t i = 0; i < count; ++i) {
+    check_cancel(cancel);
+    // The extra final interval covers HOLD while the estimator can still
+    // report a sample from before the last reference reached the goal.
+    const auto box = motion_interval_envelope(leg, prefix, i, state, limits, robust,
+                                              input_age_s);
     size_t budget = limits.max_check_voxels;
     if (!authorize_box(domain, box, budget, reason))
       return false;
     boxes.push_back(box);
   }
   return true;
+}
+
+MotionPlanBlockage describe_blockage(
+    const MotionSafetyDomain &domain, const MotionPlan &prefix, const Path &requested,
+    size_t start_index, const MotionState &state, const MotionLimits &limits,
+    std::string &reason, const Cancel &cancel) {
+  // An unsuccessful shortcut is not the candidate. Check the accepted prefix
+  // and remaining consecutive legs as one route. The prefix was already proven
+  // on this snapshot, so revisit only the remainder.
+  auto legs = prefix.legs;
+  size_t interval = legs.size() * motion_intervals_per_leg;
+  double heading = legs.empty() ? state.yaw_rad : prefix.goal_yaw_rad;
+  constexpr size_t budget_factor = motion_intervals_per_leg + 1;
+  size_t remaining = std::min(limits.max_check_voxels,
+      std::numeric_limits<size_t>::max() / budget_factor) * budget_factor;
+  MissingMotionCells missing;
+  MotionPlanBlockage blockage;
+  bool found_blockage = false;
+  for (size_t j = start_index + 1; j < requested.size(); ++j) {
+    const auto leg = make_leg(requested[j - 1], requested[j], heading,
+                              prefix.goal_yaw_rad, limits);
+    const size_t count = motion_intervals_per_leg + (j == requested.size() - 1);
+    for (size_t i = 0; i < count; ++i, ++interval) {
+      check_cancel(cancel);
+      const auto box = motion_interval_envelope(leg, legs, i, state, limits, true);
+      const size_t available = std::min(remaining, limits.max_check_voxels);
+      size_t budget = available;
+      std::string error;
+      const bool authorized = authorize_box(domain, box, budget, error, &missing);
+      remaining -= available - budget;
+      if (authorized)
+        continue;
+      if (!found_blockage) {
+        found_blockage = true;
+        blockage.interval = interval;
+        reason = error;
+      }
+      if (error != "UNKNOWN_MOTION_ENVELOPE" || !domain.map || !domain.map_fresh) {
+        reason = error;
+        return blockage;
+      }
+    }
+    heading = prefix.goal_yaw_rad;
+    legs.push_back(leg);
+  }
+  blockage.complete = found_blockage && !missing.truncated;
+  blockage.unknown_only = blockage.complete && !missing.keys.empty();
+  blockage.unknown_keys.assign(missing.keys.begin(), missing.keys.end());
+  std::sort(blockage.unknown_keys.begin(), blockage.unknown_keys.end());
+  return blockage;
 }
 } // namespace
 
@@ -841,7 +996,8 @@ bool motion_plan_is_authorized(const MotionSafetyDomain &domain,
   std::string error;
   bool okay = false;
   try {
-    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision)
+    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision ||
+        plan.robust_airborne_admission != robust_airborne_admission(domain, limits))
       throw std::invalid_argument("MOTION_POLICY_REVISION_CHANGED");
     validate_limits(limits);
     check_cancel(cancel);
@@ -865,7 +1021,7 @@ bool motion_plan_is_authorized(const MotionSafetyDomain &domain,
 MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
                                   const MotionState &state, const Path &path,
                                   double goal_yaw, const MotionLimits &limits,
-                                  const Cancel &cancel) {
+                                  const Cancel &cancel, double input_age_s) {
   MotionPlanResult out;
   try {
     validate_limits(limits);
@@ -924,6 +1080,7 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
     plan.policy_id = limits.policy_id;
     plan.policy_revision = limits.policy_revision;
     plan.reference_duration_scale = limits.reference_duration_scale;
+    plan.robust_airborne_admission = robust_airborne_admission(domain, limits);
     plan.route.push_back(state.position_enu);
     plan.goal_yaw_rad = wrap_pi(goal_yaw);
     plan.epoch = domain.epoch;
@@ -944,14 +1101,12 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
       for (size_t target = std::min(requested.size() - 1, index + 64);
            target > index; --target) {
         check_cancel(cancel);
-        QuinticMotionLeg leg;
-        leg.start = requested[index];
-        leg.goal = requested[target];
-        leg.initial_yaw_rad = heading;
-        leg.yaw_delta_rad = wrap_pi(goal_yaw - heading);
-        leg.duration_s = leg_time(leg.goal - leg.start, leg.yaw_delta_rad, limits);
+        const auto leg = make_leg(requested[index], requested[target], heading,
+                                  goal_yaw, limits);
+        const bool terminal = target == requested.size() - 1;
         std::vector<MotionSafetyBox> boxes;
-        if (certify_leg(domain, leg, state, limits, boxes, out.reason, cancel)) {
+        if (certify_leg(domain, leg, plan.legs, terminal, state, limits,
+                        boxes, out.reason, cancel, input_age_s)) {
           plan.duration_s += leg.duration_s;
           plan.legs.push_back(leg);
           plan.route.push_back(leg.goal);
@@ -962,8 +1117,12 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
           break;
         }
       }
-      if (!found)
+      if (!found) {
+        if (plan.robust_airborne_admission && limits.collect_admission_blockage)
+          out.blockage = describe_blockage(domain, plan, requested, index, state,
+                                           limits, out.reason, cancel);
         return out;
+      }
     }
     out.reason.clear();
     if (contact_kind(domain.certificate_kind) && domain.ground_support->armed_ros_ns>0 &&
@@ -1087,7 +1246,8 @@ bool MotionExecutor::accept(const MotionPlan &plan, const MotionState &state,
       return reject("MOTION_FAULT_REQUIRES_EXPLICIT_RESET");
     if (last_ros_ns_ && ros_now < last_ros_ns_)
       return reject("MOTION_CLOCK_REVERSED");
-    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision)
+    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision ||
+        plan.robust_airborne_admission != robust_airborne_admission(domain, limits))
       return reject("MOTION_POLICY_REVISION_CHANGED");
     if (!finite_state(state) || plan.legs.empty() || plan.route.empty() ||
         plan.epoch != domain.epoch || !plan_authorization_matches(domain,plan) ||
@@ -1103,10 +1263,15 @@ bool MotionExecutor::accept(const MotionPlan &plan, const MotionState &state,
     const auto support_error=motion_ground_support_reason(domain,state,limits,ros_now,steady_now);
     if (!support_error.empty()) return reject(support_error);
     if (mode_ == MotionMode::Tracking || mode_ == MotionMode::Braking ||
+        (plan.robust_airborne_admission && !authorized_) ||
         (hold_started_ros_ns_ && state.sample_stamp_ns < hold_started_ros_ns_) ||
         state.velocity_enu.norm() > limits.stop_speed_mps ||
         std::abs(state.yaw_rate_radps) > limits.stop_yaw_rate_radps)
       return reject("MOTION_REQUIRES_STOPPED_START");
+    if (plan.robust_airborne_admission && airborne_admission_age_requires_stop(
+            std::max((ros_now - state.sample_stamp_ns) * 1e-9,
+                     (steady_now - state.receipt_steady_ns) * 1e-9), limits))
+      return reject("MOTION_ADMISSION_NAVIGATION_AGE");
     if ((state.position_enu - plan.route.front()).norm() >
         limits.tracking_position_tolerance_m +
             limits.sigma_multiplier * state.position_sigma_m ||
@@ -1181,7 +1346,8 @@ bool MotionExecutor::accept_prepared(
   };
   try {
     validate_limits(limits);
-    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision)
+    if (plan.policy_id != limits.policy_id || plan.policy_revision != limits.policy_revision ||
+        plan.robust_airborne_admission != robust_airborne_admission(domain, limits))
       return reject("MOTION_POLICY_REVISION_CHANGED");
     if (mode_ == MotionMode::Fault)
       return reject("MOTION_FAULT_REQUIRES_EXPLICIT_RESET");
@@ -1209,10 +1375,15 @@ bool MotionExecutor::accept_prepared(
     const auto support_error=motion_ground_support_reason(domain,state,limits,ros_now,steady_now);
     if (!support_error.empty()) return reject(support_error);
     if (!initialized_ || mode_ != MotionMode::Hold ||
+        (plan.robust_airborne_admission && !authorized_) ||
         (hold_started_ros_ns_ && state.sample_stamp_ns < hold_started_ros_ns_) ||
         state.velocity_enu.norm() > limits.stop_speed_mps ||
         std::abs(state.yaw_rate_radps) > limits.stop_yaw_rate_radps)
       return reject("MOTION_REQUIRES_STOPPED_START");
+    if (plan.robust_airborne_admission && airborne_admission_age_requires_stop(
+            std::max((ros_now - state.sample_stamp_ns) * 1e-9,
+                     (steady_now - state.receipt_steady_ns) * 1e-9), limits))
+      return reject("MOTION_ADMISSION_NAVIGATION_AGE");
     if ((sample_.position_enu - plan.route.front()).norm() > 1e-9 ||
         (sample_.position_enu - plan.legs.front().start).norm() > 1e-9 ||
         std::abs(wrap_pi(sample_.yaw_rad -
@@ -1647,6 +1818,35 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
     brake_duration_s_ = braking_duration(brake_start_, limits_);
   }
   bool stop = stop_requested_;
+  if (mode_ == MotionMode::Tracking && plan_ && plan_->robust_airborne_admission &&
+      airborne_admission_age_requires_stop(std::max(ros_age, receipt_age), limits_)) {
+    stop = true;
+    reason_ = "MOTION_ADMISSION_NAVIGATION_AGE_BRAKING";
+  }
+  if (!stop && mode_ == MotionMode::Tracking && plan_ && plan_->robust_airborne_admission) {
+    const Vec3 error = (state.velocity_enu - sampled_reference->velocity_enu).cwiseAbs();
+    if ((error.array() > airborne_admission_velocity_error(state, limits_).array()).any()) {
+      stop = true;
+      reason_ = "MOTION_ADMISSION_VELOCITY_ERROR_BRAKING";
+    } else {
+      // Reserve safe space across a delayed continuation check as well as the
+      // current stop. A tighter nominal error limit never replaces this live
+      // check or the independent hard velocity/geometry gate above.
+      const double allowance = .5 * std::min(limits_.reaction_time_s, limits_.max_control_gap_s);
+      const auto guard = reserve_box(
+          sample_.position_enu.cwiseMin(state.position_enu),
+          sample_.position_enu.cwiseMax(state.position_enu),
+          sample_.velocity_enu.cwiseMin(state.velocity_enu),
+          sample_.velocity_enu.cwiseMax(state.velocity_enu), state, limits_,
+          std::max(ros_age, receipt_age) + allowance);
+      size_t guard_budget = limits_.max_check_voxels;
+      std::string guard_reason;
+      if (!authorize_box(stopping_domain, guard, guard_budget, guard_reason)) {
+        stop = true;
+        reason_ = "MOTION_ADMISSION_CONTINUATION_BRAKING: " + guard_reason;
+      }
+    }
+  }
   if (mode_ == MotionMode::Tracking && limits_.tracking_guard.enabled &&
       tracking_risk_ratio_ >= limits_.tracking_guard.trigger_ratio) {
     stop = true;

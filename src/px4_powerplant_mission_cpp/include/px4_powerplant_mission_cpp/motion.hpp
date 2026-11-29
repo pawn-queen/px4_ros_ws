@@ -70,6 +70,10 @@ struct MotionLimits {
   MotionTrackingGuardPolicy tracking_guard;
   bool rounded_envelope = false;
   bool reference_governor = false;
+  // Flight legs prove the full admitted navigation age and tracking error.
+  bool robust_airborne_admission = false;
+  // Candidate ranking may skip the explanation of an already rejected plan.
+  bool collect_admission_blockage = true;
   // Fixed at plan adoption, never a runtime trajectory-clock multiplier.
   double reference_duration_scale = 1.;
   std::string policy_id = "strict";
@@ -154,11 +158,20 @@ struct MotionPlan {
   int64_t epoch = 0, revision = 0, state_epoch = 0;
   MotionCertificateKind certificate_kind = MotionCertificateKind::AirborneStrict;
   uint64_t authorization_revision = 0, authorization_session = 0, survey_revision = 0;
+  bool robust_airborne_admission = false;
+};
+
+struct MotionPlanBlockage {
+  // The interval index and missing keys refer to one concrete attempted route.
+  size_t interval = 0;
+  bool complete = false, unknown_only = false;
+  std::vector<Key> unknown_keys;
 };
 
 struct MotionPlanResult {
   std::optional<MotionPlan> plan;
   std::string reason;
+  std::optional<MotionPlanBlockage> blockage;
 };
 
 struct MotionValidationRequest {
@@ -194,6 +207,12 @@ struct MotionUpdate {
   std::string policy_id;
   uint64_t policy_revision = 0;
   double reference_duration_scale = 1.;
+  std::optional<MotionPlanBlockage> admission_blockage;
+  std::optional<uint64_t> admission_prepared_generation;
+  std::optional<uint64_t> admission_generation;
+  Vec3 admission_start_enu = Vec3::Zero();
+  Vec3 admission_goal_enu = Vec3::Zero();
+  int64_t admission_sample_stamp_ns = 0;
 };
 
 // Pure sample-time risk, with the same scalar AND directional uncertainty
@@ -250,10 +269,21 @@ bool motion_plan_is_authorized(const MotionSafetyDomain &, const MotionPlan &,
                                double elapsed_s, const MotionLimits &,
                                std::string *reason = nullptr,
                                const Cancel &cancel = {});
+// input_age_s is the measured navigation age used by the robust planning
+// proof. A negative value keeps the nominal bound; the initial-scan precheck
+// passes the actual sample age so the proof matches the departure sample.
 MotionPlanResult build_motion_plan(const MotionSafetyDomain &,
                                   const MotionState &, const Path &,
                                   double goal_yaw_rad, const MotionLimits &,
-                                  const Cancel &cancel = {});
+                                  const Cancel &cancel = {},
+                                  double input_age_s = -1.);
+// Nominal-age callable for std::function/prepare seams that predate the
+// actual-age precheck.
+inline MotionPlanResult build_motion_plan_nominal(
+    const MotionSafetyDomain &domain, const MotionState &state, const Path &path,
+    double goal_yaw_rad, const MotionLimits &limits, const Cancel &cancel) {
+  return build_motion_plan(domain, state, path, goal_yaw_rad, limits, cancel);
+}
 
 // One synchronized execution state. It owns the stopping tail independently
 // of planner jobs, so cancelling a worker cannot discard the current fallback.
