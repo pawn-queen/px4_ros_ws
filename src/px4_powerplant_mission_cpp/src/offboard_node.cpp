@@ -231,6 +231,15 @@ OffboardMissionNode::OffboardMissionNode()
       s("offboard_control_mode_topic"), px4_qos());
   setpoint_pub_ = create_publisher<px4_msgs::msg::TrajectorySetpoint>(
       s("trajectory_setpoint_topic"), px4_qos());
+  attitude_setpoint_pub_ =
+      create_publisher<px4_msgs::msg::VehicleAttitudeSetpoint>(
+          "/fmu/in/vehicle_attitude_setpoint", px4_qos());
+  attitude_controller_config_.kp_xy = d("motion_attitude_scan_kp_xy");
+  attitude_controller_config_.kd_xy = d("motion_attitude_scan_kd_xy");
+  attitude_controller_config_.kp_z = d("motion_attitude_scan_kp_z");
+  attitude_controller_config_.kd_z = d("motion_attitude_scan_kd_z");
+  attitude_controller_config_.hover_thrust = d("motion_attitude_scan_hover_thrust");
+  attitude_controller_config_.max_tilt_rad = d("motion_attitude_scan_max_tilt_rad");
   command_pub_ =
       create_publisher<Command>(s("vehicle_command_topic"), px4_qos());
   status_pub_ = create_publisher<std_msgs::msg::String>(

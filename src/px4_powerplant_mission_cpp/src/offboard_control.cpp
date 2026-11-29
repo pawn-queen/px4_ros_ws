@@ -130,12 +130,32 @@ void OffboardMissionNode::reset_setpoint() {
     slew_ = SlewState{};
 }
 void OffboardMissionNode::heartbeat() {
+  attitude_scan_active_ =
+      b("motion_attitude_scan_enabled") && position_ &&
+      (phase_ == Phase::Scan || phase_ == Phase::Explore);
   px4_msgs::msg::OffboardControlMode msg;
-  msg.position = true;
+  msg.position = !attitude_scan_active_;
+  msg.attitude = attitude_scan_active_;
   msg.timestamp = ns() / 1000;
   heartbeat_pub_->publish(msg);
 }
 void OffboardMissionNode::setpoint(const Vec3 &p, double heading) {
+  if (attitude_scan_active_ && position_) {
+    const auto control = attitude_control(
+        *position_, velocity_enu_, p, Vec3::Zero(), heading, attitude_offset_,
+        attitude_controller_config_);
+    // PX4 expects NED/FRD; the controller works in ENU/FLU.
+    const Quat enu_to_ned(Eigen::AngleAxisd(pi, Vec3(1., 1., 0.).normalized()));
+    const Quat flu_to_frd(Eigen::AngleAxisd(pi, Vec3::UnitX()));
+    const Quat q = (enu_to_ned * control.attitude_enu_flu * flu_to_frd).normalized();
+    px4_msgs::msg::VehicleAttitudeSetpoint msg;
+    msg.q_d = {float(q.w()), float(q.x()), float(q.y()), float(q.z())};
+    msg.thrust_body = {0.f, 0.f, -float(control.thrust)};
+    msg.yaw_sp_move_rate = 0.f;
+    msg.timestamp = ns() / 1000;
+    attitude_setpoint_pub_->publish(msg);
+    return;
+  }
   px4_msgs::msg::TrajectorySetpoint msg;
   msg.position = {float(p.y()), float(p.x()), float(-p.z())};
   msg.velocity.fill(NAN);
