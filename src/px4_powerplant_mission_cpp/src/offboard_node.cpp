@@ -254,10 +254,32 @@ OffboardMissionNode::OffboardMissionNode()
   const auto clock = get_clock();
   const auto hp = heartbeat_pub_;
   const auto sp = setpoint_pub_;
+  const auto ap = attitude_setpoint_pub_;
   const auto cp = command_pub_;
   motion_ = std::make_unique<MotionRuntime>(
       [clock] { return clock->now().nanoseconds(); },
-      [hp, sp](const MotionSample &s, int64_t stamp) {
+      [hp, sp, ap, this](const MotionSample &s, int64_t stamp) {
+        if (attitude_scan_active_ && position_) {
+          // Keep the motion certificate path alive: the attitude setpoint is
+          // published by the same executor callback, not by a parallel path.
+          const auto control = attitude_control(
+              s.position_enu, s.velocity_enu, motion_target_, Vec3::Zero(), yaw_,
+              attitude_offset_, attitude_controller_config_);
+          const Quat enu_to_ned(Eigen::AngleAxisd(pi, Vec3(1., 1., 0.).normalized()));
+          const Quat flu_to_frd(Eigen::AngleAxisd(pi, Vec3::UnitX()));
+          const Quat q = (enu_to_ned * control.attitude_enu_flu * flu_to_frd).normalized();
+          px4_msgs::msg::VehicleAttitudeSetpoint attitude;
+          attitude.q_d = {float(q.w()), float(q.x()), float(q.y()), float(q.z())};
+          attitude.thrust_body = {0.f, 0.f, -float(control.thrust)};
+          attitude.yaw_sp_move_rate = 0.f;
+          attitude.timestamp = stamp / 1000;
+          ap->publish(attitude);
+          px4_msgs::msg::OffboardControlMode heartbeat;
+          heartbeat.timestamp = stamp / 1000;
+          heartbeat.attitude = true;
+          hp->publish(heartbeat);
+          return;
+        }
         px4_msgs::msg::TrajectorySetpoint out;
         out.timestamp = stamp / 1000;
         out.position = {float(s.position_enu.y()), float(s.position_enu.x()),
