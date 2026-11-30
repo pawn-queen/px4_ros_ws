@@ -184,7 +184,8 @@ void OffboardMissionNode::tick() {
       !waypoints_.empty()) {
     explore_wait_ = motion_->report().reason;
     note_airborne_blockage();
-    const auto blockage = motion_->report().admission_blockage;
+    const auto rejection_report = motion_->report();
+    const auto blockage = rejection_report.admission_blockage;
     const Vec3 rejected_goal = waypoints_[std::min(waypoint_, waypoints_.size() - 1)];
     if (blockage && blockage->unknown_only && airborne_admission_enabled()) {
       admission_retry_.emplace();
@@ -212,6 +213,12 @@ void OffboardMissionNode::tick() {
         number(rejected_limits.tracking_position_tolerance_m, 6);
     fields["map_margin_m"] = number(rejected_limits.map_margin_m, 6);
     fields["clearance_radius_m"] = number(config().clearance_radius_m, 6);
+    fields["motion_target_enu_m"] = vector_json(motion_target_, 6);
+    fields["motion_generation"] = integer(int64_t(motion_generation_));
+    if (rejection_report.admission_generation)
+      fields["admission_generation"] = integer(int64_t(*rejection_report.admission_generation));
+    fields["admission_start_enu_m"] = vector_json(rejection_report.admission_start_enu, 6);
+    fields["admission_goal_enu_m"] = vector_json(rejection_report.admission_goal_enu, 6);
     if (const auto &column = motion_domain().column) {
       fields["column_radius_m"] = number(column->radius_m, 6);
       fields["column_z_max_m"] = number(column->z_max_m, 6);

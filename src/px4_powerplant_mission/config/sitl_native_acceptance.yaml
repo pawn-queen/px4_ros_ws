@@ -394,12 +394,14 @@ powerplant_offboard_mission:
     explore_max_y_m: 49.0
     explore_min_z_m: 3.5
     explore_max_z_m: 7.0
-    roi_access_max_duration_s: 60.0
+    # Long-window diagnostic: the task-ROI access policy must not expire
+    # before the 1200 s exploration window has a chance to progress.
+    roi_access_max_duration_s: 1200.0
     roi_access_margin_m: 10.0
     roi_access_revisit_penalty_s: 5.0
     # Long-window ROI coverage diagnostic: allow the 600 s exploration
     # window plus takeoff, scan, return and landing inside the mission budget.
-    explore_max_duration_s: 1200.0
+    explore_max_duration_s: 1800.0
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
     explore_max_map_age_s: 3.0

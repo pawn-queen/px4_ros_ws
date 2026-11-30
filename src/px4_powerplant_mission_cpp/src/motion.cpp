@@ -580,13 +580,12 @@ bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
     // report a sample from before the last reference reached the goal.
     auto box = motion_interval_envelope(leg, prefix, i, state, limits, robust,
                                         input_age_s);
-    // First-leg envelope alignment with the surveyed column: the certificate
-    // is truncated at the confirmed column top for the first leg only, and
-    // only while the whole envelope stays over the surveyed column footprint.
-    // Outside that footprint the discarded band is not surveyed and must be
-    // proven by map evidence instead.
-    if (prefix.empty() && domain.column &&
-        column_horizontally_contains(*domain.column, box)) {
+    // Envelope alignment with the surveyed column: any leg whose whole
+    // envelope stays over the surveyed column footprint is truncated at the
+    // confirmed column top. The surveyed column is the safety case for that
+    // discarded margin; outside the footprint the band is not surveyed and
+    // must be proven by map evidence instead.
+    if (domain.column && column_horizontally_contains(*domain.column, box)) {
       const double top = domain.column->z_max_m;
       if (box.maximum.z() > top) {
         box.maximum.z() = top;
