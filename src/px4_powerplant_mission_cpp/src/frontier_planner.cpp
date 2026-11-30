@@ -433,6 +433,32 @@ Path plan_known_free_path(const PlanningMap &m, const Vec3 &start,
     return {};
   return route_points(route(s, *sk, *gk), start, goal, safe, m.resolution);
 }
+Path straight_local_step(const Path &path, double limit, double lateral_m) {
+  auto local = local_segment(path, limit);
+  if (local.size() <= 2)
+    return local;
+  const Vec3 anchor = local.front();
+  const double tolerance = std::max(0., lateral_m);
+  size_t keep = local.size() - 1;
+  for (; keep > 1; --keep) {
+    const Vec3 chord = local[keep] - anchor;
+    const double length = chord.norm();
+    if (length < 1e-6)
+      continue;
+    bool straight = true;
+    for (size_t i = 1; i < keep; ++i) {
+      const Vec3 offset = local[i] - anchor;
+      const double t = offset.dot(chord) / (length * length);
+      if (!std::isfinite(t) || (offset - t * chord).norm() > tolerance) {
+        straight = false;
+        break;
+      }
+    }
+    if (straight)
+      break;
+  }
+  return {anchor, local[keep]};
+}
 Path local_segment(const Path &path, double limit) {
   if (path.empty())
     return {};
@@ -828,7 +854,9 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         Path step, step_return;
         double out = inf, back = inf;
         for (const double fraction : {1.0, .5, .25}) {
-          auto candidate_step = local_segment(full, c.max_local_path_m * fraction);
+          auto candidate_step = straight_local_step(
+              full, c.max_local_path_m * fraction,
+              std::min(.25, std::max(0., c.clearance_radius_m) / 2.));
           if (candidate_step.size() < 2 ||
               (candidate_step.back() - candidate_step.front()).norm() < 1e-6 ||
               !path_is_known_free(m, candidate_step, c))

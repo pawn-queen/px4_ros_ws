@@ -351,6 +351,11 @@ FrontierDecision plan_frontier_detailed(
     const std::function<double(const Key &)> &variance_at = {},
     const Keys &visited = {}, const Cancel &cancel = {});
 Path local_segment(const Path &, double length);
+// The single straight leg the executor would actually fly along a voxel route:
+// the farthest point within `length` whose chord stays within `lateral_m` of
+// every skipped vertex. Planner certification and the mission dispatch share
+// this so a certified step is the step that is flown.
+Path straight_local_step(const Path &, double length, double lateral_m);
 struct YawScan {
   double start = 0, dwell = 0;
   int steps = 12, index = 0;

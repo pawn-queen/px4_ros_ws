@@ -292,35 +292,10 @@ bool OffboardMissionNode::set_local_route(const Path &path, double limit) {
   const bool robust = airborne_admission_enabled();
   if (robust)
     actual = compact_airborne_route(actual);
-  auto local = local_segment(actual, limit);
-  if (robust && local.size() > 2) {
-    // A voxel route has a vertex every resolution cell. Flying one leg per
-    // vertex advanced exploration by one cell per stop. Keep the farthest
-    // point whose chord stays within a small lateral tolerance: gentle routes
-    // become one long leg, bending routes keep a shorter step.
-    const Vec3 anchor = local.front();
-    const double tolerance =
-        std::min(.25, std::max(0., d("explore_clearance_radius_m")) / 2.);
-    size_t keep = local.size() - 1;
-    for (; keep > 1; --keep) {
-      const Vec3 chord = local[keep] - anchor;
-      const double length = chord.norm();
-      if (length < 1e-6)
-        continue;
-      bool straight = true;
-      for (size_t i = 1; i < keep; ++i) {
-        const Vec3 offset = local[i] - anchor;
-        const double t = offset.dot(chord) / (length * length);
-        if (!std::isfinite(t) || (offset - t * chord).norm() > tolerance) {
-          straight = false;
-          break;
-        }
-      }
-      if (straight)
-        break;
-    }
-    local = {anchor, local[keep]};
-  }
+  const double lateral =
+      std::min(.25, std::max(0., d("explore_clearance_radius_m")) / 2.);
+  auto local = robust ? straight_local_step(actual, limit, lateral)
+                      : local_segment(actual, limit);
   if (!robust) {
     auto checked = build_motion_plan(
         motion_domain(), motion_state(), local,
