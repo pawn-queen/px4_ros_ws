@@ -210,6 +210,11 @@ void OffboardMissionNode::tick() {
     // as a generic UNKNOWN_MOTION_ENVELOPE.
     auto fields = object();
     fields["reason"] = explore_wait_;
+    fields["prepared_handed_over"] = motion_->report().prepared_handed_over;
+    fields["prepared_certified_sigma_m"] =
+        number(motion_->report().prepared_certified_sigma_m, 6);
+    fields["prepared_checked_sigma_m"] =
+        number(motion_->report().prepared_checked_sigma_m, 6);
     fields["route_start_enu_m"] = vector_json(*position_, 6);
     fields["route_goal_enu_m"] = vector_json(rejected_goal, 6);
     const auto rejected_limits = motion_limits();

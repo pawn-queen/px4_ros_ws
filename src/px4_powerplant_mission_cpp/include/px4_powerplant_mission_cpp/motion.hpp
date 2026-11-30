@@ -237,6 +237,10 @@ struct MotionUpdate {
   Vec3 admission_start_enu = Vec3::Zero();
   Vec3 admission_goal_enu = Vec3::Zero();
   int64_t admission_sample_stamp_ns = 0;
+  // Diagnostic for the prepared-plan handover: was the rejected/adopted work
+  // the caller-proved plan, and which covariance did the checks compare?
+  bool prepared_handed_over = false;
+  double prepared_certified_sigma_m = 0, prepared_checked_sigma_m = 0;
 };
 
 // Pure sample-time risk, with the same scalar AND directional uncertainty
