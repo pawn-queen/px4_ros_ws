@@ -908,7 +908,9 @@ void OffboardMissionNode::prepare_explore() {
   if (!waypoints_.empty() && viewpoint_entered_ && !blocked)
     return;
   if (!motion_stopped()) {
-    if (waypoints_.empty())
+    // One request is enough; repeating it with the jittering measurement keeps
+    // restarting the stop and drives a needless reference oscillation.
+    if (waypoints_.empty() && !motion_brake_requested_)
       stop_motion("replan from verified stop");
     return;
   }
@@ -1400,7 +1402,11 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     stop_motion("settle before checking actual exploration departure");
   }
   if (planning_) {
-    stop_motion("holding while the first exploration leg is checked");
+    // Request the certified stop once. Re-issuing it every tick with a fresh
+    // measured position bumps the motion generation, so the runtime can never
+    // settle and the result always arrives with a stale stopped context.
+    if (!motion_brake_requested_)
+      stop_motion("holding while the first exploration leg is checked");
     auto result = planner_.take();
     if (!result)
       return true;
