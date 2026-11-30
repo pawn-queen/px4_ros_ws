@@ -242,9 +242,14 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
                "input_prepared: committed=%d reason=%s stopped=%d mode=%d\n",
                adopted ? 1 : 0, reason.c_str(), report_.stopped ? 1 : 0,
                int(report_.mode));
+  // The loop may fetch the new input before the acceptance bookkeeping is
+  // visible. Suppress its route-transition stop for that window.
+  handed_over_pending_ = true;
   input(std::move(value));
-  if (!adopted)
+  if (!adopted) {
+    handed_over_pending_ = false;
     return false;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   externally_accepted_generation_ = generation;
   externally_accepted_session_ = session;
@@ -257,6 +262,7 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   externally_accepted_velocity_sigma_ = state.velocity_sigma_mps;
   externally_accepted_axes_ = motion_position_axis_sigma_m(state);
   externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(state);
+  handed_over_pending_ = false;
   return true;
 }
 
@@ -484,6 +490,7 @@ void MotionRuntime::run() {
   bool initialized = false;
   uint64_t accepted = std::numeric_limits<uint64_t>::max();
   uint64_t session = 0, reset_serial = 0, outstanding = 0;
+  bool just_picked = false;
   std::optional<Work> active_work;
   std::shared_ptr<const MotionRuntimeInput> accepted_context;
   double accepted_position_sigma = inf, accepted_velocity_sigma = inf;
@@ -528,6 +535,9 @@ void MotionRuntime::run() {
         accepted_position_axes = externally_accepted_axes_;
         accepted_velocity_axes = externally_accepted_velocity_axes_;
         externally_accepted_generation_.reset();
+        just_picked = true;
+        std::fprintf(stderr, "sync_pickup: gen=%llu\n",
+                     (unsigned long long)accepted);
         stopped_since = 0;
       }
     }
@@ -662,8 +672,13 @@ void MotionRuntime::run() {
                                         in->domain, result->authorized,
                                         result->reason);
       }
-      if (!in->permit || in->admission_preflight || accepted != in->generation)
+      if (!in->permit || in->admission_preflight ||
+          (!handed_over_pending_.load() && accepted != in->generation)) {
+        std::fprintf(stderr, "loop_stop: permit=%d accepted=%llu gen=%llu reason=%s\n",
+                     in->permit ? 1 : 0, (unsigned long long)accepted,
+                     (unsigned long long)in->generation, in->reason.c_str());
         executor_.request_stop(in->reason.empty() ? "route transition" : in->reason);
+      }
       if (accepted_context &&
           (!same_admission_intent(*accepted_context, *in) ||
            !same_limits(accepted_context->limits, in->limits) ||
@@ -721,6 +736,12 @@ void MotionRuntime::run() {
         accepted = std::numeric_limits<uint64_t>::max();
       }
       auto update = executor_.update(checked_state, in->domain, now, steady);
+      if (just_picked) {
+        just_picked = false;
+        std::fprintf(stderr, "post_pickup: mode=%d reason=%s valid=%d stopped=%d\n",
+                     int(update.mode), update.reason.c_str(),
+                     update.valid ? 1 : 0, update.stopped ? 1 : 0);
+      }
       tracking_recovery.update(update, checked_state, in->limits.tracking_guard,
                                steady, in->max_tracking_recovery_attempts);
       if (update.tracking_soft_stop_serial > handled_soft_stop) {

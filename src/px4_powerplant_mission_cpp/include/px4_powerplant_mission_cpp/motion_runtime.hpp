@@ -76,6 +76,7 @@ private:
   std::shared_ptr<const MotionRuntimeInput> input_;
   // A leg committed synchronously by input_prepared(); the 50Hz loop adopts
   // this generation on its next iteration so it does not re-prepare it.
+  std::atomic_bool handed_over_pending_{false};
   std::optional<uint64_t> externally_accepted_generation_;
   uint64_t externally_accepted_session_ = 0;
   Vec3 externally_accepted_start_ = Vec3::Zero();
