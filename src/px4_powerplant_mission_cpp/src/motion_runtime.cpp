@@ -846,7 +846,10 @@ void MotionRuntime::run() {
               (result->prepared.plan ? reason : result->prepared.reason);
           update.prepared_handed_over = result->work.handed_over;
           update.prepared_certified_sigma_m = result->work.anchor.position_sigma_m;
-          update.prepared_checked_sigma_m = checked_state.position_sigma_m;
+          update.prepared_checked_sigma_m =
+              (result->work.handed_over && result->work.input)
+                  ? result->work.input->state.position_sigma_m
+                  : checked_state.position_sigma_m;
           prepare_failure = update.reason;
           prepared_for_admission = false;
           failed_blockage = result->prepared.blockage;
