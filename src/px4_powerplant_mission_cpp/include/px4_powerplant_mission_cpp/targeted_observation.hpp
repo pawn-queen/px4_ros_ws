@@ -133,7 +133,11 @@ struct ObservationStay {
   unsigned attempts = 0;
   unsigned consecutive_without_progress = 0;
   static constexpr unsigned max_attempts = 2;
-  static constexpr double max_duration_s = 12;
+  // One admitted motion attempt at a station. The planner can take 8-13 s on
+  // the full site map, so a 12 s budget regularly expired before the next
+  // local leg was even ready; 30 s still bounds a stuck station while
+  // covering one slow planning pass plus its execution attempt.
+  static constexpr double max_duration_s = 30;
 
   double remaining_s(int64_t now_ns) const {
     if (started_ns <= 0 || now_ns < started_ns)
