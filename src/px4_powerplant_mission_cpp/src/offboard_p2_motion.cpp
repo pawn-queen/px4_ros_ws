@@ -622,9 +622,12 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   in.permit = permit && !motion_brake_requested_ &&
               vehicle_.arming_state == Status::ARMING_STATE_ARMED &&
               vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD;
-  // Prove the step once from the HOLD reference as soon as the executor is
-  // holding (stopped is only required at commit) and hand that plan over.
-  if (in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
+  // The prepared-plan handover is disabled until the executor can adopt it in
+  // the same control cycle; enabling it currently bounces EXPLORE back to the
+  // scan because the async work item and the handed plan diverge by a few
+  // milli-sigma. The proof and diagnostics remain for the next attempt.
+  constexpr bool kHandoverEnabled = false;
+  if (kHandoverEnabled && in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
       !in.admission_preflight && phase_ == Phase::Explore && motion_) {
     const auto hold = motion_->report();
     // The certificate admits no uncertainty growth: re-prove with the current
