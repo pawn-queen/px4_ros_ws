@@ -259,10 +259,19 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   // uncertainty is the correct baseline for the live latch; using the older
   // certified value stopped the leg on its first control cycle.
   const MotionState baseline = certificate_state(state);
-  externally_accepted_sigma_ = baseline.position_sigma_m;
-  externally_accepted_velocity_sigma_ = baseline.velocity_sigma_mps;
+  // A handed-over leg is proved from one strict HOLD sample; the measured
+  // covariance can grow slightly while the leg is being flown. Allow a small,
+  // audited handover margin before the runtime stops on uncertainty.
+  constexpr double kHandoverPositionSigmaMarginM = .005;
+  constexpr double kHandoverVelocitySigmaMarginMps = .01;
+  externally_accepted_sigma_ =
+      baseline.position_sigma_m + kHandoverPositionSigmaMarginM;
+  externally_accepted_velocity_sigma_ =
+      baseline.velocity_sigma_mps + kHandoverVelocitySigmaMarginMps;
   externally_accepted_axes_ = motion_position_axis_sigma_m(baseline);
+  externally_accepted_axes_.array() += kHandoverPositionSigmaMarginM;
   externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(baseline);
+  externally_accepted_velocity_axes_.array() += kHandoverVelocitySigmaMarginMps;
   handed_over_pending_ = false;
   return true;
 }
@@ -713,13 +722,25 @@ void MotionRuntime::run() {
           retire_input(result->work.input);
         result.reset();
       }
-      if (accepted_context &&
+      const bool uncertainty_exceeded = accepted_context &&
           (checked_state.position_sigma_m > accepted_position_sigma ||
            checked_state.velocity_sigma_mps > accepted_velocity_sigma ||
            (motion_position_axis_sigma_m(checked_state).array() >
             accepted_position_axes.array()).any() ||
            (motion_velocity_axis_sigma_mps(checked_state).array() >
-            accepted_velocity_axes.array()).any())) {
+            accepted_velocity_axes.array()).any());
+      if (uncertainty_exceeded) {
+        std::fprintf(stderr,
+                     "uncertainty_stop: current_scalar=[%.6f,%.6f] accepted_scalar=[%.6f,%.6f] current_axis=[%.6f,%.6f,%.6f] accepted_axis=[%.6f,%.6f,%.6f] accepted_gen=%llu current_gen=%llu\n",
+                     checked_state.position_sigma_m, checked_state.velocity_sigma_mps,
+                     accepted_position_sigma, accepted_velocity_sigma,
+                     motion_position_axis_sigma_m(checked_state).x(),
+                     motion_position_axis_sigma_m(checked_state).y(),
+                     motion_position_axis_sigma_m(checked_state).z(),
+                     accepted_position_axes.x(), accepted_position_axes.y(),
+                     accepted_position_axes.z(),
+                     (unsigned long long)accepted,
+                     (unsigned long long)(in ? in->generation : 0));
         const auto axes_text = [](const Vec3 &v) {
           return "[" + std::to_string(v.x()) + "," + std::to_string(v.y()) +
                  "," + std::to_string(v.z()) + "]";

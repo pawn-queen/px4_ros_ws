@@ -712,6 +712,8 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   }
 }
 void OffboardMissionNode::stop_motion(const std::string &reason) {
+  if (phase_ == Phase::Explore)
+    std::fprintf(stderr, "mission_stop_explore: reason=%s\n", reason.c_str());
   const bool already_braking = motion_brake_requested_;
   motion_brake_requested_ = true;
   if (motion_ &&
