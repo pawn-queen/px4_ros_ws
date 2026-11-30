@@ -1424,7 +1424,11 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         (hold.sample.position_enu - result->source_start).norm();
     const double anchor_yaw_offset = std::abs(
         wrap_pi(hold.sample.yaw_rad - result->configuration.current_yaw_rad));
-    const bool context_stopped = hold.valid && hold.stopped &&
+    // The dispatched leg is gated later by handle_initial_scan_handoff, which
+    // waits for motion_stopped() and prepares from the exact strict HOLD. The
+    // planner result only has to describe this same hold; requiring its settle
+    // flag here rejects results that arrive while the scan is still damping.
+    const bool context_stopped = hold.valid &&
         hold.mode == MotionMode::Hold &&
         hold.certificate_kind == MotionCertificateKind::AirborneStrict;
     const bool context_revisions = result->map_epoch == maps_.map_epoch &&
