@@ -374,11 +374,16 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   auto state = motion_
       ? motion_->planning_state(current_state, uint64_t(mission_started_))
       : current_state;
-  if (initial_scan) {
-    const auto hold = motion_->report();
-    start = hold.sample.position_enu;
+  // Certify from the strict HOLD reference the dispatch will use, not from an
+  // extrapolated measured sample: a certificate proved from a different start
+  // pose rejects the same leg when the executor re-prepares it.
+  const auto planning_hold = motion_ ? motion_->report() : MotionUpdate{};
+  const bool hold_start = motion_ && planning_hold.valid && planning_hold.stopped &&
+      planning_hold.mode == MotionMode::Hold;
+  if (initial_scan || hold_start) {
+    start = planning_hold.sample.position_enu;
     state.position_enu = start;
-    state.yaw_rad = hold.sample.yaw_rad;
+    state.yaw_rad = planning_hold.sample.yaw_rad;
     c.current_yaw_rad = state.yaw_rad;
   }
   auto limits = motion_limits();
