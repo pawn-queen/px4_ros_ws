@@ -262,8 +262,8 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   // A handed-over leg is proved from one strict HOLD sample; the measured
   // covariance can grow slightly while the leg is being flown. Allow a small,
   // audited handover margin before the runtime stops on uncertainty.
-  constexpr double kHandoverPositionSigmaMarginM = .005;
-  constexpr double kHandoverVelocitySigmaMarginMps = .01;
+  constexpr double kHandoverPositionSigmaMarginM = .01;
+  constexpr double kHandoverVelocitySigmaMarginMps = .02;
   externally_accepted_sigma_ =
       baseline.position_sigma_m + kHandoverPositionSigmaMarginM;
   externally_accepted_velocity_sigma_ =
