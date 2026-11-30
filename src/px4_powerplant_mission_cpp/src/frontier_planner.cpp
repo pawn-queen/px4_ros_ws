@@ -820,21 +820,57 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         ++observable_views;
         const double turn_out =
             std::abs(wrap_pi(view.yaw - c.current_yaw_rad)) / c.yaw_rate_radps;
-        const double turn_home =
-            return_turn_time(returning, view.yaw, c.yaw_rate_radps);
-        double out = path_length(full) / c.cruise_speed_mps + turn_out +
-                     c.viewpoint_dwell_s;
-        double back = path_length(returning) / c.return_speed_mps + turn_home;
-        if (c.path_time_s) {
-          const auto go = c.path_time_s(full, c.current_yaw_rad, view.yaw, false);
-          const auto home_time = c.path_time_s(returning, view.yaw, view.yaw, true);
-          if (!go || !home_time || !std::isfinite(*go) ||
-              !std::isfinite(*home_time) || *go < 0 || *home_time < 0) {
-            ++timing_rejections;
+        // The frontier goal sits on the known-free boundary, so a certificate
+        // that must reach it always touches unknown air and every candidate
+        // fails admission. Certify instead the largest step toward it that
+        // stays clear, then let the mission stop there and replan. Prefer the
+        // full local step, then progressively shorter ones.
+        Path step, step_return;
+        double out = inf, back = inf;
+        for (const double fraction : {1.0, .5, .25}) {
+          auto candidate_step = local_segment(full, c.max_local_path_m * fraction);
+          if (candidate_step.size() < 2 ||
+              (candidate_step.back() - candidate_step.front()).norm() < 1e-6 ||
+              !path_is_known_free(m, candidate_step, c))
             continue;
+          const Key step_key = key(candidate_step.back(), m.resolution);
+          if (!homeward.distance.count(step_key))
+            continue;
+          auto step_home_route = route(homeward, *hk, step_key);
+          if (step_home_route.empty())
+            continue;
+          auto candidate_return = route_points(
+              step_home_route, home, candidate_step.back(), safe, m.resolution);
+          std::reverse(candidate_return.begin(), candidate_return.end());
+          if (candidate_return.size() < 2)
+            continue;
+          const double candidate_turn_home =
+              return_turn_time(candidate_return, view.yaw, c.yaw_rate_radps);
+          double candidate_out =
+              path_length(candidate_step) / c.cruise_speed_mps + turn_out +
+              c.viewpoint_dwell_s;
+          double candidate_back = path_length(candidate_return) / c.return_speed_mps +
+                                  candidate_turn_home;
+          if (c.path_time_s) {
+            const auto go =
+                c.path_time_s(candidate_step, c.current_yaw_rad, view.yaw, false);
+            const auto home_time =
+                c.path_time_s(candidate_return, view.yaw, view.yaw, true);
+            if (!go || !home_time || !std::isfinite(*go) ||
+                !std::isfinite(*home_time) || *go < 0 || *home_time < 0)
+              continue;
+            candidate_out = *go + c.viewpoint_dwell_s;
+            candidate_back = *home_time;
           }
-          out = *go + c.viewpoint_dwell_s;
-          back = *home_time;
+          step = std::move(candidate_step);
+          step_return = std::move(candidate_return);
+          out = candidate_out;
+          back = candidate_back;
+          break;
+        }
+        if (step.size() < 2) {
+          ++timing_rejections;
+          continue;
         }
         const double margin = remaining - out - back - c.reserve_s;
         if (margin < 0) {
@@ -869,14 +905,11 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
                      (rank == selected_region_rank && score <= decision.plan->score))
             continue;
         }
-        auto local = local_segment(full, c.max_local_path_m);
-        if (local.size() < 2 || (local.back() - local.front()).norm() < 1e-6 ||
-            !path_is_known_free(m, local, c))
-          continue;
         ExplorationPlan plan;
         plan.goal_xyz = p;
+        plan.step_xyz = step.back();
         plan.goal_yaw_rad = view.yaw;
-        plan.local_path_xyz = std::move(local);
+        plan.local_path_xyz = step;
         plan.frontier_key = *view.frontier;
         plan.score = score;
         plan.visible_unknown_count = roi_access ? 0 : view.count;
@@ -891,10 +924,10 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         plan.clearance_m = clear;
         plan.localization_variance_m2 = quality;
         plan.reserve_margin_s = margin;
-        plan.rotation_time_s = turn_out + turn_home;
+        plan.rotation_time_s = turn_out + return_turn_time(step_return, view.yaw, c.yaw_rate_radps);
         plan.observation_time_s = c.viewpoint_dwell_s;
-        plan.full_path_xyz = full;
-        plan.return_path_xyz = returning;
+        plan.full_path_xyz = step;
+        plan.return_path_xyz = step_return;
         plan.selected_region_id = region_id;
         plan.topology_revision = use_topology
             ? c.topology_guide->snapshot->observation_revision : 0;

@@ -246,6 +246,9 @@ struct ExplorationConfig {
 };
 struct ExplorationPlan {
   Vec3 goal_xyz = Vec3::Zero();
+  // The executed stop for this plan. The certification and budget are proven
+  // to this point; goal_xyz remains the viewpoint the step is heading for.
+  Vec3 step_xyz = Vec3::Zero();
   double goal_yaw_rad = 0;
   Path local_path_xyz;
   Key frontier_key{};
