@@ -106,9 +106,6 @@ private:
     MotionState anchor;
     MotionState preview_state;
     MotionValidationRequest validation;
-    // The plan was handed over already proved; its future geometry may need a
-    // current-map revalidation if the map advanced while it was queued.
-    bool handed_over = false;
   };
   struct WorkResult {
     Work work;
