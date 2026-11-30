@@ -190,6 +190,14 @@ struct MotionPlanBlockage {
   size_t interval = 0;
   bool complete = false, unknown_only = false;
   std::vector<Key> unknown_keys;
+  // The exact failing envelope (after any surveyed-column truncation) and the
+  // unknown cells attributed to its sources: nominal body sweep, reaction and
+  // braking sweep, admission (age/tracking) outer margin. The attribution
+  // lets planning prefer a short-horizon refinement over a prediction probe.
+  MotionSafetyBox envelope;
+  std::vector<Key> nominal_unknown_keys;
+  std::vector<Key> stop_unknown_keys;
+  std::vector<Key> margin_unknown_keys;
 };
 
 struct MotionPlanResult {

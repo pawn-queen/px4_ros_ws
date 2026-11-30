@@ -403,6 +403,19 @@ TEST(P2MotionAdmission, CorridorNominallyClearCanLackTheAdmittedStoppingEnvelope
   EXPECT_FALSE(rejected.blockage->unknown_keys.empty());
   EXPECT_TRUE(std::is_sorted(rejected.blockage->unknown_keys.begin(),
                              rejected.blockage->unknown_keys.end()));
+  // Every reported unknown cell carries exactly one provenance source, and
+  // the failing envelope is retained for diagnostics.
+  Keys provenance;
+  for (const auto *list : {&rejected.blockage->nominal_unknown_keys,
+                           &rejected.blockage->stop_unknown_keys,
+                           &rejected.blockage->margin_unknown_keys})
+    for (const auto &key : *list)
+      provenance.insert(key);
+  EXPECT_EQ(provenance.size(), rejected.blockage->unknown_keys.size());
+  for (const auto &key : rejected.blockage->unknown_keys)
+    EXPECT_TRUE(provenance.count(key));
+  EXPECT_TRUE(rejected.blockage->envelope.minimum.allFinite());
+  EXPECT_TRUE(rejected.blockage->envelope.maximum.allFinite());
   auto ranking = limits;
   ranking.collect_admission_blockage = false;
   const auto ranked = build_motion_plan(domain, state, path, 0., ranking);

@@ -372,38 +372,48 @@ double stopping_displacement(double velocity, double acceleration) {
 // An interval proof: any position/velocity in the supplied ranges may continue
 // under bounded acceleration for H, then brake independently along each axis.
 // The enclosing box includes every intermediate point, not just stop endpoints.
-MotionSafetyBox reserve_box(Vec3 pmin, Vec3 pmax, Vec3 vmin, Vec3 vmax,
-                            const MotionState &state, const MotionLimits &l,
-                            double additional_latency = 0) {
-  const Vec3 ep = Vec3::Constant(l.tracking_position_tolerance_m) +
-                  l.sigma_multiplier * motion_position_axis_sigma_m(state);
-  // The measured velocity itself is supplied in the interval at execution.
-  // Tracking tolerance is a rejection gate, not an additional fictitious
-  // velocity when a stationary vehicle has a trusted velocity measurement.
-  const Vec3 ev = l.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
-  pmin -= ep;
-  pmax += ep;
-  vmin -= ev;
-  vmax += ev;
-  const double h = l.reaction_time_s + std::max(0.0, additional_latency);
-  const Vec3 acceleration(l.max_horizontal_acceleration_mps2,
-                           l.max_horizontal_acceleration_mps2,
-                           l.max_vertical_acceleration_mps2);
-  const Vec3 brake = brake_acceleration(l);
+MotionSafetyBox reserve_box_with_margins(Vec3 pmin, Vec3 pmax, Vec3 vmin,
+                                          Vec3 vmax, const MotionState &state,
+                                          const MotionLimits &l,
+                                          double additional_latency,
+                                          bool admission_margin,
+                                          bool stop_margin) {
   MotionSafetyBox out;
-  for (int axis = 0; axis < 3; ++axis) {
-    const double reaction_min =
-        pmin[axis] + std::min(0.0, vmin[axis] * h) -
-        .5 * acceleration[axis] * h * h;
-    const double reaction_max =
-        pmax[axis] + std::max(0.0, vmax[axis] * h) +
-        .5 * acceleration[axis] * h * h;
-    const double possible_min = vmin[axis] - acceleration[axis] * h;
-    const double possible_max = vmax[axis] + acceleration[axis] * h;
-    out.minimum[axis] =
-        reaction_min + std::min(0.0, stopping_displacement(possible_min, brake[axis]));
-    out.maximum[axis] =
-        reaction_max + std::max(0.0, stopping_displacement(possible_max, brake[axis]));
+  if (admission_margin) {
+    const Vec3 ep = Vec3::Constant(l.tracking_position_tolerance_m) +
+                    l.sigma_multiplier * motion_position_axis_sigma_m(state);
+    // The measured velocity itself is supplied in the interval at execution.
+    // Tracking tolerance is a rejection gate, not an additional fictitious
+    // velocity when a stationary vehicle has a trusted velocity measurement.
+    const Vec3 ev = l.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
+    pmin -= ep;
+    pmax += ep;
+    vmin -= ev;
+    vmax += ev;
+  }
+  if (stop_margin) {
+    const double h = l.reaction_time_s + std::max(0.0, additional_latency);
+    const Vec3 acceleration(l.max_horizontal_acceleration_mps2,
+                             l.max_horizontal_acceleration_mps2,
+                             l.max_vertical_acceleration_mps2);
+    const Vec3 brake = brake_acceleration(l);
+    for (int axis = 0; axis < 3; ++axis) {
+      const double reaction_min =
+          pmin[axis] + std::min(0.0, vmin[axis] * h) -
+          .5 * acceleration[axis] * h * h;
+      const double reaction_max =
+          pmax[axis] + std::max(0.0, vmax[axis] * h) +
+          .5 * acceleration[axis] * h * h;
+      const double possible_min = vmin[axis] - acceleration[axis] * h;
+      const double possible_max = vmax[axis] + acceleration[axis] * h;
+      out.minimum[axis] =
+          reaction_min + std::min(0.0, stopping_displacement(possible_min, brake[axis]));
+      out.maximum[axis] =
+          reaction_max + std::max(0.0, stopping_displacement(possible_max, brake[axis]));
+    }
+  } else {
+    out.minimum = pmin;
+    out.maximum = pmax;
   }
   const double horizontal = l.body_radius_m + l.map_margin_m;
   out.rounded = l.rounded_envelope;
@@ -415,6 +425,14 @@ MotionSafetyBox reserve_box(Vec3 pmin, Vec3 pmax, Vec3 vmin, Vec3 vmax,
   out.minimum.z() += l.body_z_min_m - l.map_margin_m;
   out.maximum.z() += l.body_z_max_m + l.map_margin_m;
   return out;
+}
+
+MotionSafetyBox reserve_box(Vec3 pmin, Vec3 pmax, Vec3 vmin, Vec3 vmax,
+                            const MotionState &state, const MotionLimits &l,
+                            double additional_latency = 0) {
+  return reserve_box_with_margins(std::move(pmin), std::move(pmax),
+                                  std::move(vmin), std::move(vmax), state, l,
+                                  additional_latency, true, true);
 }
 
 MotionSample braking_sample(const MotionSample &initial, double elapsed,
@@ -523,19 +541,22 @@ struct MotionReferenceBounds {
   }
 };
 
-MotionSafetyBox motion_interval_envelope(
+double interval_age(bool robust, const MotionLimits &limits, double input_age_s) {
+  if (!robust)
+    return 0;
+  return std::clamp(input_age_s >= 0. ? input_age_s
+                                     : airborne_admission_sample_age(limits),
+                    0., airborne_admission_sample_age(limits));
+}
+
+MotionReferenceBounds interval_bounds(
     const QuinticMotionLeg &leg, const std::vector<QuinticMotionLeg> &prefix,
     size_t interval, const MotionState &state, const MotionLimits &limits,
-    bool robust, double input_age_s = -1.) {
+    bool robust, double age) {
   const double duration = leg.duration_s;
   const double first = duration * (double(interval) / motion_intervals_per_leg);
   const double last = duration * (double(std::min(interval + 1, motion_intervals_per_leg)) /
                                   motion_intervals_per_leg);
-  const double age = robust
-      ? std::clamp(input_age_s >= 0. ? input_age_s
-                                    : airborne_admission_sample_age(limits),
-                   0., airborne_admission_sample_age(limits))
-      : 0;
   MotionReferenceBounds bounds(sample_leg(leg, last));
   bounds.include(leg, std::max(0., first - age), last);
   if (robust) {
@@ -557,8 +578,44 @@ MotionSafetyBox motion_interval_envelope(
     bounds.velocity_min -= velocity_error;
     bounds.velocity_max += velocity_error;
   }
+  return bounds;
+}
+
+MotionSafetyBox motion_interval_envelope(
+    const QuinticMotionLeg &leg, const std::vector<QuinticMotionLeg> &prefix,
+    size_t interval, const MotionState &state, const MotionLimits &limits,
+    bool robust, double input_age_s = -1.) {
+  const double age = interval_age(robust, limits, input_age_s);
+  const auto bounds = interval_bounds(leg, prefix, interval, state, limits,
+                                      robust, age);
   return reserve_box(bounds.position_min, bounds.position_max,
                      bounds.velocity_min, bounds.velocity_max, state, limits, age);
+}
+
+// The surveyed-column top alignment is part of every leg proof: the same box
+// must be used for certification, diagnostics and missing-cell extraction.
+MotionSafetyBox truncate_to_column(const MotionSafetyDomain &domain,
+                                   MotionSafetyBox box) {
+  if (domain.column && column_horizontally_contains(*domain.column, box)) {
+    const double top = domain.column->z_max_m;
+    if (box.maximum.z() > top) {
+      box.maximum.z() = top;
+      if (box.rounded)
+        box.reference_maximum.z() = std::min(box.reference_maximum.z(), top);
+    }
+  }
+  return box;
+}
+
+MotionSafetyBox leg_interval_box(const MotionSafetyDomain &domain,
+                                 const QuinticMotionLeg &leg,
+                                 const std::vector<QuinticMotionLeg> &prefix,
+                                 size_t interval, const MotionState &state,
+                                 const MotionLimits &limits, bool robust,
+                                 double input_age_s) {
+  return truncate_to_column(
+      domain, motion_interval_envelope(leg, prefix, interval, state, limits,
+                                       robust, input_age_s));
 }
 
 QuinticMotionLeg make_leg(const Vec3 &start, const Vec3 &goal, double initial_yaw,
@@ -578,21 +635,10 @@ bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
     check_cancel(cancel);
     // The extra final interval covers HOLD while the estimator can still
     // report a sample from before the last reference reached the goal.
-    auto box = motion_interval_envelope(leg, prefix, i, state, limits, robust,
-                                        input_age_s);
-    // Envelope alignment with the surveyed column: any leg whose whole
-    // envelope stays over the surveyed column footprint is truncated at the
-    // confirmed column top. The surveyed column is the safety case for that
-    // discarded margin; outside the footprint the band is not surveyed and
-    // must be proven by map evidence instead.
-    if (domain.column && column_horizontally_contains(*domain.column, box)) {
-      const double top = domain.column->z_max_m;
-      if (box.maximum.z() > top) {
-        box.maximum.z() = top;
-        if (box.rounded)
-          box.reference_maximum.z() = std::min(box.reference_maximum.z(), top);
-      }
-    }
+    // The surveyed-column top alignment is applied inside this helper so the
+    // certificate and the reported failing envelope are the same box.
+    const auto box = leg_interval_box(domain, leg, prefix, i, state, limits,
+                                      robust, input_age_s);
     size_t budget = limits.max_check_voxels;
     if (!authorize_box(domain, box, budget, reason))
       return false;
@@ -604,7 +650,7 @@ bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
 MotionPlanBlockage describe_blockage(
     const MotionSafetyDomain &domain, const MotionPlan &prefix, const Path &requested,
     size_t start_index, const MotionState &state, const MotionLimits &limits,
-    std::string &reason, const Cancel &cancel) {
+    std::string &reason, const Cancel &cancel, double input_age_s = -1.) {
   // An unsuccessful shortcut is not the candidate. Check the accepted prefix
   // and remaining consecutive legs as one route. The prefix was already proven
   // on this snapshot, so revisit only the remainder.
@@ -617,13 +663,18 @@ MotionPlanBlockage describe_blockage(
   MissingMotionCells missing;
   MotionPlanBlockage blockage;
   bool found_blockage = false;
+  // Provenance boxes for the first failing interval. They are built from the
+  // same leg and age so the reported source is meaningful to the caller.
+  MotionSafetyBox nominal_box, stop_box;
+  bool provenance_ready = false;
   for (size_t j = start_index + 1; j < requested.size(); ++j) {
     const auto leg = make_leg(requested[j - 1], requested[j], heading,
                               prefix.goal_yaw_rad, limits);
     const size_t count = motion_intervals_per_leg + (j == requested.size() - 1);
     for (size_t i = 0; i < count; ++i, ++interval) {
       check_cancel(cancel);
-      const auto box = motion_interval_envelope(leg, legs, i, state, limits, true);
+      const auto box = leg_interval_box(domain, leg, legs, i, state, limits,
+                                        true, input_age_s);
       const size_t available = std::min(remaining, limits.max_check_voxels);
       size_t budget = available;
       std::string error;
@@ -634,6 +685,17 @@ MotionPlanBlockage describe_blockage(
       if (!found_blockage) {
         found_blockage = true;
         blockage.interval = interval;
+        blockage.envelope = box;
+        const auto bounds = interval_bounds(leg, legs, i, state, limits, false, 0.);
+        nominal_box = truncate_to_column(
+            domain, reserve_box_with_margins(bounds.position_min, bounds.position_max,
+                                             bounds.velocity_min, bounds.velocity_max,
+                                             state, limits, 0., false, false));
+        stop_box = truncate_to_column(
+            domain, reserve_box_with_margins(bounds.position_min, bounds.position_max,
+                                             bounds.velocity_min, bounds.velocity_max,
+                                             state, limits, 0., false, true));
+        provenance_ready = true;
         reason = error;
       }
       if (error != "UNKNOWN_MOTION_ENVELOPE" || !domain.map || !domain.map_fresh) {
@@ -648,6 +710,25 @@ MotionPlanBlockage describe_blockage(
   blockage.unknown_only = blockage.complete && !missing.keys.empty();
   blockage.unknown_keys.assign(missing.keys.begin(), missing.keys.end());
   std::sort(blockage.unknown_keys.begin(), blockage.unknown_keys.end());
+  if (found_blockage && provenance_ready) {
+    const double resolution = domain.map ? domain.map->resolution : .25;
+    const double epsilon = 1e-9 * std::max(1.0, resolution);
+    const auto intersects = [&](const MotionSafetyBox &box, const Key &key) {
+      const Vec3 lo = Vec3(double(key[0]), double(key[1]), double(key[2])) * resolution;
+      const Vec3 hi = lo + Vec3::Constant(resolution);
+      return rounded_intersects_cell(box, lo, hi, epsilon);
+    };
+    for (const auto &key : missing.keys) {
+      auto &target = intersects(nominal_box, key) ? blockage.nominal_unknown_keys
+                   : intersects(stop_box, key)    ? blockage.stop_unknown_keys
+                                                  : blockage.margin_unknown_keys;
+      if (target.size() < max_missing_motion_cells)
+        target.push_back(key);
+    }
+    std::sort(blockage.nominal_unknown_keys.begin(), blockage.nominal_unknown_keys.end());
+    std::sort(blockage.stop_unknown_keys.begin(), blockage.stop_unknown_keys.end());
+    std::sort(blockage.margin_unknown_keys.begin(), blockage.margin_unknown_keys.end());
+  }
   return blockage;
 }
 } // namespace
@@ -1133,7 +1214,7 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
       if (!found) {
         if (plan.robust_airborne_admission && limits.collect_admission_blockage)
           out.blockage = describe_blockage(domain, plan, requested, index, state,
-                                           limits, out.reason, cancel);
+                                           limits, out.reason, cancel, input_age_s);
         return out;
       }
     }
