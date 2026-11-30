@@ -349,6 +349,7 @@ void MotionRuntime::work_loop() {
       if (work.kind == WorkKind::Prepare) {
         if (work.input->prepared && work.input->prepared->plan) {
           result.prepared = *work.input->prepared;
+          work.handed_over = result.work.handed_over = true;
           if (work.input->prepared_state) {
             work.anchor = *work.input->prepared_state;
             result.work.anchor = work.anchor;
@@ -795,7 +796,8 @@ void MotionRuntime::run() {
             } else {
               adopted = executor_.accept_prepared(
                   *result->prepared.plan, result->work.anchor, checked_state,
-                  in->domain, in->limits, now, steady, &reason);
+                  in->domain, in->limits, now, steady, &reason,
+                  result->work.handed_over);
             }
           }
         }
