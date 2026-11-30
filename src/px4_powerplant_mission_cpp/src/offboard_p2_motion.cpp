@@ -622,28 +622,21 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   in.permit = permit && !motion_brake_requested_ &&
               vehicle_.arming_state == Status::ARMING_STATE_ARMED &&
               vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD;
-  // Diagnostic probe: can this step be proved once from the strict HOLD?
-  // The answer decides whether the handover ever had a plan to hand over.
+  // Prove the step once from the HOLD reference as soon as the executor is
+  // holding (stopped is only required at commit) and hand that plan over.
   if (in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
       !in.admission_preflight && phase_ == Phase::Explore && motion_) {
-    const bool fresh_probe =
-        (prepared_probe_target_ - in.target).norm() > 1e-6 ||
-        std::abs(wrap_pi(prepared_probe_yaw_ - in.target_yaw)) > 1e-6 ||
-        prepared_probe_revision_ != maps_.observation_revision;
-    if (fresh_probe) {
-      prepared_probe_target_ = in.target;
-      prepared_probe_yaw_ = in.target_yaw;
-      prepared_probe_revision_ = maps_.observation_revision;
-      const auto hold = motion_->report();
-      auto fields = object();
-      fields["target_enu_m"] = vector_json(in.target, 6);
-      fields["yaw_rad"] = number(in.target_yaw, 6);
-      fields["hold_valid"] = hold.valid;
-      fields["hold_stopped"] = hold.stopped;
-      fields["hold_mode"] = integer(int64_t(hold.mode));
-      fields["map_revision"] = integer(maps_.observation_revision);
-      fields["body_radius_m"] = number(in.limits.body_radius_m, 6);
-      if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold) {
+    const auto hold = motion_->report();
+    const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
+        prepared_leg_revision_ == maps_.observation_revision &&
+        (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
+        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
+    if (!cache_hit) {
+      prepared_leg_.reset();
+      prepared_leg_state_.reset();
+      prepared_leg_revision_ = -1;
+      std::string prepared_reason = "hold unavailable";
+      if (hold.valid && hold.mode == MotionMode::Hold) {
         MotionState certified = in.state;
         certified.position_enu = hold.sample.position_enu;
         certified.velocity_enu = hold.sample.velocity_enu;
@@ -652,15 +645,35 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         auto prepared = build_motion_plan(
             in.domain, certified, {certified.position_enu, in.target},
             in.target_yaw, in.limits);
-        fields["built"] = prepared.plan ? true : false;
-        fields["reason"] = prepared.plan ? std::string() : prepared.reason;
-        if (prepared.plan)
-          fields["route_back_enu_m"] = vector_json(prepared.plan->route.back(), 6);
-      } else {
-        fields["built"] = false;
-        fields["reason"] = "hold not stopped";
+        if (prepared.plan &&
+            (prepared.plan->route.back() - in.target).norm() <= 1e-6) {
+          prepared_leg_ = std::move(prepared);
+          prepared_leg_state_ = certified;
+          prepared_leg_target_ = in.target;
+          prepared_leg_yaw_ = in.target_yaw;
+          prepared_leg_revision_ = maps_.observation_revision;
+          prepared_reason.clear();
+        } else {
+          prepared_reason = prepared.plan ? "route shortened" : prepared.reason;
+        }
       }
+      auto fields = object();
+      fields["built"] = prepared_leg_ ? true : false;
+      fields["reason"] = prepared_reason;
+      fields["target_enu_m"] = vector_json(in.target, 6);
+      fields["yaw_rad"] = number(in.target_yaw, 6);
+      fields["hold_valid"] = hold.valid;
+      fields["hold_stopped"] = hold.stopped;
+      fields["hold_mode"] = integer(int64_t(hold.mode));
+      fields["map_revision"] = integer(maps_.observation_revision);
+      fields["body_radius_m"] = number(in.limits.body_radius_m, 6);
+      if (prepared_leg_)
+        fields["route_back_enu_m"] = vector_json(prepared_leg_->plan->route.back(), 6);
       event("prepared_leg_probe", fields);
+    }
+    if (prepared_leg_ && prepared_leg_state_) {
+      in.prepared = *prepared_leg_;
+      in.prepared_state = *prepared_leg_state_;
     }
   }
   in.generation = motion_generation_;

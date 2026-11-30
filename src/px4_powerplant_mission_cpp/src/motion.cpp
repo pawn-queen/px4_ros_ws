@@ -1350,7 +1350,7 @@ bool MotionExecutor::accept_prepared(
     const MotionPlan &plan, const MotionState &certified_state,
     const MotionState &state, const MotionSafetyDomain &domain,
     const MotionLimits &limits, int64_t ros_now, int64_t steady_now,
-    std::string *reason) {
+    std::string *reason, bool revalidate_geometry) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto reject = [&](const std::string &error) {
     if (reason)
@@ -1369,9 +1369,22 @@ bool MotionExecutor::accept_prepared(
     if (!finite_state(state) || !finite_state(certified_state) ||
         plan.legs.empty() || plan.route.empty())
       return reject("MOTION_PREPARED_STATE_INVALID");
-    if (plan.epoch != domain.epoch || plan.revision != domain.revision ||
-        !plan_authorization_matches(domain, plan))
+    if (plan.epoch != domain.epoch || !plan_authorization_matches(domain, plan))
       return reject("MOTION_PREPARED_EPOCH_CHANGED");
+    if (plan.revision != domain.revision) {
+      if (!revalidate_geometry)
+        return reject("MOTION_PREPARED_EPOCH_CHANGED");
+      // The plan was proved against the input snapshot; when the map advanced
+      // while it was queued, re-check its complete envelope against the current
+      // map instead of discarding a still-valid certificate.
+      for (const auto &future : plan.safety_boxes) {
+        size_t budget = limits.max_check_voxels;
+        std::string future_reason;
+        if (!authorize_box(domain, future, budget, future_reason))
+          return reject(future_reason.empty()
+                            ? "MOTION_PREPARED_GEOMETRY_CHANGED" : future_reason);
+      }
+    }
     if (plan.state_epoch != state.epoch || certified_state.epoch != state.epoch ||
         state.epoch != epoch_ || (domain_epoch_ && domain.epoch != domain_epoch_))
       return reject("MOTION_PREPARED_STATE_EPOCH_CHANGED");
