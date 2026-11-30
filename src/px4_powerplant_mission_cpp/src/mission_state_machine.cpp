@@ -177,11 +177,16 @@ void OffboardMissionNode::tick() {
   consume_registered_observation();
   if (phase_ == Phase::Target)
     consume_photo_result();
+  // Only the failure of the currently commanded leg may reject the route. A
+  // stale report from the previous leg still names the old hold target; acting
+  // on it cleared every freshly adopted route before its plan was prepared.
+  const bool rejected_target_is_current = !waypoints_.empty() && motion_permit_ &&
+      (motion_target_ - waypoints_[std::min(waypoint_, waypoints_.size() - 1)]).norm() <= 1e-6;
   if (motion_ && !airborne_observation_ &&
       (!initial_scan_handoff_ || initial_scan_handoff_->dispatched) &&
       motion_->report().mode == MotionMode::Hold &&
       motion_->report().reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0 &&
-      !waypoints_.empty()) {
+      rejected_target_is_current) {
     explore_wait_ = motion_->report().reason;
     note_airborne_blockage();
     const auto rejection_report = motion_->report();
