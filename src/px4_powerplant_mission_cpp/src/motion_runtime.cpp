@@ -258,10 +258,11 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   // accept_prepared already proved state <= certified, so the measured state's
   // uncertainty is the correct baseline for the live latch; using the older
   // certified value stopped the leg on its first control cycle.
-  externally_accepted_sigma_ = state.position_sigma_m;
-  externally_accepted_velocity_sigma_ = state.velocity_sigma_mps;
-  externally_accepted_axes_ = motion_position_axis_sigma_m(state);
-  externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(state);
+  const MotionState baseline = certificate_state(state);
+  externally_accepted_sigma_ = baseline.position_sigma_m;
+  externally_accepted_velocity_sigma_ = baseline.velocity_sigma_mps;
+  externally_accepted_axes_ = motion_position_axis_sigma_m(baseline);
+  externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(baseline);
   handed_over_pending_ = false;
   return true;
 }
