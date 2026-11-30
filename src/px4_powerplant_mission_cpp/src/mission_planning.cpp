@@ -1549,6 +1549,12 @@ void OffboardMissionNode::reject_initial_scan_handoff(const std::string &reason)
   fields["reason"] = reason;
   fields["navigation_age_s"] = number(
       admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
+  const auto rejection_report = motion_->report();
+  fields["prepared_handed_over"] = rejection_report.prepared_handed_over;
+  fields["prepared_certified_sigma_m"] =
+      number(rejection_report.prepared_certified_sigma_m, 6);
+  fields["prepared_checked_sigma_m"] =
+      number(rejection_report.prepared_checked_sigma_m, 6);
   event("initial_scan_intent_checked", fields);
   initial_scan_handoff_.reset();
   phase_ = Phase::Scan;
