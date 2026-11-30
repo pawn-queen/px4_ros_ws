@@ -1061,6 +1061,13 @@ std::pair<Vec3, double> OffboardMissionNode::select_target() {
     }
     return {target, y};
   }
+  // No active leg: command the executor's HOLD reference, never the measured
+  // pose. Tracking the measurement as a permitted target drags the reference
+  // a few millimetres per tick, which excites a position limit cycle and
+  // defeats the tracking recovery window during long holds.
+  const auto hold = motion_ ? motion_->report() : MotionUpdate{};
+  if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold)
+    return {hold.sample.position_enu, hold.sample.yaw_rad};
   return {*position_, yaw_};
 }
 void OffboardMissionNode::update_phase(const Vec3 &target, double heading) {
