@@ -622,6 +622,48 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   in.permit = permit && !motion_brake_requested_ &&
               vehicle_.arming_state == Status::ARMING_STATE_ARMED &&
               vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD;
+  // Prove the step once, here, from the strict HOLD reference, and hand that
+  // plan to the executor. The executor then validates this certificate
+  // instead of deriving a second one from a different measured state.
+  if (in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
+      !in.admission_preflight && phase_ == Phase::Explore && motion_) {
+    const auto hold = motion_->report();
+    const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
+        prepared_leg_revision_ == maps_.observation_revision &&
+        (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
+        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
+    if (!cache_hit) {
+      prepared_leg_.reset();
+      prepared_leg_state_.reset();
+      prepared_leg_revision_ = -1;
+      if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold) {
+        MotionState certified = in.state;
+        certified.position_enu = hold.sample.position_enu;
+        certified.velocity_enu = hold.sample.velocity_enu;
+        certified.yaw_rad = hold.sample.yaw_rad;
+        certified.yaw_rate_radps = hold.sample.yaw_rate_radps;
+        auto prepared = build_motion_plan(
+            in.domain, certified, {certified.position_enu, in.target},
+            in.target_yaw, in.limits);
+        if (prepared.plan &&
+            (prepared.plan->route.back() - in.target).norm() <= 1e-6) {
+          prepared_leg_ = std::move(prepared);
+          prepared_leg_state_ = certified;
+          prepared_leg_target_ = in.target;
+          prepared_leg_yaw_ = in.target_yaw;
+          prepared_leg_revision_ = maps_.observation_revision;
+        }
+      }
+    }
+    const bool ready = prepared_leg_ && prepared_leg_state_ &&
+        prepared_leg_revision_ == maps_.observation_revision &&
+        (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
+        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
+    if (ready) {
+      in.prepared = *prepared_leg_;
+      in.prepared_state = *prepared_leg_state_;
+    }
+  }
   in.generation = motion_generation_;
   in.reason = motion_input_reason_;
   in.request_strict_promotion = takeoff_strict_requested_;
