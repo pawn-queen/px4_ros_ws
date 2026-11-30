@@ -196,16 +196,8 @@ void MotionRuntime::input(MotionRuntimeInput value) {
     if (report_.admission_prepared_generation &&
         (!previous || !publication_context_matches(*previous, *input_)))
       report_.admission_prepared_generation.reset();
-    // A handed-over plan has its own identity. Reusing the previous planning
-    // budget would keep a work item that was prepared without it, so the
-    // executor would validate a different certificate.
-    const bool handed = input_->prepared && input_->prepared->plan;
-    const bool handed_changed = handed &&
-        (!previous || !previous->prepared || !previous->prepared->plan ||
-         previous->prepared->plan->revision != input_->prepared->plan->revision);
     if (planning_budget_ &&
-        (!input_->state.healthy || handed_changed ||
-         !same_planning_context(*planning_budget_, *input_)))
+        (!input_->state.healthy || !same_planning_context(*planning_budget_, *input_)))
       planning_budget_.reset();
   }
   retire_input(previous);
