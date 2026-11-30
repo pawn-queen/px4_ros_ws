@@ -474,6 +474,12 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                           bool face) -> std::optional<double> {
         if (limits.robust_airborne_admission) {
           auto proof = certified_time(route, initial, goal, face);
+          // A single-leg request must be certified all the way to its goal.
+          // airborne_route_time shortens a leg that fails admission, and its
+          // duration then describes a shorter route than the caller records.
+          if (proof.duration_s && route.size() == 2 && proof.first_leg &&
+              (proof.first_leg->goal - route.back()).norm() > 1e-6)
+            proof.duration_s.reset();
           if (!proof.duration_s) {
             const std::string category = proof.first_leg ? "later-leg " : "first-leg ";
             const std::string direction = face ? "return " : "outbound ";
