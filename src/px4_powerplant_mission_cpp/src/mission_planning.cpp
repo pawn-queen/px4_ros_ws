@@ -1558,6 +1558,26 @@ void OffboardMissionNode::reject_initial_scan_handoff(const std::string &reason)
       number(rejection_report.prepared_certified_sigma_m, 6);
   fields["prepared_checked_sigma_m"] =
       number(rejection_report.prepared_checked_sigma_m, 6);
+  const auto &preflight_report = motion_->report();
+  fields["preflight_anchor_enu_m"] = vector_json(
+      initial_scan_handoff_ ? initial_scan_handoff_->anchor : Vec3::Zero(), 6);
+  fields["preflight_target_enu_m"] = vector_json(motion_target_, 6);
+  fields["preflight_map_revision"] = integer(maps_.observation_revision);
+  fields["preflight_admission_start_enu_m"] =
+      vector_json(preflight_report.admission_start_enu, 6);
+  fields["preflight_admission_goal_enu_m"] =
+      vector_json(preflight_report.admission_goal_enu, 6);
+  if (preflight_report.admission_blockage) {
+    fields["preflight_unknown_cell_count"] =
+        integer(int64_t(preflight_report.admission_blockage->unknown_keys.size()));
+    auto preflight_cells = array();
+    for (const auto &key : preflight_report.admission_blockage->unknown_keys) {
+      if (preflight_cells.size() >= 32)
+        break;
+      preflight_cells.append(vector_json(center(key, maps_.map.resolution), 3));
+    }
+    fields["preflight_unknown_cells_enu_m"] = preflight_cells;
+  }
   event("initial_scan_intent_checked", fields);
   initial_scan_handoff_.reset();
   phase_ = Phase::Scan;
