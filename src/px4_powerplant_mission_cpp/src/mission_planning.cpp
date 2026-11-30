@@ -1084,6 +1084,9 @@ void OffboardMissionNode::prepare_explore() {
       event("explore_motion_unavailable", fields);
       return;
     }
+    // A route was just adopted; a leftover settle brake would silently keep
+    // the executor in HOLD and the mission would wait forever for the leg.
+    motion_brake_requested_ = false;
     selected_region_id_ = plan.selected_region_id;
     set_roi_mode(plan.roi_mode);
     roi_unknown_remaining_ = plan.roi_unknown_remaining;
@@ -1644,6 +1647,8 @@ bool OffboardMissionNode::handle_initial_scan_handoff() {
   }
   admission_approach_ = !explore_goal_ || (*explore_goal_ - departure.goal).norm() > 1e-6;
   publish_path();
+  // The scan's settle brake must not suppress the leg we just verified.
+  motion_brake_requested_ = false;
   update_motion_input(departure.goal, departure.yaw_rad, true, "verified first exploration leg");
   return true;
 }

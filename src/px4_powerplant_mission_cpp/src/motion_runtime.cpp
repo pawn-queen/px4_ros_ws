@@ -238,6 +238,10 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   std::string reason;
   const bool adopted = executor_.accept_prepared(
       plan, certified, state, domain, limits, now, steady, &reason, true);
+  std::fprintf(stderr,
+               "input_prepared: committed=%d reason=%s stopped=%d mode=%d\n",
+               adopted ? 1 : 0, reason.c_str(), report_.stopped ? 1 : 0,
+               int(report_.mode));
   input(std::move(value));
   if (!adopted)
     return false;
