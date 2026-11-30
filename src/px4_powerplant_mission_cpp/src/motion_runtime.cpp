@@ -225,6 +225,16 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   const uint64_t generation = value.generation;
   const int64_t now = clock_(), steady = steady_ns();
   const uint64_t session = value.session;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Commit only from an actually settled strict HOLD; the asynchronous path
+    // remains responsible for anything else.
+    if (!report_.valid || !report_.stopped || report_.mode != MotionMode::Hold ||
+        report_.certificate_kind != MotionCertificateKind::AirborneStrict) {
+      input(std::move(value));
+      return false;
+    }
+  }
   std::string reason;
   const bool adopted = executor_.accept_prepared(
       plan, certified, state, domain, limits, now, steady, &reason, true);
