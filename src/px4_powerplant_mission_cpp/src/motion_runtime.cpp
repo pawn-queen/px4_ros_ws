@@ -211,6 +211,38 @@ void MotionRuntime::input(MotionRuntimeInput value) {
   retire_input(previous);
 }
 
+bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
+  if (!value.prepared || !value.prepared->plan || !value.permit ||
+      value.admission_preflight) {
+    input(std::move(value));
+    return false;
+  }
+  const MotionPlan plan = *value.prepared->plan;
+  const MotionState certified = value.prepared_state.value_or(value.state);
+  const MotionState state = value.state;
+  const MotionSafetyDomain domain = value.domain;
+  const MotionLimits limits = value.limits;
+  const uint64_t generation = value.generation;
+  const int64_t now = clock_(), steady = steady_ns();
+  const uint64_t session = value.session;
+  std::string reason;
+  const bool adopted = executor_.accept_prepared(
+      plan, certified, state, domain, limits, now, steady, &reason, true);
+  input(std::move(value));
+  if (!adopted)
+    return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  externally_accepted_generation_ = generation;
+  externally_accepted_session_ = session;
+  externally_accepted_start_ = certified.position_enu;
+  externally_accepted_goal_ = plan.route.back();
+  externally_accepted_sigma_ = certified.position_sigma_m;
+  externally_accepted_velocity_sigma_ = certified.velocity_sigma_mps;
+  externally_accepted_axes_ = motion_position_axis_sigma_m(certified);
+  externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(certified);
+  return true;
+}
+
 void MotionRuntime::disable() {
   std::shared_ptr<const MotionRuntimeInput> previous;
   {
@@ -466,6 +498,21 @@ void MotionRuntime::run() {
       std::lock_guard<std::mutex> lock(mutex_);
       in = input_;
       observed_reset = reset_serial_;
+      if (externally_accepted_generation_ && in &&
+          *externally_accepted_generation_ == in->generation &&
+          externally_accepted_session_ == in->session) {
+        accepted = in->generation;
+        retire_input(accepted_context);
+        accepted_context = in;
+        accepted_start = externally_accepted_start_;
+        accepted_goal = externally_accepted_goal_;
+        accepted_position_sigma = externally_accepted_sigma_;
+        accepted_velocity_sigma = externally_accepted_velocity_sigma_;
+        accepted_position_axes = externally_accepted_axes_;
+        accepted_velocity_axes = externally_accepted_velocity_axes_;
+        externally_accepted_generation_.reset();
+        stopped_since = 0;
+      }
     }
     if (!in || !in->enabled) {
       if (initialized || outstanding)

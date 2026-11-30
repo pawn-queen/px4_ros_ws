@@ -626,7 +626,7 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   // the same control cycle; enabling it currently bounces EXPLORE back to the
   // scan because the async work item and the handed plan diverge by a few
   // milli-sigma. The proof and diagnostics remain for the next attempt.
-  constexpr bool kHandoverEnabled = false;
+  constexpr bool kHandoverEnabled = true;
   if (kHandoverEnabled && in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
       !in.admission_preflight && phase_ == Phase::Explore && motion_) {
     const auto hold = motion_->report();
@@ -704,7 +704,12 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   if (phase_ == Phase::Takeoff &&
       takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict)
     in.max_tracking_recovery_attempts = uint32_t(i("takeoff_tracking_max_recoveries"));
-  motion_->input(std::move(in));
+  const bool prepared_leg = in.prepared.has_value();
+  if (prepared_leg) {
+    (void)motion_->input_prepared(std::move(in));
+  } else {
+    motion_->input(std::move(in));
+  }
 }
 void OffboardMissionNode::stop_motion(const std::string &reason) {
   const bool already_braking = motion_brake_requested_;

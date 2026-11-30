@@ -56,6 +56,11 @@ public:
   MotionRuntime(Clock, Publish, Prepare prepare = {}, Land land = {});
   ~MotionRuntime();
   void input(MotionRuntimeInput);
+  // Commits a caller-proved leg at the executor in this same call, then stores
+  // the input. Returns true when the plan was adopted; the 50Hz loop picks up
+  // the accepted generation on its next iteration. False still stores the
+  // input so the ordinary asynchronous path can take over.
+  bool input_prepared(MotionRuntimeInput);
   void disable();
   MotionUpdate report() const;
   std::optional<Px4TakeoffUpdate> takeoff_report() const;
@@ -69,6 +74,16 @@ private:
   Clock clock_; Publish publish_; Prepare prepare_; Land land_;
   mutable std::mutex mutex_;
   std::shared_ptr<const MotionRuntimeInput> input_;
+  // A leg committed synchronously by input_prepared(); the 50Hz loop adopts
+  // this generation on its next iteration so it does not re-prepare it.
+  std::optional<uint64_t> externally_accepted_generation_;
+  uint64_t externally_accepted_session_ = 0;
+  Vec3 externally_accepted_start_ = Vec3::Zero();
+  Vec3 externally_accepted_goal_ = Vec3::Zero();
+  Vec3 externally_accepted_axes_ = Vec3::Zero();
+  Vec3 externally_accepted_velocity_axes_ = Vec3::Zero();
+  double externally_accepted_sigma_ = 0;
+  double externally_accepted_velocity_sigma_ = 0;
   uint64_t reset_serial_ = 0;
   MotionUpdate report_;
   std::optional<Px4TakeoffUpdate> takeoff_report_;
