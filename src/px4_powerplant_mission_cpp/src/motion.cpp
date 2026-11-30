@@ -1350,7 +1350,7 @@ bool MotionExecutor::accept_prepared(
     const MotionPlan &plan, const MotionState &certified_state,
     const MotionState &state, const MotionSafetyDomain &domain,
     const MotionLimits &limits, int64_t ros_now, int64_t steady_now,
-    std::string *reason, bool revalidate_geometry) {
+    std::string *reason) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto reject = [&](const std::string &error) {
     if (reason)
@@ -1368,7 +1368,7 @@ bool MotionExecutor::accept_prepared(
       return reject("MOTION_CLOCK_REVERSED");
     if (!finite_state(state) || !finite_state(certified_state) ||
         plan.legs.empty() || plan.route.empty() ||
-        plan.epoch != domain.epoch ||
+        plan.epoch != domain.epoch || plan.revision != domain.revision ||
         !plan_authorization_matches(domain,plan) ||
         plan.state_epoch != state.epoch || certified_state.epoch != state.epoch ||
         state.epoch != epoch_ ||
@@ -1380,20 +1380,6 @@ bool MotionExecutor::accept_prepared(
         (motion_velocity_axis_sigma_mps(state).array() >
          motion_velocity_axis_sigma_mps(certified_state).array()).any())
       return reject("MOTION_PREPARED_CONTEXT_CHANGED");
-    if (plan.revision != domain.revision) {
-      if (!revalidate_geometry)
-        return reject("MOTION_PREPARED_CONTEXT_CHANGED");
-      // The plan was proved against an earlier map snapshot. Re-check its
-      // complete envelope against the current map instead of discarding it
-      // because depth or lidar advanced the revision while it was queued.
-      for (const auto &future : plan.safety_boxes) {
-        size_t budget = limits.max_check_voxels;
-        std::string future_reason;
-        if (!authorize_box(domain, future, budget, future_reason))
-          return reject(future_reason.empty()
-                            ? "MOTION_PREPARED_GEOMETRY_CHANGED" : future_reason);
-      }
-    }
     if (state.sample_stamp_ns <= 0 || state.receipt_steady_ns <= 0 ||
         ros_now < state.sample_stamp_ns || steady_now < state.receipt_steady_ns ||
         (ros_now - state.sample_stamp_ns) * 1e-9 > limits.max_state_age_s ||

@@ -354,8 +354,7 @@ private:
   bool accept_prepared(const MotionPlan &, const MotionState &certified_state,
                        const MotionState &, const MotionSafetyDomain &,
                        const MotionLimits &, int64_t ros_now_ns,
-                       int64_t steady_now_ns, std::string *reason,
-                       bool revalidate_geometry = false);
+                       int64_t steady_now_ns, std::string *reason);
   mutable std::mutex mutex_;
   MotionMode mode_ = MotionMode::Hold;
   MotionLimits limits_;
