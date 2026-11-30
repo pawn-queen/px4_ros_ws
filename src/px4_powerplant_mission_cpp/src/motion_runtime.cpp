@@ -805,8 +805,12 @@ void MotionRuntime::run() {
               // Validate and commit against the input snapshot that proved the
               // leg, not the later measured state; the 50 Hz update then
               // revalidates the committed plan against the new map.
+              const MotionState &certified =
+                  result->work.input->prepared_state
+                      ? *result->work.input->prepared_state
+                      : result->work.anchor;
               adopted = executor_.accept_prepared(
-                  *result->prepared.plan, result->work.anchor,
+                  *result->prepared.plan, certified,
                   result->work.input->state, result->work.input->domain,
                   in->limits, now, steady, &reason, true);
             } else {
@@ -845,7 +849,11 @@ void MotionRuntime::run() {
           update.reason = "MOTION_PLAN_UNAVAILABLE: " +
               (result->prepared.plan ? reason : result->prepared.reason);
           update.prepared_handed_over = result->work.handed_over;
-          update.prepared_certified_sigma_m = result->work.anchor.position_sigma_m;
+          update.prepared_certified_sigma_m =
+              (result->work.handed_over && result->work.input &&
+               result->work.input->prepared_state)
+                  ? result->work.input->prepared_state->position_sigma_m
+                  : result->work.anchor.position_sigma_m;
           update.prepared_checked_sigma_m =
               (result->work.handed_over && result->work.input)
                   ? result->work.input->state.position_sigma_m
