@@ -935,6 +935,7 @@ void MotionRuntime::run() {
           update.reason = "MOTION_PLAN_UNAVAILABLE: " +
               (result->prepared.plan ? reason : result->prepared.reason);
           update.prepared_handed_over = result->work.handed_over;
+          update.admission_input_generation = in->generation;
           update.prepared_certified_sigma_m =
               (result->work.handed_over && result->work.input &&
                result->work.input->prepared_state)

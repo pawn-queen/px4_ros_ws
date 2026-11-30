@@ -241,6 +241,9 @@ struct MotionUpdate {
   // the caller-proved plan, and which covariance did the checks compare?
   bool prepared_handed_over = false;
   double prepared_certified_sigma_m = 0, prepared_checked_sigma_m = 0;
+  // Input generation this failure belongs to. A stale failure from an earlier
+  // target must not reject the freshly adopted route.
+  uint64_t admission_input_generation = 0;
 };
 
 // Pure sample-time risk, with the same scalar AND directional uncertainty

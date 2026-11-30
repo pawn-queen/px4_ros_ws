@@ -1578,6 +1578,9 @@ void OffboardMissionNode::reject_initial_scan_handoff(const std::string &reason)
     }
     fields["preflight_unknown_cells_enu_m"] = preflight_cells;
   }
+  fields["preflight_input_generation"] =
+      integer(int64_t(preflight_report.admission_input_generation));
+  fields["preflight_motion_generation"] = integer(int64_t(motion_generation_));
   event("initial_scan_intent_checked", fields);
   initial_scan_handoff_.reset();
   phase_ = Phase::Scan;
@@ -1617,8 +1620,13 @@ bool OffboardMissionNode::handle_initial_scan_handoff() {
     reject_initial_scan_handoff("first exploration leg certificate context changed");
     return true;
   }
+  // Only a failure produced for the current input generation may reject the
+  // verified departure. A stale UNKNOWN from the previous (longer) target was
+  // blocking every retry even though the short leg itself never failed.
   if (motion_permit_ && (motion_target_ - intent.departure.goal).norm() <= 1e-6 &&
-      report.mode == MotionMode::Hold && report.reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0) {
+      report.admission_input_generation == motion_generation_ &&
+      report.mode == MotionMode::Hold &&
+      report.reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0) {
     reject_initial_scan_handoff(report.reason);
     return true;
   }
