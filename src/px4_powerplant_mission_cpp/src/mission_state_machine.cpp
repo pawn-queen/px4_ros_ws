@@ -478,6 +478,65 @@ bool OffboardMissionNode::scan_first_segment_ready() const {
   return false;
 }
 bool OffboardMissionNode::update_scan() {
+  if (initial_scan_descent_target_) {
+    // The descent is an independent certified vertical segment; the ordinary
+    // scan loop must not overwrite its target while it is being executed.
+    // The preceding "settle before checking" intentionally requested a brake;
+    // release it so the descent target is actually commanded.
+    motion_brake_requested_ = false;
+    // Clear the scan locks so update_motion_input cannot substitute the
+    // observation/handoff pose for the descent target.
+    airborne_observation_.reset();
+    initial_scan_handoff_.reset();
+    const auto hold = motion_->report();
+    // Follow the accepted local route waypoint by waypoint; a single
+    // update_motion_input target is not an accepted plan for the executor.
+    Vec3 target = *initial_scan_descent_target_;
+    if (!waypoints_.empty()) {
+      waypoint_ = std::min(waypoint_, waypoints_.size() - 1);
+      target = waypoints_[waypoint_];
+    }
+    update_motion_input(target, yaw_, true, "certified initial-scan descent");
+    {
+      auto fields = object();
+      fields["waypoints"] = integer(int(waypoints_.size()));
+      fields["index"] = integer(int(waypoint_));
+      fields["target_enu"] = vector_json(target, 6);
+      fields["measured_enu"] = vector_json(hold.sample.position_enu, 6);
+      fields["diff_m"] = number((hold.sample.position_enu - target).norm(), 6);
+      fields["valid"] = hold.valid;
+      fields["stopped"] = hold.stopped;
+      fields["motion_stopped"] = motion_stopped();
+      fields["reason"] = hold.reason;
+      fields["mode"] = int(hold.mode);
+      fields["certificate"] = int(hold.certificate_kind);
+      fields["admission_prepared"] = hold.admission_prepared_generation.has_value();
+      event("initial_scan_descent_state", fields);
+    }
+    if (motion_stopped() && hold.valid && hold.stopped &&
+        hold.certificate_kind == MotionCertificateKind::AirborneStrict &&
+        (hold.sample.position_enu - target).norm() <= .20) {
+      if (!waypoints_.empty() && waypoint_ + 1 < waypoints_.size()) {
+        ++waypoint_;
+        auto fields = object();
+        fields["waypoint"] = integer(int(waypoint_));
+        fields["target_enu"] = vector_json(waypoints_[waypoint_], 6);
+        event("initial_scan_descent_waypoint", fields);
+        return true;
+      }
+      const Vec3 anchor = hold.sample.position_enu;
+      initial_scan_descent_target_.reset();
+      waypoints_.clear();
+      waypoint_ = 0;
+      enter_scan(anchor);
+      // One certified descent for this baseline.
+      initial_scan_descent_attempted_ = true;
+      auto fields = object();
+      fields["anchor_enu"] = vector_json(anchor, 6);
+      event("initial_scan_rescan_started", fields);
+    }
+    return true;
+  }
   if (!scan_)
     return false;
   const bool targeted = targeted_initial_scan_enabled();

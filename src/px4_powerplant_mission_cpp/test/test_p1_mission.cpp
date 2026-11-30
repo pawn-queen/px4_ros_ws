@@ -31,11 +31,19 @@ struct P1MissionTestAccess {
     n.mission_started_ = n.ns();
     n.mission_steady_ = steady_ns();
     n.set_parameter(rclcpp::Parameter("takeoff_region_confirmed", true));
+    // These are the pre-admission local-route tests; the robust airborne
+    // admission is covered by its own scenarios.
+    n.set_parameter(rclcpp::Parameter("motion_envelope_admission_enabled", false));
     n.set_parameter(rclcpp::Parameter("takeoff_region_height_m", 6.0));
     n.set_parameter(rclcpp::Parameter("initial_scan_hover_s", 0.0));
     n.set_parameter(rclcpp::Parameter("initial_scan_yaw_dwell_s", 0.0));
     n.set_parameter(
         rclcpp::Parameter("initial_scan_min_known_grid_cells", int64_t(1)));
+    // Local-motion scenario: keep the pre-attitude-scan airborne body so the
+    // 60 deg envelope does not silently change the expected rejection.
+    n.set_parameter(rclcpp::Parameter("motion_airborne_body_radius_m", .35));
+    n.set_parameter(rclcpp::Parameter("motion_airborne_body_z_min_m", 0.));
+    n.set_parameter(rclcpp::Parameter("motion_airborne_body_z_max_m", .5));
     n.maps_.map.resolution = .25;
     for (int x = -6; x < 24; ++x)
       for (int y = -6; y < 7; ++y)
@@ -488,6 +496,12 @@ struct P1MissionTestAccess {
     prepare(n);
     ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("motion_body_radius_m", 2.0)).successful);
     n.phase_ = returning ? Phase::Return : Phase::Explore;
+    // Exercise the non-robust local-route admission path: the robust airborne
+    // admission rejects elsewhere and would bypass this local build check.
+    n.set_parameter(rclcpp::Parameter("motion_envelope_admission_enabled", false));
+    // The envelope must leave the surveyed column and the observed-free
+    // corridor, otherwise the certified column itself authorizes it.
+    n.set_parameter(rclcpp::Parameter("motion_airborne_body_radius_m", 2.0));
     if (returning) {
       n.home_ = Vec3(2, 0, 0);
       n.return_goal_ = n.home_air();

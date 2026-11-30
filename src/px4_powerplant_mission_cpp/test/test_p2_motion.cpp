@@ -276,6 +276,90 @@ TEST(P2Motion, ClosedCollisionEnvelopeRejectsUnknownFaceTouchAndOccupiedColumn) 
   EXPECT_EQ(reason, "OCCUPIED_MOTION_ENVELOPE");
 }
 
+TEST(P2Motion, ColumnHorizontalContainmentCoversAxisAndRoundedEnvelopes) {
+  const ConfirmedColumn column{Vec3(1., 2., 0.), 2., -1., 3., true};
+  MotionSafetyBox axis{Vec3(1.5, 1.5, 0.), Vec3(2.8, 2.5, 1.)};
+  EXPECT_TRUE(column_horizontally_contains(column, axis));
+  // Height is not part of this test: only the surveyed column footprint is.
+  axis.maximum.z() = 100.;
+  EXPECT_TRUE(column_horizontally_contains(column, axis));
+  axis.maximum.x() = 3.1;
+  EXPECT_FALSE(column_horizontally_contains(column, axis));
+
+  MotionSafetyBox rounded{Vec3(-10., -10., 0.), Vec3(10., 10., 1.)};
+  rounded.rounded = true;
+  rounded.reference_minimum = Vec3(1.5, 1.5, 0.);
+  rounded.reference_maximum = Vec3(2.8, 2.5, 1.);
+  rounded.horizontal_radius_m = .1;
+  EXPECT_TRUE(column_horizontally_contains(column, rounded));
+  rounded.horizontal_radius_m = .49;
+  EXPECT_FALSE(column_horizontally_contains(column, rounded));
+
+  auto unconfirmed = column;
+  unconfirmed.confirmed = false;
+  EXPECT_FALSE(column_horizontally_contains(unconfirmed, axis));
+}
+
+TEST(P2Motion, FirstLegColumnTopAlignmentOnlyOverTheSurveyedColumn) {
+  // Free cells stop at 1.75 m, so the band just above the column top is
+  // unknown outside the surveyed footprint.
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-12, -12, -4}, Key{12, 12, 12}};
+  for (int x = -12; x <= 12; ++x)
+    for (int y = -12; y <= 12; ++y)
+      for (int z = -4; z <= 6; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.column = ConfirmedColumn{Vec3::Zero(), 1.2, -1., 1.9, true};
+  const auto state = state_at(Vec3(0., 0., 1.5));
+  MotionLimits limits;
+
+  // Inside the column the first-leg certificate aligns with the surveyed top.
+  const auto inside = build_motion_plan(domain, state,
+                                        {state.position_enu, Vec3(0., 0., 1.6)}, 0., limits);
+  ASSERT_TRUE(inside.plan) << inside.reason;
+  for (const auto &box : inside.plan->safety_boxes)
+    EXPECT_LE(box.maximum.z(), 1.9 + 1e-9);
+
+  // A first leg that reaches outside the column may not discard that band.
+  const auto outside = build_motion_plan(domain, state,
+                                         {state.position_enu, Vec3(2.6, 0., 1.5)}, 0., limits);
+  EXPECT_FALSE(outside.plan);
+  EXPECT_EQ(outside.reason, "UNKNOWN_MOTION_ENVELOPE");
+
+  // The same applies when only the envelope, not the goal, leaves the column.
+  const auto straddle = build_motion_plan(domain, state,
+                                          {state.position_enu, Vec3(1., 0., 1.5)}, 0., limits);
+  EXPECT_FALSE(straddle.plan);
+  EXPECT_EQ(straddle.reason, "UNKNOWN_MOTION_ENVELOPE");
+}
+
+TEST(P2Motion, FirstLegReturnPreferenceRequiresSurveyedColumnFirstLeg) {
+  const ConfirmedColumn column{Vec3::Zero(), 2., -1., 3., true};
+  const auto box = [](double x) {
+    return MotionSafetyBox{Vec3(x - .2, -.2, 1.), Vec3(x + .2, .2, 1.4)};
+  };
+  AirborneRouteTime back;
+  back.duration_s = 1.;
+  back.first_leg_footprint = box(0.);
+  MotionSafetyDomain domain;
+  domain.column = column;
+  EXPECT_TRUE(first_leg_return_preferred(domain, back));
+
+  // Envelope reaching past the surveyed footprint loses the preference and is
+  // only adopted as the fallback certificate.
+  back.first_leg_footprint = box(2.5);
+  EXPECT_FALSE(first_leg_return_preferred(domain, back));
+
+  // Without a surveyed column the choice is decided by the map certificate.
+  domain.column.reset();
+  EXPECT_TRUE(first_leg_return_preferred(domain, back));
+  EXPECT_TRUE(first_leg_return_preferred(MotionSafetyDomain{}, AirborneRouteTime{}));
+}
+
 TEST(P2MotionAdmission, CorridorNominallyClearCanLackTheAdmittedStoppingEnvelope) {
   auto domain = free_domain();
   auto corridor = std::make_shared<PlanningMap>(*domain.map);

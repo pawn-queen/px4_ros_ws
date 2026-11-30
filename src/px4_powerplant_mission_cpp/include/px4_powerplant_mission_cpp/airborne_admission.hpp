@@ -51,6 +51,17 @@ struct AirborneRouteTime {
   std::optional<MotionSafetyBox> first_leg_footprint;
 };
 
+// First-leg adoption order. A return whose first leg stays over the surveyed
+// column is preferred because only there may the certificate align with the
+// surveyed column top. A return that leaves the surveyed footprint is still
+// admissible when its own certificate covers observed-free map cells, so the
+// caller keeps it as a fallback instead of rejecting it outright.
+inline bool first_leg_return_preferred(const MotionSafetyDomain &domain,
+                                       const AirborneRouteTime &back) {
+  return !domain.column || !back.first_leg_footprint ||
+      column_horizontally_contains(*domain.column, *back.first_leg_footprint);
+}
+
 inline Path compact_airborne_route(const Path &route, const Cancel &cancel = {}) {
   Path compact;
   for (const auto &point : route) {

@@ -578,8 +578,22 @@ bool certify_leg(const MotionSafetyDomain &domain, const QuinticMotionLeg &leg,
     check_cancel(cancel);
     // The extra final interval covers HOLD while the estimator can still
     // report a sample from before the last reference reached the goal.
-    const auto box = motion_interval_envelope(leg, prefix, i, state, limits, robust,
-                                              input_age_s);
+    auto box = motion_interval_envelope(leg, prefix, i, state, limits, robust,
+                                        input_age_s);
+    // First-leg envelope alignment with the surveyed column: the certificate
+    // is truncated at the confirmed column top for the first leg only, and
+    // only while the whole envelope stays over the surveyed column footprint.
+    // Outside that footprint the discarded band is not surveyed and must be
+    // proven by map evidence instead.
+    if (prefix.empty() && domain.column &&
+        column_horizontally_contains(*domain.column, box)) {
+      const double top = domain.column->z_max_m;
+      if (box.maximum.z() > top) {
+        box.maximum.z() = top;
+        if (box.rounded)
+          box.reference_maximum.z() = std::min(box.reference_maximum.z(), top);
+      }
+    }
     size_t budget = limits.max_check_voxels;
     if (!authorize_box(domain, box, budget, reason))
       return false;

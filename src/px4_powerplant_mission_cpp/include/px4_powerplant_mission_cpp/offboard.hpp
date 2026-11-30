@@ -293,6 +293,7 @@ private:
   int scan_moves_ = 0;
   bool initial_scan_descent_attempted_ = false;
   std::optional<Vec3> initial_scan_rescan_target_;
+  std::optional<Vec3> initial_scan_descent_target_;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
   Vec3 route_origin_ = Vec3::Zero();

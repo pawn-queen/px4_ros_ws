@@ -613,21 +613,47 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
       const bool no_route = (initial_scan || !out.frontier) &&
           out.path.empty() && out.inspection_views.empty();
       if (no_route && phase != Phase::Return) {
+        // The return first qualifies while its envelope stays over the
+        // surveyed column: that is where the first-leg column-top alignment is
+        // valid. A return that leaves the column is only admissible when its
+        // own certificate covers observed-free cells, so it is retained as a
+        // fallback and a column-contained return always wins.
+        std::optional<PlanResult::Approach> fallback;
         for (const auto &approach : approaches) {
           const auto home_path = plan_known_free_path(map, approach.goal, home, c, cancelled);
           auto back = certified_time(home_path, approach.yaw_rad, approach.yaw_rad, true);
-          if (!back.duration_s || approach.duration_s + *back.duration_s + c.reserve_s > remaining)
+          if (!back.duration_s || !back.footprint) {
+            ++out.admission_rejections["return certificate unavailable"];
             continue;
+          }
+          if (approach.duration_s + *back.duration_s + c.reserve_s > remaining) {
+            ++out.admission_rejections["return over remaining budget"];
+            continue;
+          }
           auto outbound = certified_time({start, approach.goal}, state.yaw_rad, approach.yaw_rad, false);
           if (!outbound.duration_s || !outbound.first_leg ||
-              (outbound.first_leg->goal - approach.goal).norm() > 1e-6 ||
-              *outbound.duration_s + *back.duration_s + c.reserve_s > remaining)
+              (outbound.first_leg->goal - approach.goal).norm() > 1e-6) {
+            ++out.admission_rejections["outbound certificate unavailable"];
             continue;
-          out.approach = PlanResult::Approach{approach.goal, approach.yaw_rad,
+          }
+          if (*outbound.duration_s + *back.duration_s + c.reserve_s > remaining) {
+            ++out.admission_rejections["outbound and return over remaining budget"];
+            continue;
+          }
+          auto candidate = PlanResult::Approach{approach.goal, approach.yaw_rad,
               *outbound.duration_s + *back.duration_s + c.reserve_s, back.footprint,
               outbound.first_leg->duration_scale, outbound.footprint,
               outbound.first_leg_footprint};
-          break;
+          if (first_leg_return_preferred(domain, back)) {
+            out.approach = candidate;
+            break;
+          }
+          if (!fallback)
+            fallback = candidate;
+        }
+        if (!out.approach && fallback) {
+          ++out.admission_rejections["return leaves surveyed column"];
+          out.approach = fallback;
         }
       }
       if (initial_scan && out.approach)
@@ -1360,23 +1386,6 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // certificates see a coverage state equivalent to the C baseline.
   if (update_attitude_scan_sweep())
     return true;
-  if (initial_scan_rescan_target_) {
-    const auto hold = motion_->report();
-    if (!hold.valid || !hold.stopped ||
-        hold.certificate_kind != MotionCertificateKind::AirborneStrict)
-      return true;
-    initial_scan_rescan_target_.reset();
-    // Anchor the rebuilt scan on the measured hold, not the planned point.
-    const Vec3 anchor = hold.sample.position_enu;
-    enter_scan(anchor);
-    // The C baseline is one certified descent; keep further descent for the
-    // separate multi-DOF branch.
-    initial_scan_descent_attempted_ = true;
-    auto fields = object();
-    fields["anchor_enu"] = vector_json(anchor, 6);
-    event("initial_scan_rescan_started", fields);
-    return true;
-  }
   if (coverage_ok && rotating_) {
     rotating_ = false;
     hover_since_ = 0;
@@ -1390,18 +1399,37 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     planning_ = false;
     scan_wait_ = result->detail;
     const auto hold = motion_->report();
-    const bool context = hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
-        hold.certificate_kind == MotionCertificateKind::AirborneStrict &&
-        result->map_epoch == maps_.map_epoch &&
+    // The planner samples the measured pose while the executor holds a
+    // reference, so the two differ by the admitted tracking error. Compare
+    // within that bound instead of demanding one identical sample; the leg is
+    // re-planned and prepared from the exact strict HOLD before dispatch.
+    const double anchor_tolerance_m =
+        std::max(0., d("motion_tracking_position_tolerance_m"));
+    const double anchor_yaw_tolerance_rad = .1;
+    const double anchor_offset_m =
+        (hold.sample.position_enu - result->source_start).norm();
+    const double anchor_yaw_offset = std::abs(
+        wrap_pi(hold.sample.yaw_rad - result->configuration.current_yaw_rad));
+    const bool context_stopped = hold.valid && hold.stopped &&
+        hold.mode == MotionMode::Hold &&
+        hold.certificate_kind == MotionCertificateKind::AirborneStrict;
+    const bool context_revisions = result->map_epoch == maps_.map_epoch &&
         result->camera_revision == camera_revision_ &&
         result->navigation_domain_revision == navigation_domain_revision_ &&
-        result->task_roi_revision == task_roi_revision_ &&
-        (hold.sample.position_enu - result->source_start).norm() <= 1e-6 &&
-        std::abs(wrap_pi(hold.sample.yaw_rad - result->configuration.current_yaw_rad)) <= 1e-6;
-    if (coverage_ok && context && result->initial_departure &&
-        remaining_flight() >= result->initial_departure->required_s &&
-        admission_evidence_still_valid(result->revision, result->initial_departure->outbound_footprint) &&
-        admission_evidence_still_valid(result->revision, result->initial_departure->return_footprint)) {
+        result->task_roi_revision == task_roi_revision_;
+    const bool context_anchor = anchor_offset_m <= anchor_tolerance_m &&
+        anchor_yaw_offset <= anchor_yaw_tolerance_rad;
+    const bool context = context_stopped && context_revisions && context_anchor;
+    const bool outbound_evidence = result->initial_departure &&
+        admission_evidence_still_valid(result->revision,
+                                       result->initial_departure->outbound_footprint);
+    const bool return_evidence = result->initial_departure &&
+        admission_evidence_still_valid(result->revision,
+                                       result->initial_departure->return_footprint);
+    const bool budget_ok = !result->initial_departure ||
+        remaining_flight() >= result->initial_departure->required_s;
+    if (coverage_ok && context && result->initial_departure && budget_ok &&
+        outbound_evidence && return_evidence) {
       initial_scan_handoff_ = InitialScanHandoff{*result->initial_departure, result->source_start,
           hold.sample.yaw_rad, maps_.map_epoch, maps_.observation_revision, localization_epoch_,
           camera_revision_, hold.authorization_revision, std::move(result->frontier)};
@@ -1411,8 +1439,29 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     auto fields = object();
     fields["intent"] = "first_leg";
     fields["authorized"] = false;
+    fields["coverage_ok"] = coverage_ok;
+    fields["context_valid"] = context;
+    fields["context_stopped"] = context_stopped;
+    fields["context_revisions"] = context_revisions;
+    fields["context_anchor"] = context_anchor;
+    fields["anchor_offset_m"] = number(anchor_offset_m, 6);
+    fields["anchor_yaw_rad"] = number(anchor_yaw_offset, 6);
+    fields["plan_latency_s"] = std::max(0.0, (ns() - plan_submitted_ns_) * 1e-9);
+    fields["outbound_evidence_valid"] = outbound_evidence;
+    fields["return_evidence_valid"] = return_evidence;
+    fields["first_leg_budget_ok"] = budget_ok;
+    if (result->initial_departure) {
+      fields["required_s"] = number(result->initial_departure->required_s, 6);
+      fields["remaining_s"] = number(remaining_flight(), 6);
+    }
     fields["reason"] = !context ? "admission context changed" :
-        result->detail.empty() ? "first leg or certified retreat unavailable" : result->detail;
+        !coverage_ok ? "coverage not complete" :
+        !result->initial_departure ? (result->detail.empty()
+            ? "first leg or certified retreat unavailable" : result->detail) :
+        !budget_ok ? "first leg over remaining budget" :
+        !outbound_evidence ? "outbound certificate invalidated by map changes" :
+        !return_evidence ? "return certificate invalidated by map changes" :
+        (result->detail.empty() ? "last-minute admission rejection" : result->detail);
     fields["initial_missing"] = integer(result->observation ? result->observation->missing.size() : 0);
     if (result->observation) {
       auto cells = array();
@@ -1486,6 +1535,12 @@ bool OffboardMissionNode::handle_initial_scan_handoff() {
     return false;
   const auto report = motion_->report();
   const auto &intent = *initial_scan_handoff_;
+  // Same admitted tracking bound the planner anchor uses: the executor holds a
+  // reference while the planner saw a measurement. Dispatch still re-plans and
+  // prepares from the exact strict HOLD.
+  const double anchor_tolerance_m =
+      std::max(0., d("motion_tracking_position_tolerance_m"));
+  constexpr double anchor_yaw_tolerance_rad = .1;
   if (phase_ == Phase::Explore && report.admission_generation &&
       *report.admission_generation == motion_generation_)
     initial_scan_handoff_->dispatched = true;
@@ -1498,8 +1553,8 @@ bool OffboardMissionNode::handle_initial_scan_handoff() {
       !admission_evidence_still_valid(intent.map_revision, intent.departure.outbound_footprint) ||
       !admission_evidence_still_valid(intent.map_revision, intent.departure.return_footprint) ||
       (report.mode == MotionMode::Hold &&
-       ((report.sample.position_enu - intent.anchor).norm() > 1e-6 ||
-        std::abs(wrap_pi(report.sample.yaw_rad - intent.anchor_yaw)) > 1e-6))) {
+       ((report.sample.position_enu - intent.anchor).norm() > anchor_tolerance_m ||
+        std::abs(wrap_pi(report.sample.yaw_rad - intent.anchor_yaw)) > anchor_yaw_tolerance_rad))) {
     reject_initial_scan_handoff("first exploration leg certificate context changed");
     return true;
   }
@@ -1629,6 +1684,18 @@ bool OffboardMissionNode::begin_initial_scan_descent() {
     fields["box_max"] = vector_json(box.maximum, 6);
   }
   event("initial_scan_certified_descent", fields);
+  // Execute the descent through an explicit local route/plan, not only by
+  // changing the runtime target: the strict executor only follows an accepted
+  // plan/generation.
+  const Path descent_route{start, lower};
+  if (!set_local_route(descent_route, std::max(.05, (lower - start).norm()))) {
+    fields["accepted"] = false;
+    fields["accepted"] = false;
+    fields["reason"] = "descent local route rejected: " + explore_wait_;
+    fields["descent_route_rejected"] = true;
+    event("initial_scan_certified_descent", fields);
+    return false;
+  }
   scan_anchor_ = lower;
   // The targeted scan poses are anchored at the original scan anchor. After
   // the certified descent the new hold is the anchor, so update it too;
@@ -1639,7 +1706,7 @@ bool OffboardMissionNode::begin_initial_scan_descent() {
   rotating_ = false;
   hover_since_ = 0;
   update_motion_input(lower, hold.sample.yaw_rad, true, "certified initial-scan descent");
-  initial_scan_rescan_target_ = lower;
+  initial_scan_descent_target_ = lower;
   scan_wait_ = "certified initial-scan descent";
   return true;
 }
@@ -1649,7 +1716,26 @@ bool OffboardMissionNode::begin_attitude_scan_sweep() {
       !b("motion_attitude_scan_enabled"))
     return false;
   const double step = d("motion_attitude_scan_step_deg") * pi / 180.;
-  attitude_scan_offsets_ = {{step, 0.}, {-step, 0.}, {0., step}, {0., -step}};
+  const double maximum = d("motion_attitude_scan_max_deg") * pi / 180.;
+  attitude_scan_offsets_.clear();
+  auto append = [&](double amplitude) {
+    attitude_scan_offsets_.push_back({amplitude, 0.});
+    attitude_scan_offsets_.push_back({-amplitude, 0.});
+    attitude_scan_offsets_.push_back({0., amplitude});
+    attitude_scan_offsets_.push_back({0., -amplitude});
+  };
+  double amplitude = step;
+  for (; amplitude <= maximum + 1e-9; amplitude += step)
+    append(amplitude);
+  // Include the requested upper limit even when it is not an exact multiple
+  // of the step (e.g. 45 deg with a 10 deg step).
+  if (attitude_scan_offsets_.size() < 4) {
+    append(maximum);
+  } else {
+    const double last = attitude_scan_offsets_[attitude_scan_offsets_.size() - 4].roll_rad;
+    if (last < maximum - 1e-9)
+      append(maximum);
+  }
   attitude_scan_index_ = 0;
   attitude_scan_segment_started_ = 0;
   attitude_scan_sweep_ = true;

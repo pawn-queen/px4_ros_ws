@@ -128,6 +128,30 @@ struct MotionSafetyBox {
   double horizontal_radius_m = 0;
 };
 
+// Horizontal-only footprint test for the first-leg column-top alignment. That
+// alignment may only discard the envelope above the surveyed column top when
+// the whole envelope also remains above the surveyed column footprint; outside
+// that footprint the discarded band could contain unknown cells.
+inline bool column_horizontally_contains(const ConfirmedColumn &column,
+                                         const MotionSafetyBox &box) {
+  if (!column.confirmed || !column.center_enu.allFinite() ||
+      !std::isfinite(column.radius_m) || column.radius_m <= 0)
+    return false;
+  double x = 0, y = 0;
+  if (box.rounded) {
+    x = std::max(std::abs(box.reference_minimum.x() - column.center_enu.x()),
+                 std::abs(box.reference_maximum.x() - column.center_enu.x()));
+    y = std::max(std::abs(box.reference_minimum.y() - column.center_enu.y()),
+                 std::abs(box.reference_maximum.y() - column.center_enu.y()));
+    return std::hypot(x, y) + box.horizontal_radius_m <= column.radius_m + 1e-12;
+  }
+  x = std::max(std::abs(box.minimum.x() - column.center_enu.x()),
+               std::abs(box.maximum.x() - column.center_enu.x()));
+  y = std::max(std::abs(box.minimum.y() - column.center_enu.y()),
+               std::abs(box.maximum.y() - column.center_enu.y()));
+  return x * x + y * y <= column.radius_m * column.radius_m + 1e-12;
+}
+
 // Immutable proof at the atomic authorization/policy handoff. A later task
 // status may already contain a different measured velocity or reference.
 struct MotionStrictAcknowledgement {

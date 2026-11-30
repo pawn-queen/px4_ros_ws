@@ -31,6 +31,10 @@ powerplant_offboard_mission:
     motion_airborne_body_radius_m: 0.489
     motion_airborne_body_z_min_m: -0.184
     motion_airborne_body_z_max_m: 0.489
+    # Validation switch for the Issue #46 attitude scan; keep false in
+    # ordinary launches and enable only for the dedicated SITL run.
+    motion_attitude_scan_enabled: true
+    motion_attitude_scan_max_deg: 60.0
     camera_translation_flu: [0.13233, 0.0, 0.26078]
     camera_rotation_rpy_rad: [0.0, 0.0, 0.0]
     rgb_camera_translation_flu: [0.13233, 0.0, 0.26078]
