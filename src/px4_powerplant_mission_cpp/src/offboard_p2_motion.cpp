@@ -627,7 +627,16 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   if (in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
       !in.admission_preflight && phase_ == Phase::Explore && motion_) {
     const auto hold = motion_->report();
-    const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
+    // The certificate admits no uncertainty growth: re-prove with the current
+    // covariance instead of handing over a plan proved under a smaller sigma.
+    const bool sigma_grown = prepared_leg_state_ &&
+        (in.state.position_sigma_m > prepared_leg_state_->position_sigma_m + 1e-9 ||
+         in.state.velocity_sigma_mps > prepared_leg_state_->velocity_sigma_mps + 1e-9 ||
+         (motion_position_axis_sigma_m(in.state).array() >
+          motion_position_axis_sigma_m(*prepared_leg_state_).array()).any() ||
+         (motion_velocity_axis_sigma_mps(in.state).array() >
+          motion_velocity_axis_sigma_mps(*prepared_leg_state_).array()).any());
+    const bool cache_hit = prepared_leg_ && prepared_leg_state_ && !sigma_grown &&
         prepared_leg_revision_ == maps_.observation_revision &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
         std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
