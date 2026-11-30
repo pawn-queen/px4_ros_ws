@@ -360,6 +360,21 @@ TEST(P2Motion, FirstLegReturnPreferenceRequiresSurveyedColumnFirstLeg) {
   EXPECT_TRUE(first_leg_return_preferred(MotionSafetyDomain{}, AirborneRouteTime{}));
 }
 
+TEST(P2Motion, FirstLegDepartureGoalBacksOffTheBoundaryBearing) {
+  const Vec3 start(0., 0., 5.), goal(2., 0., 5.);
+  const auto backed = first_leg_departure_goal(start, goal, .3, .1);
+  ASSERT_TRUE(backed);
+  EXPECT_TRUE(backed->isApprox(Vec3(1.7, 0., 5.), 1e-12));
+  // The incoming bearing is preserved, not the world axes.
+  const auto diagonal = first_leg_departure_goal(start, Vec3(3., 4., 5.), .5, .1);
+  ASSERT_TRUE(diagonal);
+  EXPECT_TRUE(diagonal->isApprox(Vec3(2.7, 3.6, 5.), 1e-12));
+  // A leg that cannot keep a useful remainder is not a candidate.
+  EXPECT_FALSE(first_leg_departure_goal(start, Vec3(.3, 0., 5.), .3, .1));
+  EXPECT_FALSE(first_leg_departure_goal(start, start, .3, .1));
+  EXPECT_FALSE(first_leg_departure_goal(start, goal, -1., .1));
+}
+
 TEST(P2MotionAdmission, CorridorNominallyClearCanLackTheAdmittedStoppingEnvelope) {
   auto domain = free_domain();
   auto corridor = std::make_shared<PlanningMap>(*domain.map);

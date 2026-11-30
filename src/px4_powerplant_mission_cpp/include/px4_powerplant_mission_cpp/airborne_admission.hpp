@@ -62,6 +62,25 @@ inline bool first_leg_return_preferred(const MotionSafetyDomain &domain,
       column_horizontally_contains(*domain.column, *back.first_leg_footprint);
 }
 
+// A first-leg candidate usually ends on a frontier cell, i.e. directly on the
+// known-free boundary. The planner certifies it from the strict HOLD
+// reference, while the dispatch preflight starts from the measured pose, which
+// differs by the admitted tracking error. Pulling the departure goal back
+// along the incoming bearing keeps the re-proved envelope inside the surveyed
+// column or observed-free cells instead of spending its margin on unknown air.
+inline std::optional<Vec3> first_leg_departure_goal(const Vec3 &start,
+                                                    const Vec3 &goal,
+                                                    double backoff_m,
+                                                    double minimum_leg_m) {
+  const Vec3 inbound = goal - start;
+  const double length = inbound.norm();
+  if (!start.allFinite() || !goal.allFinite() || !std::isfinite(backoff_m) ||
+      backoff_m < 0. || !std::isfinite(length) ||
+      length <= backoff_m + std::max(0., minimum_leg_m))
+    return std::nullopt;
+  return Vec3(goal - inbound * (backoff_m / length));
+}
+
 inline Path compact_airborne_route(const Path &route, const Cancel &cancel = {}) {
   Path compact;
   for (const auto &point : route) {

@@ -613,6 +613,12 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
       const bool no_route = (initial_scan || !out.frontier) &&
           out.path.empty() && out.inspection_views.empty();
       if (no_route && phase != Phase::Return) {
+        // A first-leg candidate ends on the known-free boundary. Keep the
+        // departure goal one admitted tracking error plus one map margin and
+        // voxel inside that boundary, so the dispatch re-proof from the
+        // measured hold still certifies instead of touching unknown air.
+        const double backoff = std::max(0., limits.tracking_position_tolerance_m) +
+            std::max(0., limits.map_margin_m) + map.resolution;
         // The return first qualifies while its envelope stays over the
         // surveyed column: that is where the first-leg column-top alignment is
         // valid. A return that leaves the column is only admissible when its
@@ -620,19 +626,21 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         // fallback and a column-contained return always wins.
         std::optional<PlanResult::Approach> fallback;
         for (const auto &approach : approaches) {
-          const auto home_path = plan_known_free_path(map, approach.goal, home, c, cancelled);
+          const auto departure = first_leg_departure_goal(
+              start, approach.goal, backoff, map.resolution);
+          if (!departure) {
+            ++out.admission_rejections["first leg too short to back off"];
+            continue;
+          }
+          const auto home_path = plan_known_free_path(map, *departure, home, c, cancelled);
           auto back = certified_time(home_path, approach.yaw_rad, approach.yaw_rad, true);
           if (!back.duration_s || !back.footprint) {
             ++out.admission_rejections["return certificate unavailable"];
             continue;
           }
-          if (approach.duration_s + *back.duration_s + c.reserve_s > remaining) {
-            ++out.admission_rejections["return over remaining budget"];
-            continue;
-          }
-          auto outbound = certified_time({start, approach.goal}, state.yaw_rad, approach.yaw_rad, false);
+          auto outbound = certified_time({start, *departure}, state.yaw_rad, approach.yaw_rad, false);
           if (!outbound.duration_s || !outbound.first_leg ||
-              (outbound.first_leg->goal - approach.goal).norm() > 1e-6) {
+              (outbound.first_leg->goal - *departure).norm() > 1e-6) {
             ++out.admission_rejections["outbound certificate unavailable"];
             continue;
           }
@@ -640,7 +648,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
             ++out.admission_rejections["outbound and return over remaining budget"];
             continue;
           }
-          auto candidate = PlanResult::Approach{approach.goal, approach.yaw_rad,
+          auto candidate = PlanResult::Approach{*departure, approach.yaw_rad,
               *outbound.duration_s + *back.duration_s + c.reserve_s, back.footprint,
               outbound.first_leg->duration_scale, outbound.footprint,
               outbound.first_leg_footprint};
