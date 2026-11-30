@@ -33,6 +33,11 @@ struct MotionRuntimeInput {
   std::optional<double> admission_duration_scale;
   // Prepare the exact leg while continuing to publish the certified HOLD.
   bool admission_preflight = false;
+  // A leg already proved from a strict HOLD reference. When present the
+  // runtime validates this plan against the current HOLD instead of deriving
+  // a second certificate from a possibly different measured state.
+  std::optional<MotionPlanResult> prepared;
+  std::optional<MotionState> prepared_state;
   // Zero means no count limit; each individual recovery still has a deadline.
   uint32_t max_tracking_recovery_attempts = 0;
   std::string reason;
