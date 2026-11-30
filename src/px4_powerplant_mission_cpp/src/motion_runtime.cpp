@@ -793,21 +793,11 @@ void MotionRuntime::run() {
                   std::abs(wrap_pi(update.sample.yaw_rad - anchor.yaw_rad)) <= 1e-9;
               if (!preflight_ready)
                 reason = "MOTION_PREPARED_ANCHOR_CHANGED";
-            } else if (result->work.handed_over && result->work.input) {
-              // A handed-over step was proved against the input's own state and
-              // map snapshot. Validate and commit against exactly that snapshot
-              // instead of the later measured state, whose covariance and map
-              // revision advance while the plan is queued. The 50 Hz update
-              // then revalidates the committed plan against the new map and
-              // measured uncertainty through the normal executor path.
-              adopted = executor_.accept_prepared(
-                  *result->prepared.plan, result->work.anchor,
-                  result->work.input->state, result->work.input->domain,
-                  in->limits, now, steady, &reason, true);
             } else {
               adopted = executor_.accept_prepared(
                   *result->prepared.plan, result->work.anchor, checked_state,
-                  in->domain, in->limits, now, steady, &reason);
+                  in->domain, in->limits, now, steady, &reason,
+                  result->work.handed_over);
             }
           }
         }
