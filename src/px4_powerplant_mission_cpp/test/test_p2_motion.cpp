@@ -2527,8 +2527,9 @@ TEST(P2MotionAdmission, ObservationRanksVisibleUnknownAndKeepsTheStationDeadline
   EXPECT_FALSE(stay.can_try(start_ros, 20., 10., 9., 2.));
   EXPECT_TRUE(stay.can_try(start_ros, 30., 10., 9., 2.));
   stay.record_result(true);
-  EXPECT_FALSE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 2.));
-  EXPECT_TRUE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 1.));
+  // 1.5 s of station budget remains at 28.5 s.
+  EXPECT_FALSE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
   stay.record_result(false);
-  EXPECT_FALSE(stay.can_try(start_ros + 11000000000LL, 30., 10., 9., 1.));
+  EXPECT_FALSE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
 }
