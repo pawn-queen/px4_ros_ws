@@ -347,18 +347,6 @@ void MotionRuntime::work_loop() {
     };
     try {
       if (work.kind == WorkKind::Prepare) {
-        if (work.input->prepared && work.input->prepared->plan) {
-          result.prepared = *work.input->prepared;
-          if (work.input->prepared_state) {
-            work.anchor = *work.input->prepared_state;
-            result.work.anchor = work.anchor;
-          }
-          if (!work.input->admission_preflight &&
-              !plan_matches_admission_intent(*result.prepared.plan, *work.input)) {
-            result.prepared = {};
-            result.prepared.reason = "MOTION_ADMISSION_INTENT_MISMATCH";
-          }
-        } else {
         const bool governor = work.input->limits.reference_governor &&
             work.input->domain.certificate_kind == MotionCertificateKind::LiftoffTransition;
         bool preview_rejected = false;
@@ -403,7 +391,6 @@ void MotionRuntime::work_loop() {
         }
         if (!result.prepared.plan && preview_rejected)
           result.prepared.reason = "REFERENCE_GOVERNOR_NO_CANDIDATE";
-        }
       } else {
         const double elapsed = std::max(
             0., (clock_() - work.validation.start_ros_ns) * 1e-9);
