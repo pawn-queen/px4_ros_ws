@@ -185,6 +185,7 @@ void OffboardMissionNode::tick() {
     explore_wait_ = motion_->report().reason;
     note_airborne_blockage();
     const auto blockage = motion_->report().admission_blockage;
+    const Vec3 rejected_goal = waypoints_[std::min(waypoint_, waypoints_.size() - 1)];
     if (blockage && blockage->unknown_only && airborne_admission_enabled()) {
       admission_retry_.emplace();
       admission_retry_->blocked_route = {*position_, waypoints_[waypoint_]};
@@ -197,7 +198,37 @@ void OffboardMissionNode::tick() {
     inspection_view_.reset();
     target_plan_stamp_ = explore_plan_stamp_ = return_plan_stamp_ = 0;
     stop_motion(explore_wait_);
-    event("motion_plan_rejected");
+    // Record why the admitted envelope failed: the rejected goal, the body and
+    // planning clearance it was checked against, and the unknown cells the
+    // executor actually found. Without these the reject can only be described
+    // as a generic UNKNOWN_MOTION_ENVELOPE.
+    auto fields = object();
+    fields["reason"] = explore_wait_;
+    fields["route_start_enu_m"] = vector_json(*position_, 6);
+    fields["route_goal_enu_m"] = vector_json(rejected_goal, 6);
+    const auto rejected_limits = motion_limits();
+    fields["body_radius_m"] = number(rejected_limits.body_radius_m, 6);
+    fields["tracking_position_tolerance_m"] =
+        number(rejected_limits.tracking_position_tolerance_m, 6);
+    fields["map_margin_m"] = number(rejected_limits.map_margin_m, 6);
+    fields["clearance_radius_m"] = number(config().clearance_radius_m, 6);
+    if (const auto &column = motion_domain().column) {
+      fields["column_radius_m"] = number(column->radius_m, 6);
+      fields["column_z_max_m"] = number(column->z_max_m, 6);
+    }
+    if (blockage) {
+      fields["blockage_complete"] = blockage->complete;
+      fields["blockage_unknown_only"] = blockage->unknown_only;
+      fields["unknown_cell_count"] = integer(int64_t(blockage->unknown_keys.size()));
+      auto cells = array();
+      for (const auto &key : blockage->unknown_keys) {
+        if (cells.size() >= 32)
+          break;
+        cells.append(vector_json(center(key, maps_.map.resolution), 3));
+      }
+      fields["unknown_cells_enu_m"] = cells;
+    }
+    event("motion_plan_rejected", fields);
   }
   if (b("px4_takeoff_enabled") && phase_ == Phase::Takeoff) {
     update_px4_takeoff();

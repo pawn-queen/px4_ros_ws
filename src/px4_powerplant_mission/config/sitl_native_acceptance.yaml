@@ -403,7 +403,9 @@ powerplant_offboard_mission:
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
     explore_max_map_age_s: 3.0
-    explore_clearance_radius_m: 0.35
+    # Align the geometric exploration corridor with the admitted airborne body:
+    # body 0.489 + map margin 0.05 + tracking tolerance 0.10.
+    explore_clearance_radius_m: 0.65
     explore_max_search_radius_m: 10.0
     explore_sensor_range_m: 8.0
     explore_local_path_length_m: 2.0
