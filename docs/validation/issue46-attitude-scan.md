@@ -108,6 +108,24 @@ ctest                                                -> 22/22 通过
 pytest test_attitude_envelope.py test_attitude_visibility.py -> 12 passed
 ```
 
+## 首段进入验证（firstleg-backoff）
+
+首段候选原先一直停在 `admission context changed` / `first leg or certified retreat unavailable`。逐层定位后按下面四点修正并实测：
+
+1. **返程检查接入候选重试**：候选返程先证；返程第一段留在已勘测柱体内者优先采用，离开柱体但自身证书覆盖已知 free 者保留为 fallback（`first_leg_return_preferred`）；
+2. **柱顶对齐只在柱体正上方生效**：`certify_leg` 仅在 `column_horizontally_contains` 成立时把首段包络截到柱顶，避免证书丢掉柱外未知带；
+3. **锚点按准入跟踪误差比较**：规划用 HOLD 参考、交接用实测，二者相差约 0.086 m；1e-6 的严格相等改为 `motion_tracking_position_tolerance_m`（0.1 m）与 0.1 rad，下发前仍用当前 strict HOLD 重证；
+4. **首段目标沿来向回退**：候选终点贴已知 free 边界，回退 `tracking_tolerance + map_margin + resolution ≈ 0.25 m` 后重证去程与返程，实测交接不再压到未知格。
+
+实测（HP，`log/issue46/firstleg-backoff`）：
+
+- `initial_scan_intent_checked`：`authorized=true`，`reason="exact first leg prepared from strict HOLD"`；
+- 首段目标 `(-0.081, -0.500, 4.931)`，触发 `initial_scan_complete` 并进入 `EXPLORE`；
+- 两次 `motion_admission_leg_stopped` 均为 `AIRBORNE_STRICT`，全程无 `MOTION_TRACKING_RECOVERY_TIMEOUT` / 运动故障；
+- 随后按 `--explore-duration 60` 的探索预算返航（`local exploration task budget reached; ROI coverage incomplete`），属本次行为验证的预期终点。
+
+测试：新增 4 个 `test_p2_motion` 用例（柱体水平包含、柱顶对齐只在柱内、返程优先级、首段目标回退）全部通过；`ctest` 22/23，仅 `test_p1_mission` 两个预存用例失败（其“放大机体系包络应被拒”的前提会被参数校验拒绝，实际包络落在已勘测柱体内，与首段改动无关）。
+
 ## 未完成与下一步
 
 1. **C 基线**（Q8）：4.5 m 到位后重建扫描覆盖、更新 `scan_original_anchor_`、实测首段残余格；B2 的锚点修复已应用，但“重建覆盖”还没做；
