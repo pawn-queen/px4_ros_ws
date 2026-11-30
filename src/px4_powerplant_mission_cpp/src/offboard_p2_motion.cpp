@@ -622,6 +622,47 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   in.permit = permit && !motion_brake_requested_ &&
               vehicle_.arming_state == Status::ARMING_STATE_ARMED &&
               vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD;
+  // Diagnostic probe: can this step be proved once from the strict HOLD?
+  // The answer decides whether the handover ever had a plan to hand over.
+  if (in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
+      !in.admission_preflight && phase_ == Phase::Explore && motion_) {
+    const bool fresh_probe =
+        (prepared_probe_target_ - in.target).norm() > 1e-6 ||
+        std::abs(wrap_pi(prepared_probe_yaw_ - in.target_yaw)) > 1e-6 ||
+        prepared_probe_revision_ != maps_.observation_revision;
+    if (fresh_probe) {
+      prepared_probe_target_ = in.target;
+      prepared_probe_yaw_ = in.target_yaw;
+      prepared_probe_revision_ = maps_.observation_revision;
+      const auto hold = motion_->report();
+      auto fields = object();
+      fields["target_enu_m"] = vector_json(in.target, 6);
+      fields["yaw_rad"] = number(in.target_yaw, 6);
+      fields["hold_valid"] = hold.valid;
+      fields["hold_stopped"] = hold.stopped;
+      fields["hold_mode"] = integer(int64_t(hold.mode));
+      fields["map_revision"] = integer(maps_.observation_revision);
+      fields["body_radius_m"] = number(in.limits.body_radius_m, 6);
+      if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold) {
+        MotionState certified = in.state;
+        certified.position_enu = hold.sample.position_enu;
+        certified.velocity_enu = hold.sample.velocity_enu;
+        certified.yaw_rad = hold.sample.yaw_rad;
+        certified.yaw_rate_radps = hold.sample.yaw_rate_radps;
+        auto prepared = build_motion_plan(
+            in.domain, certified, {certified.position_enu, in.target},
+            in.target_yaw, in.limits);
+        fields["built"] = prepared.plan ? true : false;
+        fields["reason"] = prepared.plan ? std::string() : prepared.reason;
+        if (prepared.plan)
+          fields["route_back_enu_m"] = vector_json(prepared.plan->route.back(), 6);
+      } else {
+        fields["built"] = false;
+        fields["reason"] = "hold not stopped";
+      }
+      event("prepared_leg_probe", fields);
+    }
+  }
   in.generation = motion_generation_;
   in.reason = motion_input_reason_;
   in.request_strict_promotion = takeoff_strict_requested_;

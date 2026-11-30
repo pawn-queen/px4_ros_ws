@@ -1367,19 +1367,21 @@ bool MotionExecutor::accept_prepared(
     if (last_ros_ns_ && ros_now < last_ros_ns_)
       return reject("MOTION_CLOCK_REVERSED");
     if (!finite_state(state) || !finite_state(certified_state) ||
-        plan.legs.empty() || plan.route.empty() ||
-        plan.epoch != domain.epoch || plan.revision != domain.revision ||
-        !plan_authorization_matches(domain,plan) ||
-        plan.state_epoch != state.epoch || certified_state.epoch != state.epoch ||
-        state.epoch != epoch_ ||
-        (domain_epoch_ && domain.epoch != domain_epoch_) ||
-        state.position_sigma_m > certified_state.position_sigma_m + 1e-9 ||
+        plan.legs.empty() || plan.route.empty())
+      return reject("MOTION_PREPARED_STATE_INVALID");
+    if (plan.epoch != domain.epoch || plan.revision != domain.revision ||
+        !plan_authorization_matches(domain, plan))
+      return reject("MOTION_PREPARED_EPOCH_CHANGED");
+    if (plan.state_epoch != state.epoch || certified_state.epoch != state.epoch ||
+        state.epoch != epoch_ || (domain_epoch_ && domain.epoch != domain_epoch_))
+      return reject("MOTION_PREPARED_STATE_EPOCH_CHANGED");
+    if (state.position_sigma_m > certified_state.position_sigma_m + 1e-9 ||
         state.velocity_sigma_mps > certified_state.velocity_sigma_mps + 1e-9 ||
         (motion_position_axis_sigma_m(state).array() >
          motion_position_axis_sigma_m(certified_state).array()).any() ||
         (motion_velocity_axis_sigma_mps(state).array() >
          motion_velocity_axis_sigma_mps(certified_state).array()).any())
-      return reject("MOTION_PREPARED_CONTEXT_CHANGED");
+      return reject("MOTION_PREPARED_SIGMA_CHANGED");
     if (state.sample_stamp_ns <= 0 || state.receipt_steady_ns <= 0 ||
         ros_now < state.sample_stamp_ns || steady_now < state.receipt_steady_ns ||
         (ros_now - state.sample_stamp_ns) * 1e-9 > limits.max_state_age_s ||

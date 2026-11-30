@@ -294,6 +294,11 @@ private:
   bool initial_scan_descent_attempted_ = false;
   std::optional<Vec3> initial_scan_rescan_target_;
   std::optional<Vec3> initial_scan_descent_target_;
+  // Diagnostic only: proves the next explore step once from the strict HOLD
+  // and reports whether that single proof succeeds. Never handed to motion.
+  Vec3 prepared_probe_target_ = Vec3::Zero();
+  double prepared_probe_yaw_ = 0;
+  int64_t prepared_probe_revision_ = -1;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
   Vec3 route_origin_ = Vec3::Zero();
