@@ -629,14 +629,19 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     const auto hold = motion_->report();
     // The certificate admits no uncertainty growth: re-prove with the current
     // covariance instead of handing over a plan proved under a smaller sigma.
-    const bool sigma_grown = prepared_leg_state_ &&
-        (in.state.position_sigma_m > prepared_leg_state_->position_sigma_m + 1e-9 ||
-         in.state.velocity_sigma_mps > prepared_leg_state_->velocity_sigma_mps + 1e-9 ||
-         (motion_position_axis_sigma_m(in.state).array() >
-          motion_position_axis_sigma_m(*prepared_leg_state_).array()).any() ||
-         (motion_velocity_axis_sigma_mps(in.state).array() >
-          motion_velocity_axis_sigma_mps(*prepared_leg_state_).array()).any());
-    const bool cache_hit = prepared_leg_ && prepared_leg_state_ && !sigma_grown &&
+    // The certificate admits exactly the state it was proved with. Any
+    // covariance difference invalidates the cache so the plan and the state
+    // handed to the executor always come from the same input tick.
+    const bool sigma_changed = prepared_leg_state_ &&
+        (std::abs(in.state.position_sigma_m -
+                  prepared_leg_state_->position_sigma_m) > 1e-9 ||
+         std::abs(in.state.velocity_sigma_mps -
+                  prepared_leg_state_->velocity_sigma_mps) > 1e-9 ||
+         (motion_position_axis_sigma_m(in.state) -
+          motion_position_axis_sigma_m(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1e-9 ||
+         (motion_velocity_axis_sigma_mps(in.state) -
+          motion_velocity_axis_sigma_mps(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1e-9);
+    const bool cache_hit = prepared_leg_ && prepared_leg_state_ && !sigma_changed &&
         prepared_leg_revision_ == maps_.observation_revision &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
         std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
@@ -681,8 +686,13 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       event("prepared_leg_probe", fields);
     }
     if (prepared_leg_ && prepared_leg_state_) {
+      MotionState certified = in.state;
+      certified.position_enu = hold.sample.position_enu;
+      certified.velocity_enu = hold.sample.velocity_enu;
+      certified.yaw_rad = hold.sample.yaw_rad;
+      certified.yaw_rate_radps = hold.sample.yaw_rate_radps;
       in.prepared = *prepared_leg_;
-      in.prepared_state = *prepared_leg_state_;
+      in.prepared_state = certified;
     }
   }
   in.generation = motion_generation_;
