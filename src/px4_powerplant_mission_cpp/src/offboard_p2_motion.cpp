@@ -673,12 +673,22 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   motion_->input(std::move(in));
 }
 void OffboardMissionNode::stop_motion(const std::string &reason) {
+  const bool already_braking = motion_brake_requested_;
   motion_brake_requested_ = true;
   if (motion_ &&
       (!active_ || phase_ == Phase::Fault || phase_ == Phase::Landing))
     motion_->disable();
-  else if (position_)
-    update_motion_input(*position_, yaw_, false, reason);
+  else if (position_) {
+    // Re-issuing a stop to the jittering measured position on every tick
+    // bumped the motion generation and dragged the HOLD reference by a few
+    // millimetres per second, so the controller chased a moving point and
+    // could not settle inside the tracking recovery window. Once braking,
+    // keep the existing reference; only a clearly moved vehicle re-targets.
+    const Vec3 target = already_braking && motion_target_.allFinite()
+                            ? motion_target_ : *position_;
+    update_motion_input(target, already_braking ? motion_target_yaw_ : yaw_,
+                        false, reason);
+  }
 }
 bool OffboardMissionNode::motion_stopped() const {
   if (!std::isfinite(speed_) || speed_ > d("motion_settle_speed_mps")) {
