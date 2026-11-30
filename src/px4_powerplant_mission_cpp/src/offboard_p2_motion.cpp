@@ -626,7 +626,7 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   // the same control cycle; enabling it currently bounces EXPLORE back to the
   // scan because the async work item and the handed plan diverge by a few
   // milli-sigma. The proof and diagnostics remain for the next attempt.
-  constexpr bool kHandoverEnabled = true;
+  constexpr bool kHandoverEnabled = false;
   if (kHandoverEnabled && in.permit && in.limits.robust_airborne_admission && !targeted_scan &&
       !in.admission_preflight && phase_ == Phase::Explore && motion_) {
     const auto hold = motion_->report();
