@@ -117,6 +117,9 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // Prediction probe: default off; enabling still requires the ADR-0005
   // validation gate and is only exposed for the SITL experiment.
   n.declare_parameter<bool>("prediction_probe_enabled", false);
+  // Stage-1 A/B switch: when false, the old full-coverage scan gate and the
+  // planner-only first leg are restored.
+  n.declare_parameter<bool>("first_leg_fast_path_enabled", true);
   n.declare_parameter<double>("prediction_probe_cell_threshold", .1);
   n.declare_parameter<bool>("motion_targeted_initial_scan_enabled", true);
   n.declare_parameter<double>("motion_tracking_soft_trigger_ratio", .60);

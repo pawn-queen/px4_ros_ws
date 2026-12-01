@@ -1441,6 +1441,9 @@ static std::optional<MotionSafetyBox> union_safety_boxes(
 }
 
 bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
+  // A/B switch: the old behavior waits for full coverage before accepting a
+  // first leg; the fast path accepts a strictly proved short leg early.
+  const bool fast_path = b("first_leg_fast_path_enabled");
   // The certified descent changes the hold but not the map/coverage state.
   // Re-enter the scan at the new hold so the targeted poses and their
   // certificates see a coverage state equivalent to the C baseline.
@@ -1464,7 +1467,7 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // Prepare the short leg as soon as the executor holds a strict reference;
   // the handoff still waits for the stopped state before dispatch, so this
   // only removes the wait for the scan to settle first.
-  if (!initial_scan_handoff_ && !scan_action_active_ && position_ &&
+  if (fast_path && !initial_scan_handoff_ && !scan_action_active_ && position_ &&
       age(short_leg_stamp_) >= 1000000000LL) {
     short_leg_stamp_ = steady_ns();
     const auto hold = motion_->report();
@@ -1700,9 +1703,9 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
       return false;
   }
   // The first leg is checked at every stopped scan heading; full coverage is
-  // no longer a prerequisite (see the early-handoff comment above).
-  if (initial_scan_probe_used_ || rotating_ || !hover_since_ ||
-      age(hover_since_) < d("initial_scan_hover_s"))
+  // no longer a prerequisite when the fast path is enabled.
+  if ((!fast_path && !coverage_ok) || initial_scan_probe_used_ || rotating_ ||
+      !hover_since_ || age(hover_since_) < d("initial_scan_hover_s"))
     return false;
   const auto hold = motion_->report();
   if (!motion_stopped() || !hold.valid || !hold.stopped ||
