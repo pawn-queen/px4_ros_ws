@@ -644,7 +644,9 @@ void MotionRuntime::run() {
           std::string adopt_reason;
           if (executor_.accept_prepared(*in->prepared->plan, certified, in->state,
                                         in->domain, in->limits, now, steady,
-                                        &adopt_reason, true)) {
+                                        &adopt_reason, true,
+                                        in->prediction.get(),
+                                        &in->prediction_config)) {
             accepted = in->generation;
             retire_input(accepted_context);
             accepted_context = in;

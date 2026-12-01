@@ -6,6 +6,9 @@
 
 namespace powerplant {
 
+struct PredictionSnapshot;
+struct PredictionConfig;
+
 enum class MotionMode { Hold, Tracking, Braking, Fault };
 const char *motion_mode_name(MotionMode);
 enum class MotionCertificateKind { None, GroundContact, LiftoffTransition, AirborneStrict };
@@ -380,7 +383,9 @@ private:
                        const MotionState &, const MotionSafetyDomain &,
                        const MotionLimits &, int64_t ros_now_ns,
                        int64_t steady_now_ns, std::string *reason,
-                       bool revalidate_geometry = false);
+                       bool revalidate_geometry = false,
+                       const PredictionSnapshot *prediction = nullptr,
+                       const PredictionConfig *prediction_config = nullptr);
   mutable std::mutex mutex_;
   MotionMode mode_ = MotionMode::Hold;
   MotionLimits limits_;

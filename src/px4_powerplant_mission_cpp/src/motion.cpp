@@ -1438,7 +1438,8 @@ bool MotionExecutor::accept_prepared(
     const MotionPlan &plan, const MotionState &certified_state,
     const MotionState &state, const MotionSafetyDomain &domain,
     const MotionLimits &limits, int64_t ros_now, int64_t steady_now,
-    std::string *reason, bool revalidate_geometry) {
+    std::string *reason, bool revalidate_geometry,
+    const PredictionSnapshot *prediction, const PredictionConfig *prediction_config) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto reject = [&](const std::string &error) {
     if (reason)
@@ -1466,6 +1467,18 @@ bool MotionExecutor::accept_prepared(
       // while it was queued, re-check its complete envelope against the current
       // map instead of discarding a still-valid certificate.
       for (const auto &future : plan.safety_boxes) {
+        if (plan.prediction_probe && prediction && prediction_config &&
+            domain.map) {
+          // Probe plans admitted unknown cells through predicted-free
+          // evidence; re-check them with the same probe authorizer.
+          const auto probe = authorize_probe_box(*domain.map, *prediction,
+                                                 future, *prediction_config,
+                                                 limits.max_check_voxels);
+          if (!probe.authorized)
+            return reject(probe.reason.empty() ? "MOTION_PREPARED_GEOMETRY_CHANGED"
+                                               : probe.reason);
+          continue;
+        }
         size_t budget = limits.max_check_voxels;
         std::string future_reason;
         if (!authorize_box(domain, future, budget, future_reason))
