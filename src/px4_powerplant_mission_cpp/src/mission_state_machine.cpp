@@ -1048,6 +1048,12 @@ std::pair<Vec3, double> OffboardMissionNode::select_target() {
     if (!waypoints_.empty()) {
       waypoint_ = std::min(waypoint_, waypoints_.size() - 1);
       target = waypoints_[waypoint_];
+    } else {
+      // Planning holds have no route; command the fixed HOLD reference, not
+      // the drifting measurement.
+      const auto hold = motion_ ? motion_->report() : MotionUpdate{};
+      if (hold.valid && hold.mode == MotionMode::Hold)
+        target = hold.sample.position_enu;
     }
     double y = d("cruise_yaw_enu_rad");
     if (admission_approach_ && !inspection_view_ && phase_ == Phase::Target)
