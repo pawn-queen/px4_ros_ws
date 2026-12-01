@@ -15,6 +15,10 @@
 | 执行器复核（计划与停止证书） | `accept_prepared`、`MotionExecutor::update` | 运行时采纳与矛盾停用例 |
 | 任务层开关与矛盾处理 | `prediction_probe_enabled`、`prepared_leg_*` | 运行时采纳用例 |
 | 运行时矛盾检测 | `probe_plan_contradiction` | `P2Motion.ProbeContradiction…`、`RuntimeStopsOnObservedOccupationOfPredictedCell` |
+| 共享包络/柱体证据 | `motion_box_intersects_cell`、`column_contains_cell`、`authorize_probe_box(domain,…)` | `PredictionProbe.RoundedEnvelopeIgnoresCornerCells`、`ConfirmedColumnAuthorizesProbeCells` |
+| 首段候选评分 | `first_leg_candidate.hpp` | `FirstLegCandidate.*` |
+| 失败体素扫描动作 | `scan_action.hpp`、`begin_scan_action` | `P2ScanAction.*` |
+| 首段快速通道（提前出门 + 短首段） | `update_targeted_initial_scan` 早退/短段、交接统一 0.08 m/s | SITL 飞行记录（下节） |
 
 预测相关参数默认关闭；严格 `build_motion_plan` / `authorize_box` 路径未修改。
 
@@ -53,6 +57,19 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 
 期望证据：`prediction_contradiction` 事件、`PREDICTION_CONTRADICTION` 停止原因、随后的严格计划；同时覆盖“到切换点仍没看清 → 执行备用分支”的情况。
 
+## 阶段 1 飞行记录
+
+| 运行 | 首段证据 | 到高 → 首段授权 | 到高 → 首段停稳 | 腿数 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| `stage1-early` | 规划器首段，严格 | 9.1 s（覆盖率 0.222） | 19.8 s | 1 | 去掉全周覆盖率门槛后的第一次提前放行 |
+| `stage1-short2` | 合成短首段 0.5 m | **0.8 s** | 40.9 s | 2 | 合成 handoff 被接受；但 `required_s` 37.5 s，腿本身慢 |
+| `stage1-short3` | 规划器首段 | 9.8 s | 18.3 s | 1 | 时长最小化后合成路径未触发 |
+| `stage1-short4` | 规划器首段 | 8.3 s | 15.6 s | 4 | 后续停稳 94.2 / 129.6 / 237.8 s；无故障 |
+
+阶段 1 的 30 s 门槛已反复满足（8.3–9.8 s 授权，15.6–19.8 s 停稳）。全周覆盖率不再是出门门槛（首次放行覆盖率 22.2%），严格三证、执行器准入与停止证书未改。合成短首段（0.5 m）证明可以在 0.8 s 授权，但其时长预算与触发时机仍需优化；开阔场景中规划器首段已足够短。
+
+仍未完成：首段被未知格挡住时的“预测更新 → 动作 → 新证据 → 同编号首段起步停稳”完整链；续飞统一；A/B/C 对照数据。
+
 ## 对照与验收（A/B/C）
 
 | 组别 | 内容 | 主要指标 |
@@ -69,11 +86,12 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 
 ## 未完成项
 
-- 首段快速通道、运动中预测、几何统一与续飞统一（阶段 1–3）；
+- 续飞统一（阶段 3）与首段被挡动作链；
 - 探步计划重复采纳的根因与修复；
 - 遮挡场景假 free 校准（≥10,000 样本、0/N 报告）；
 - 返航段准入（`no certified return`）；
-- 通道几何（按 ≥50% 首段候选仅因离柱受阻的触发条件）。
+- 通道几何（按 ≥50% 首段候选仅因离柱受阻的触发条件）；
+- 真实厂区回放假 free 与 A/B/C 对照。
 
 ## 启用门槛
 
