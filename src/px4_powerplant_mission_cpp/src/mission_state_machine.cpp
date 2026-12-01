@@ -237,6 +237,12 @@ void OffboardMissionNode::tick() {
       fields["blockage_complete"] = blockage->complete;
       fields["blockage_unknown_only"] = blockage->unknown_only;
       fields["unknown_cell_count"] = integer(int64_t(blockage->unknown_keys.size()));
+      // Step 0 provenance: how much of the rejection is the nominal body sweep
+      // (prediction may help) versus the reaction/brake or age/tracking outer
+      // margin (short-horizon refinement may be enough).
+      fields["unknown_nominal"] = integer(int64_t(blockage->nominal_unknown_keys.size()));
+      fields["unknown_stop"] = integer(int64_t(blockage->stop_unknown_keys.size()));
+      fields["unknown_margin"] = integer(int64_t(blockage->margin_unknown_keys.size()));
       auto cells = array();
       for (const auto &key : blockage->unknown_keys) {
         if (cells.size() >= 32)
