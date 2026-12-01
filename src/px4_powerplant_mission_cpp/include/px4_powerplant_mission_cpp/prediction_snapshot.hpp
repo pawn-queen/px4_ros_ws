@@ -1,6 +1,7 @@
 #pragma once
 
 #include "px4_powerplant_mission_cpp/core.hpp"
+#include "px4_powerplant_mission_cpp/motion.hpp"
 
 namespace powerplant {
 
@@ -222,6 +223,82 @@ inline PredictionSnapshot build_prediction_snapshot(
     if (found != out.cells.end())
       found->second.connected_to_observed_free = reachable[i] != 0;
   }
+  return out;
+}
+
+// Probe-envelope authorization: an envelope is admissible only when every
+// intersecting cell is observed free or a connected predicted-free cell below
+// the configured threshold. Observed occupied always vetoes. This is a pure
+// check (no motion plan is built) so it can be unit-tested and audited before
+// the plan/executor handover is wired in.
+struct ProbeAuthorization {
+  bool authorized = false;
+  std::string reason;
+  size_t observed_free_cells = 0, predicted_cells = 0, checked_cells = 0;
+};
+
+inline ProbeAuthorization authorize_probe_box(
+    const PlanningMap &map, const PredictionSnapshot &snapshot,
+    const MotionSafetyBox &box, const PredictionConfig &c,
+    size_t max_cells = 20000) {
+  ProbeAuthorization out;
+  if (!box.minimum.allFinite() || !box.maximum.allFinite() ||
+      (box.minimum.array() > box.maximum.array()).any()) {
+    out.reason = "INVALID_PROBE_ENVELOPE";
+    return out;
+  }
+  const double resolution = map.resolution > 0 ? map.resolution : snapshot.resolution;
+  if (!std::isfinite(resolution) || resolution <= 0) {
+    out.reason = "INVALID_PROBE_RESOLUTION";
+    return out;
+  }
+  const Key first = key(box.minimum, resolution);
+  const Key last = key(box.maximum, resolution);
+  uint64_t count = 1;
+  for (int axis = 0; axis < 3; ++axis) {
+    const uint64_t length = uint64_t(int64_t(last[axis]) - first[axis]) + 1;
+    if (length > max_cells || count > max_cells / length) {
+      out.reason = "PROBE_CHECK_BUDGET_EXCEEDED";
+      return out;
+    }
+    count *= length;
+  }
+  const double epsilon = 1e-9 * std::max(1.0, resolution);
+  for (int64_t x = first[0]; x <= last[0]; ++x)
+    for (int64_t y = first[1]; y <= last[1]; ++y)
+      for (int64_t z = first[2]; z <= last[2]; ++z) {
+        const Key k{int(x), int(y), int(z)};
+        const Vec3 cell_min = Vec3(double(x), double(y), double(z)) * resolution;
+        const Vec3 cell_max = cell_min + Vec3::Constant(resolution);
+        if ((cell_min.array() > box.maximum.array() + epsilon).any() ||
+            (cell_max.array() < box.minimum.array() - epsilon).any())
+          continue;
+        ++out.checked_cells;
+        if (map.occupied.count(k)) {
+          out.reason = "OCCUPIED_PROBE_ENVELOPE";
+          return out;
+        }
+        if (map.free.count(k)) {
+          ++out.observed_free_cells;
+          continue;
+        }
+        const auto found = snapshot.cells.find(k);
+        if (found == snapshot.cells.end()) {
+          out.reason = "UNPREDICTED_PROBE_ENVELOPE";
+          return out;
+        }
+        const auto &cell = found->second;
+        if (!cell.connected_to_observed_free) {
+          out.reason = "DISCONNECTED_PROBE_ENVELOPE";
+          return out;
+        }
+        if (cell.obstacle_probability > c.cell_threshold) {
+          out.reason = "PREDICTED_OBSTACLE_PROBE_ENVELOPE";
+          return out;
+        }
+        ++out.predicted_cells;
+      }
+  out.authorized = true;
   return out;
 }
 
