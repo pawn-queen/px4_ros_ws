@@ -1526,11 +1526,13 @@ bool MotionExecutor::accept_prepared(
             std::max((ros_now - state.sample_stamp_ns) * 1e-9,
                      (steady_now - state.receipt_steady_ns) * 1e-9), limits))
       return reject("MOTION_ADMISSION_NAVIGATION_AGE");
+    // SITL hold points jitter by sub-millimetre amounts between plan build and
+    // adoption; the leg start is not meaningfully different at 5 mm / 5 mrad.
     const double anchor_delta = (sample_.position_enu - plan.route.front()).norm();
-    if (anchor_delta > 1e-6 ||
-        (sample_.position_enu - plan.legs.front().start).norm() > 1e-6 ||
+    if (anchor_delta > 5e-3 ||
+        (sample_.position_enu - plan.legs.front().start).norm() > 5e-3 ||
         std::abs(wrap_pi(sample_.yaw_rad -
-                          plan.legs.front().initial_yaw_rad)) > 1e-6 ||
+                          plan.legs.front().initial_yaw_rad)) > 5e-3 ||
         (state.position_enu - sample_.position_enu).norm() >
             limits.tracking_position_tolerance_m +
                 limits.sigma_multiplier * state.position_sigma_m ||
