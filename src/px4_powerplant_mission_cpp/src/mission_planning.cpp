@@ -1457,25 +1457,25 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
       const auto limits = motion_limits();
       auto candidates = first_leg_candidates(
           *position_, planning_domain_map(), yaw_, 8, {.5, 1., 2.}, 1.);
-      // Prefer the shortest certifiable step: a quick hop with a quick stop
-      // beats a longer scored step that needs a long certificate and is more
-      // likely to lose its evidence before handoff.
-      std::stable_sort(candidates.begin(), candidates.end(),
-                       [&](const auto &a, const auto &b) {
-                         return (a.goal - *position_).norm() <
-                                (b.goal - *position_).norm();
-                       });
-      int tried = 0;
+      // Evaluate a bounded set and keep the leg with the shortest total
+      // duration. Using the current yaw avoids a long in-place rotation that
+      // otherwise dominates a 0.5 m hop (the 37 s budget seen in SITL).
+      double best_cost = std::numeric_limits<double>::infinity();
+      PlanResult::Approach best_approach;
+      bool have_best = false;
+      int evaluated = 0;
       for (const auto &candidate : candidates) {
-        if (tried++ >= 4 || candidate.score <= 0.)
+        if (evaluated++ >= 8)
           break;
         const Vec3 delta = candidate.goal - *position_;
         if (delta.head<2>().norm() < .2)
           continue;
-        const double goal_yaw = std::atan2(delta.y(), delta.x());
+        const double direction_yaw = std::atan2(delta.y(), delta.x());
+        if (std::abs(wrap_pi(direction_yaw - yaw_)) > .6)
+          continue;
         const Path out_path{*position_, candidate.goal};
-        auto outbound = build_motion_plan(domain, motion_state(), out_path,
-                                          goal_yaw, limits);
+        auto outbound = build_motion_plan(domain, motion_state(), out_path, yaw_,
+                                          limits);
         if (!outbound.plan || outbound.plan->legs.empty())
           continue;
         MotionState return_state = motion_state();
@@ -1490,31 +1490,36 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         const auto retbox = union_safety_boxes(retreat.plan->safety_boxes);
         if (!outbox || !retbox)
           continue;
-        PlanResult::Approach approach;
-        approach.goal = candidate.goal;
-        approach.yaw_rad = goal_yaw;
-        approach.required_s = outbound.plan->duration_s +
-                              retreat.plan->duration_s +
-                              2. * d("motion_reaction_time_s") + 5.;
-        approach.duration_scale = 1.;
-        approach.outbound_footprint = outbox;
-        approach.return_footprint = retbox;
-        approach.first_leg_footprint = outbox;
+        const double cost =
+            outbound.plan->duration_s + retreat.plan->duration_s;
+        if (cost >= best_cost)
+          continue;
+        best_cost = cost;
+        have_best = true;
+        best_approach.goal = candidate.goal;
+        best_approach.yaw_rad = yaw_;
+        best_approach.duration_scale = 1.;
+        best_approach.outbound_footprint = outbox;
+        best_approach.return_footprint = retbox;
+        best_approach.first_leg_footprint = outbox;
+        best_approach.required_s =
+            cost + 2. * d("motion_reaction_time_s") + 5.;
+      }
+      if (have_best) {
         initial_scan_handoff_ = InitialScanHandoff{
-            approach, *position_, yaw_, maps_.map_epoch,
+            best_approach, *position_, yaw_, maps_.map_epoch,
             maps_.observation_revision, localization_epoch_, camera_revision_,
             hold.authorization_revision, std::nullopt};
         rotating_ = false;
         hover_since_ = 0;
         stop_motion("short strict first leg ready: settling");
         auto fields = object();
-        fields["goal_enu_m"] = vector_json(candidate.goal, 6);
-        fields["score"] = number(candidate.score, 6);
-        fields["frontier_cells"] = integer(candidate.frontier_cells);
-        fields["margin_m"] = number(candidate.margin_m, 6);
-        fields["required_s"] = number(approach.required_s, 6);
-        fields["outbound_s"] = number(outbound.plan->duration_s, 6);
-        fields["retreat_s"] = number(retreat.plan->duration_s, 6);
+        fields["goal_enu_m"] = vector_json(best_approach.goal, 6);
+        fields["required_s"] = number(best_approach.required_s, 6);
+        fields["total_s"] = number(best_cost, 6);
+        fields["yaw_error_rad"] = number(std::abs(wrap_pi(
+            std::atan2(best_approach.goal.y() - position_->y(),
+                       best_approach.goal.x() - position_->x()) - yaw_)), 6);
         event("initial_short_leg_selected", fields);
         return true;
       }
