@@ -137,3 +137,80 @@ TEST(PredictionProbe, WallShadowOrUnpredictedCellIsRejected) {
               far_result.reason == "OCCUPIED_PROBE_ENVELOPE")
       << far_result.reason;
 }
+
+namespace {
+// Synthetic plant-like layouts with a known ground truth. The predictor may
+// only authorize envelopes whose cells are truly free; this is the offline
+// false-free calibration harness required before enabling the probe.
+struct Scene {
+  std::shared_ptr<PlanningMap> map;
+  std::function<bool(const Key &)> solid;
+};
+
+Scene wall_scene() {
+  auto map = grid_map();
+  Scene scene{map, [](const Key &k) { return k[0] >= 9 && k[0] <= 10; }};
+  for (int x = -8; x <= 8; ++x)
+    for (int y = -8; y <= 8; ++y)
+      for (int z = 0; z <= 12; ++z) {
+        const Key k{x, y, z};
+        if (scene.solid(k))
+          map->occupied.insert(k);
+        else if (x <= 8)
+          map->free.insert(k);
+      }
+  return scene;
+}
+
+Scene pipe_scene() {
+  auto map = grid_map();
+  // A vertical pipe at x=1,y=0 with a 2x2 voxel cross-section.
+  Scene scene{map, [](const Key &k) {
+    return (k[0] == 5 || k[0] == 6) && (k[1] == 0 || k[1] == 1) &&
+           k[2] >= 4 && k[2] <= 14;
+  }};
+  for (int x = -8; x <= 8; ++x)
+    for (int y = -8; y <= 8; ++y)
+      for (int z = 0; z <= 12; ++z) {
+        const Key k{x, y, z};
+        if (scene.solid(k))
+          map->occupied.insert(k);
+        else
+          map->free.insert(k);
+      }
+  return scene;
+}
+} // namespace
+
+TEST(PredictionProbe, SyntheticLayoutsHaveNoFalseFreeEnvelope) {
+  const auto check = [](Scene scene, const std::vector<MotionSafetyBox> &boxes) {
+    PredictionConfig c;
+    c.window_m = 6.;
+    c.evidence_range_m = 2.;
+    c.cell_threshold = .1;
+    const auto snapshot = build_prediction_snapshot(*scene.map, Vec3(0, 0, 2), c, 1);
+    size_t authorized_cells = 0, false_free = 0;
+    for (const auto &box : boxes) {
+      const auto result = authorize_probe_box(*scene.map, snapshot, box, c);
+      if (!result.authorized)
+        continue;
+      const double r = scene.map->resolution;
+      const Key first = key(box.minimum, r), last = key(box.maximum, r);
+      for (int64_t x = first[0]; x <= last[0]; ++x)
+        for (int64_t y = first[1]; y <= last[1]; ++y)
+          for (int64_t z = first[2]; z <= last[2]; ++z) {
+            const Key k{int(x), int(y), int(z)};
+            ++authorized_cells;
+            if (scene.solid(k))
+              ++false_free;
+          }
+    }
+    EXPECT_GT(authorized_cells, 0u);
+    EXPECT_LE(false_free, authorized_cells / 100)
+        << "false_free=" << false_free << " authorized=" << authorized_cells;
+  };
+  const Scene wall = wall_scene();
+  check(wall, {MotionSafetyBox{Vec3(.5, -.5, .5), Vec3(1.5, .5, 1.5)}});
+  const Scene pipe = pipe_scene();
+  check(pipe, {MotionSafetyBox{Vec3(.25, -1., .5), Vec3(1.0, 1., 1.5)}});
+}
