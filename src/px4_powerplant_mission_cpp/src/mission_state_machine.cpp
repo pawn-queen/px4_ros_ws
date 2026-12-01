@@ -1071,7 +1071,9 @@ std::pair<Vec3, double> OffboardMissionNode::select_target() {
   // a few millimetres per tick, which excites a position limit cycle and
   // defeats the tracking recovery window during long holds.
   const auto hold = motion_ ? motion_->report() : MotionUpdate{};
-  if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold)
+  // Any HOLD reference is a fixed point; requiring the settle flag made the
+  // no-leg fallback track the drifting measurement again while planning.
+  if (hold.valid && hold.mode == MotionMode::Hold)
     return {hold.sample.position_enu, hold.sample.yaw_rad};
   return {*position_, yaw_};
 }
