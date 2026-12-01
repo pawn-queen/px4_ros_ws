@@ -434,6 +434,7 @@ private:
   int64_t scan_prediction_stamp_ns_ = 0;
   bool scan_action_active_ = false;
   int64_t scan_action_started_ = 0;
+  int64_t short_leg_stamp_ = 0;
   Vec3 scan_action_cell_ = Vec3::Zero();
   AttitudeOffset attitude_offset_;
   std::vector<AttitudeOffset> attitude_scan_offsets_;

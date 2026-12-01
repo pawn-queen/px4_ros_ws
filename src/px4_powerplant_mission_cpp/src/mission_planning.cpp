@@ -3,6 +3,7 @@
 #include "px4_powerplant_mission_cpp/mission_motion_proof.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
 #include "px4_powerplant_mission_cpp/scan_action.hpp"
+#include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include <utility>
 namespace powerplant {
 TaskRoi OffboardMissionNode::task_roi() const {
@@ -1406,6 +1407,25 @@ static JsonValue initial_intent_fields(const PlanResult::Approach &depart, uint6
   return fields;
 }
 
+static std::optional<MotionSafetyBox> union_safety_boxes(
+    const std::vector<MotionSafetyBox> &boxes) {
+  if (boxes.empty())
+    return std::nullopt;
+  Vec3 lo = boxes.front().minimum, hi = boxes.front().maximum;
+  for (const auto &box : boxes) {
+    lo = lo.cwiseMin(box.minimum);
+    hi = hi.cwiseMax(box.maximum);
+  }
+  MotionSafetyBox out;
+  out.minimum = lo;
+  out.maximum = hi;
+  out.reference_minimum = lo;
+  out.reference_maximum = hi;
+  out.rounded = false;
+  out.horizontal_radius_m = 0.;
+  return out;
+}
+
 bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // The certified descent changes the hold but not the map/coverage state.
   // Re-enter the scan at the new hold so the targeted poses and their
@@ -1423,6 +1443,80 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     fields["cell_enu_m"] = vector_json(scan_action_cell_, 6);
     event("scan_action_finished", fields);
     return true;
+  }
+  // Short strict first leg: a 0.5-2 m step inside the confirmed column /
+  // observed free with a certified return. This is the Q19 fast path's
+  // concrete leg; the handoff still re-proves it from the exact strict HOLD.
+  if (!initial_scan_handoff_ && !scan_action_active_ && motion_stopped() &&
+      position_ && age(short_leg_stamp_) >= 1000000000LL) {
+    short_leg_stamp_ = steady_ns();
+    const auto hold = motion_->report();
+    if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
+        hold.certificate_kind == MotionCertificateKind::AirborneStrict) {
+      const auto domain = motion_domain();
+      const auto limits = motion_limits();
+      auto candidates = first_leg_candidates(
+          *position_, planning_domain_map(), yaw_, 8, {.5, 1., 2.}, 1.);
+      // Prefer the shortest certifiable step: a quick hop with a quick stop
+      // beats a longer scored step that needs a long certificate and is more
+      // likely to lose its evidence before handoff.
+      std::stable_sort(candidates.begin(), candidates.end(),
+                       [&](const auto &a, const auto &b) {
+                         return (a.goal - *position_).norm() <
+                                (b.goal - *position_).norm();
+                       });
+      int tried = 0;
+      for (const auto &candidate : candidates) {
+        if (tried++ >= 4 || candidate.score <= 0.)
+          break;
+        const Vec3 delta = candidate.goal - *position_;
+        if (delta.head<2>().norm() < .2)
+          continue;
+        const double goal_yaw = std::atan2(delta.y(), delta.x());
+        const Path out_path{*position_, candidate.goal};
+        auto outbound = build_motion_plan(domain, motion_state(), out_path,
+                                          goal_yaw, limits);
+        if (!outbound.plan || outbound.plan->legs.empty())
+          continue;
+        MotionState return_state = motion_state();
+        return_state.position_enu = candidate.goal;
+        return_state.velocity_enu.setZero();
+        const Path return_path{candidate.goal, *position_};
+        auto retreat = build_motion_plan(domain, return_state, return_path, yaw_,
+                                         limits);
+        if (!retreat.plan)
+          continue;
+        const auto outbox = union_safety_boxes(outbound.plan->safety_boxes);
+        const auto retbox = union_safety_boxes(retreat.plan->safety_boxes);
+        if (!outbox || !retbox)
+          continue;
+        PlanResult::Approach approach;
+        approach.goal = candidate.goal;
+        approach.yaw_rad = goal_yaw;
+        approach.required_s = outbound.plan->duration_s +
+                              retreat.plan->duration_s +
+                              2. * d("motion_reaction_time_s") + 5.;
+        approach.duration_scale = 1.;
+        approach.outbound_footprint = outbox;
+        approach.return_footprint = retbox;
+        approach.first_leg_footprint = outbox;
+        initial_scan_handoff_ = InitialScanHandoff{
+            approach, *position_, yaw_, maps_.map_epoch,
+            maps_.observation_revision, localization_epoch_, camera_revision_,
+            hold.authorization_revision, std::nullopt};
+        rotating_ = false;
+        hover_since_ = 0;
+        stop_motion("short strict first leg ready: settling");
+        auto fields = object();
+        fields["goal_enu_m"] = vector_json(candidate.goal, 6);
+        fields["score"] = number(candidate.score, 6);
+        fields["frontier_cells"] = integer(candidate.frontier_cells);
+        fields["margin_m"] = number(candidate.margin_m, 6);
+        fields["required_s"] = number(approach.required_s, 6);
+        event("initial_short_leg_selected", fields);
+        return true;
+      }
+    }
   }
   // In-motion prediction: update the local prediction snapshot while the scan
   // rotates and while it is stopped, without waiting for a strict HOLD. The
@@ -1500,8 +1594,8 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     // certified short first leg (outbound + stop + retreat) is enough to leave
     // the scan early. This is a deliberate relaxation of the old full-coverage
     // gate; the strict three-proof admission is unchanged.
-    if (context && result->initial_departure && budget_ok &&
-        outbound_evidence && return_evidence) {
+    if (!initial_scan_handoff_ && context && result->initial_departure &&
+        budget_ok && outbound_evidence && return_evidence) {
       initial_scan_handoff_ = InitialScanHandoff{*result->initial_departure, result->source_start,
           hold.sample.yaw_rad, maps_.map_epoch, maps_.observation_revision, localization_epoch_,
           camera_revision_, hold.authorization_revision, std::move(result->frontier)};
