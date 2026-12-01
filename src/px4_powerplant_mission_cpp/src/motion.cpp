@@ -1526,13 +1526,15 @@ bool MotionExecutor::accept_prepared(
             std::max((ros_now - state.sample_stamp_ns) * 1e-9,
                      (steady_now - state.receipt_steady_ns) * 1e-9), limits))
       return reject("MOTION_ADMISSION_NAVIGATION_AGE");
-    // SITL hold points jitter by sub-millimetre amounts between plan build and
-    // adoption; the leg start is not meaningfully different at 5 mm / 5 mrad.
+    // SITL hold points jitter by up to ~7 mm / 7 mrad between plan build and
+    // adoption. That is well inside the certified tracking position tolerance
+    // (>= 0.1 m) and the 0.25 m map resolution, so the planned start is not
+    // meaningfully different; larger changes still reject.
     const double anchor_delta = (sample_.position_enu - plan.route.front()).norm();
-    if (anchor_delta > 5e-3 ||
-        (sample_.position_enu - plan.legs.front().start).norm() > 5e-3 ||
+    if (anchor_delta > 2e-2 ||
+        (sample_.position_enu - plan.legs.front().start).norm() > 2e-2 ||
         std::abs(wrap_pi(sample_.yaw_rad -
-                          plan.legs.front().initial_yaw_rad)) > 5e-3 ||
+                          plan.legs.front().initial_yaw_rad)) > 2e-2 ||
         (state.position_enu - sample_.position_enu).norm() >
             limits.tracking_position_tolerance_m +
                 limits.sigma_multiplier * state.position_sigma_m ||
