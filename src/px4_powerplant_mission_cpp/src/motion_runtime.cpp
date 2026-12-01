@@ -212,80 +212,12 @@ void MotionRuntime::input(MotionRuntimeInput value) {
 }
 
 bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
-  if (!value.prepared || !value.prepared->plan || !value.permit ||
-      value.admission_preflight) {
-    input(std::move(value));
-    return false;
-  }
-  const MotionPlan plan = *value.prepared->plan;
-  const MotionState certified = value.prepared_state.value_or(value.state);
-  std::fprintf(stderr,
-               "input_prepared_geometry: gen=%llu target=[%.3f,%.3f,%.3f] start=[%.3f,%.3f,%.3f] route_back=[%.3f,%.3f,%.3f] duration=%.3f legs=%zu first_len=%.3f\n",
-               (unsigned long long)value.generation, value.target.x(), value.target.y(),
-               value.target.z(), plan.route.empty() ? 0. : plan.route.front().x(),
-               plan.route.empty() ? 0. : plan.route.front().y(),
-               plan.route.empty() ? 0. : plan.route.front().z(),
-               plan.route.empty() ? 0. : plan.route.back().x(),
-               plan.route.empty() ? 0. : plan.route.back().y(),
-               plan.route.empty() ? 0. : plan.route.back().z(), plan.duration_s,
-               plan.legs.size(),
-               plan.legs.empty() ? 0.
-                                 : (plan.legs.front().goal - plan.legs.front().start).norm());
-  const MotionState state = value.state;
-  const MotionSafetyDomain domain = value.domain;
-  const MotionLimits limits = value.limits;
-  const uint64_t generation = value.generation;
-  const int64_t now = clock_(), steady = steady_ns();
-  const uint64_t session = value.session;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Commit only from an actually settled strict HOLD; the asynchronous path
-    // remains responsible for anything else.
-    if (!report_.valid || !report_.stopped || report_.mode != MotionMode::Hold ||
-        report_.certificate_kind != MotionCertificateKind::AirborneStrict) {
-      input(std::move(value));
-      return false;
-    }
-  }
-  std::string reason;
-  const bool adopted = executor_.accept_prepared(
-      plan, certified, state, domain, limits, now, steady, &reason, true);
-  std::fprintf(stderr,
-               "input_prepared: committed=%d reason=%s stopped=%d mode=%d\n",
-               adopted ? 1 : 0, reason.c_str(), report_.stopped ? 1 : 0,
-               int(report_.mode));
-  // The loop may fetch the new input before the acceptance bookkeeping is
-  // visible. Suppress its route-transition stop for that window.
-  handed_over_pending_ = true;
+  // The actual commit is done by the 50Hz loop on its first iteration with
+  // this input. Doing it here (mission thread) inverted the executor/runtime
+  // lock order and stalled the loop after the handoff.
+  const bool prepared = value.prepared && value.prepared->plan;
   input(std::move(value));
-  if (!adopted) {
-    handed_over_pending_ = false;
-    return false;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-  externally_accepted_generation_ = generation;
-  externally_accepted_session_ = session;
-  externally_accepted_start_ = certified.position_enu;
-  externally_accepted_goal_ = plan.route.back();
-  // accept_prepared already proved state <= certified, so the measured state's
-  // uncertainty is the correct baseline for the live latch; using the older
-  // certified value stopped the leg on its first control cycle.
-  const MotionState baseline = certificate_state(state);
-  // A handed-over leg is proved from one strict HOLD sample; the measured
-  // covariance can grow slightly while the leg is being flown. Allow a small,
-  // audited handover margin before the runtime stops on uncertainty.
-  constexpr double kHandoverPositionSigmaMarginM = .01;
-  constexpr double kHandoverVelocitySigmaMarginMps = .02;
-  externally_accepted_sigma_ =
-      baseline.position_sigma_m + kHandoverPositionSigmaMarginM;
-  externally_accepted_velocity_sigma_ =
-      baseline.velocity_sigma_mps + kHandoverVelocitySigmaMarginMps;
-  externally_accepted_axes_ = motion_position_axis_sigma_m(baseline);
-  externally_accepted_axes_.array() += kHandoverPositionSigmaMarginM;
-  externally_accepted_velocity_axes_ = motion_velocity_axis_sigma_mps(baseline);
-  externally_accepted_velocity_axes_.array() += kHandoverVelocitySigmaMarginMps;
-  handed_over_pending_ = false;
-  return true;
+  return prepared;
 }
 
 void MotionRuntime::disable() {
@@ -694,6 +626,50 @@ void MotionRuntime::run() {
           executor_.complete_validation(result->work.validation.serial,
                                         in->domain, result->authorized,
                                         result->reason);
+      }
+      // Same-cycle adoption of a caller-proved leg. It runs here, in the 50Hz
+      // thread that owns the executor, so the accepted generation is set before
+      // any route-transition or uncertainty stop sees the input.
+      if (in->prepared && in->prepared->plan && in->permit &&
+          !in->admission_preflight && accepted != in->generation) {
+        MotionUpdate hold;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          hold = report_;
+        }
+        if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
+            hold.certificate_kind == MotionCertificateKind::AirborneStrict) {
+          const MotionState &certified =
+              in->prepared_state ? *in->prepared_state : in->state;
+          std::string adopt_reason;
+          if (executor_.accept_prepared(*in->prepared->plan, certified, in->state,
+                                        in->domain, in->limits, now, steady,
+                                        &adopt_reason, true)) {
+            accepted = in->generation;
+            retire_input(accepted_context);
+            accepted_context = in;
+            accepted_start = certified.position_enu;
+            accepted_goal = in->prepared->plan->route.back();
+            constexpr double pos_margin = .01;
+            constexpr double vel_margin = .02;
+            const MotionState baseline = certificate_state(in->state);
+            accepted_position_sigma = baseline.position_sigma_m + pos_margin;
+            accepted_velocity_sigma = baseline.velocity_sigma_mps + vel_margin;
+            accepted_position_axes = motion_position_axis_sigma_m(baseline);
+            accepted_position_axes.array() += pos_margin;
+            accepted_velocity_axes = motion_velocity_axis_sigma_mps(baseline);
+            accepted_velocity_axes.array() += vel_margin;
+            std::fprintf(stderr,
+                         "loop_adopt_prepared: gen=%llu ok target=[%.3f,%.3f,%.3f] duration=%.3f legs=%zu\n",
+                         (unsigned long long)accepted, in->target.x(), in->target.y(),
+                         in->target.z(), in->prepared->plan->duration_s,
+                         in->prepared->plan->legs.size());
+          } else {
+            std::fprintf(stderr,
+                         "loop_adopt_prepared: gen=%llu reason=%s\n",
+                         (unsigned long long)in->generation, adopt_reason.c_str());
+          }
+        }
       }
       if (!in->permit || in->admission_preflight ||
           (!handed_over_pending_.load() && accepted != in->generation)) {
