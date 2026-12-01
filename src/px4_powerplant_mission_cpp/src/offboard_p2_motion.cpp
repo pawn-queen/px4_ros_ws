@@ -704,25 +704,38 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
           auto snapshot = std::make_shared<const PredictionSnapshot>(
               build_prediction_snapshot(*in.domain.map, certified.position_enu,
                                         pc, maps_.observation_revision));
-          auto probe = build_probe_plan(
-              in.domain, certified, {certified.position_enu, in.target},
-              in.target_yaw, in.limits, *snapshot, pc);
-          if (probe.plan &&
-              (probe.plan->route.back() - in.target).norm() <= 1e-6) {
-            prepared_leg_ = std::move(probe);
-            prepared_leg_state_ = certified;
-            prepared_leg_target_ = in.target;
-            prepared_leg_yaw_ = in.target_yaw;
-            prepared_leg_revision_ = maps_.observation_revision;
-            prepared_leg_built_ns_ = ns();
-            prepared_leg_prediction_ = snapshot;
-            prepared_leg_prediction_config_ = pc;
-            prepared_reason = "probe plan";
-          } else {
-            prepared_reason = "strict: " + prepared.reason +
-                              "; probe: " +
-                              (probe.plan ? "route shortened" : probe.reason);
+          // Short-horizon refinement: the full step's stop envelope can reach
+          // disconnected unknown space even when a shorter probe step is
+          // certifiable. Try the full target first, then half and quarter.
+          std::vector<Vec3> candidates{in.target};
+          const Vec3 delta = in.target - certified.position_enu;
+          if (delta.norm() > 2. * in.domain.map->resolution) {
+            candidates.push_back(certified.position_enu + .5 * delta);
+            candidates.push_back(certified.position_enu + .25 * delta);
           }
+          std::string probe_reason = "no candidate";
+          for (const auto &candidate : candidates) {
+            auto probe = build_probe_plan(
+                in.domain, certified, {certified.position_enu, candidate},
+                in.target_yaw, in.limits, *snapshot, pc);
+            if (probe.plan) {
+              prepared_leg_ = std::move(probe);
+              prepared_leg_state_ = certified;
+              prepared_leg_target_ = in.target;
+              prepared_leg_yaw_ = in.target_yaw;
+              prepared_leg_revision_ = maps_.observation_revision;
+              prepared_leg_built_ns_ = ns();
+              prepared_leg_prediction_ = snapshot;
+              prepared_leg_prediction_config_ = pc;
+              prepared_reason = "probe plan";
+              probe_reason.clear();
+              break;
+            }
+            probe_reason = probe.reason;
+          }
+          if (!prepared_leg_)
+            prepared_reason = "strict: " + prepared.reason +
+                              "; probe: " + probe_reason;
         } else {
           prepared_reason = prepared.plan ? "route shortened" : prepared.reason;
         }
