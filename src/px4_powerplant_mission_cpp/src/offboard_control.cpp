@@ -129,20 +129,6 @@ void OffboardMissionNode::reset_setpoint() {
   else
     slew_ = SlewState{};
 }
-void OffboardMissionNode::heartbeat() {
-  // Keep the descent/rescan on the position controller; the attitude offset
-  // is only meaningful once the new hold is reached and the sweep starts.
-  attitude_scan_active_ =
-      b("motion_attitude_scan_enabled") && position_ &&
-      (phase_ == Phase::Scan || phase_ == Phase::Explore) &&
-      !initial_scan_rescan_target_ && !initial_scan_descent_target_ &&
-      motion_stopped();
-  px4_msgs::msg::OffboardControlMode msg;
-  msg.position = !attitude_scan_active_;
-  msg.attitude = attitude_scan_active_;
-  msg.timestamp = ns() / 1000;
-  heartbeat_pub_->publish(msg);
-}
 void OffboardMissionNode::setpoint(const Vec3 &p, double heading) {
   if (attitude_scan_active_ && position_) {
     const auto control = attitude_control(

@@ -1461,11 +1461,20 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
                                        result->initial_departure->return_footprint);
     const bool budget_ok = !result->initial_departure ||
         remaining_flight() >= result->initial_departure->required_s;
-    if (coverage_ok && context && result->initial_departure && budget_ok &&
+    // Coverage is a mapping-progress metric, not a departure gate: a strictly
+    // certified short first leg (outbound + stop + retreat) is enough to leave
+    // the scan early. This is a deliberate relaxation of the old full-coverage
+    // gate; the strict three-proof admission is unchanged.
+    if (context && result->initial_departure && budget_ok &&
         outbound_evidence && return_evidence) {
       initial_scan_handoff_ = InitialScanHandoff{*result->initial_departure, result->source_start,
           hold.sample.yaw_rad, maps_.map_epoch, maps_.observation_revision, localization_epoch_,
           camera_revision_, hold.authorization_revision, std::move(result->frontier)};
+      if (rotating_) {
+        rotating_ = false;
+        hover_since_ = 0;
+        stop_motion("first exploration leg ready: settling");
+      }
       scan_wait_ = "waiting for exact first exploration leg preflight";
       return true;
     }
@@ -1527,8 +1536,10 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     if (!coverage_ok)
       return false;
   }
-  if (!coverage_ok && (initial_scan_probe_used_ || rotating_ || !hover_since_ ||
-                       age(hover_since_) < d("initial_scan_hover_s")))
+  // The first leg is checked at every stopped scan heading; full coverage is
+  // no longer a prerequisite (see the early-handoff comment above).
+  if (initial_scan_probe_used_ || rotating_ || !hover_since_ ||
+      age(hover_since_) < d("initial_scan_hover_s"))
     return false;
   const auto hold = motion_->report();
   if (!motion_stopped() || !hold.valid || !hold.stopped ||
@@ -1808,6 +1819,9 @@ bool OffboardMissionNode::begin_attitude_scan_sweep() {
   attitude_scan_index_ = 0;
   attitude_scan_segment_started_ = 0;
   attitude_scan_sweep_ = true;
+  // The actual PX4 publisher selects attitude mode from this flag; the old
+  // heartbeat() that set it had no caller.
+  attitude_scan_active_ = true;
   event("attitude_scan_sweep_started");
   return true;
 }
@@ -1839,6 +1853,7 @@ bool OffboardMissionNode::update_attitude_scan_sweep() {
   attitude_offset_ = {};
   attitude_scan_sweep_ = false;
   attitude_scan_done_ = true;
+  attitude_scan_active_ = false;
   event("attitude_scan_sweep_finished");
   explore_plan_stamp_ = 0;
   return true;

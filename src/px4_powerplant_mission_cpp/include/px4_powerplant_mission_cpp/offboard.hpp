@@ -536,7 +536,6 @@ private:
   bool avoidance_enabled();
   void safety(bool, const std::string &);
   void reset_setpoint();
-  void heartbeat();
   void setpoint(const Vec3 &, double);
   void engage();
   std::string preflight_reason() const;
