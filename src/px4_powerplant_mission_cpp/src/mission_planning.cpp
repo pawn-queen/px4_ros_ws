@@ -1447,16 +1447,26 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // Short strict first leg: a 0.5-2 m step inside the confirmed column /
   // observed free with a certified return. This is the Q19 fast path's
   // concrete leg; the handoff still re-proves it from the exact strict HOLD.
-  if (!initial_scan_handoff_ && !scan_action_active_ && motion_stopped() &&
-      position_ && age(short_leg_stamp_) >= 1000000000LL) {
+  // Prepare the short leg as soon as the executor holds a strict reference;
+  // the handoff still waits for the stopped state before dispatch, so this
+  // only removes the wait for the scan to settle first.
+  if (!initial_scan_handoff_ && !scan_action_active_ && position_ &&
+      age(short_leg_stamp_) >= 1000000000LL) {
     short_leg_stamp_ = steady_ns();
     const auto hold = motion_->report();
-    if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
+    if (hold.valid && hold.mode == MotionMode::Hold &&
         hold.certificate_kind == MotionCertificateKind::AirborneStrict) {
       const auto domain = motion_domain();
       const auto limits = motion_limits();
+      MotionState hold_state = motion_state();
+      hold_state.position_enu = hold.sample.position_enu;
+      hold_state.velocity_enu = hold.sample.velocity_enu;
+      hold_state.yaw_rad = hold.sample.yaw_rad;
+      hold_state.yaw_rate_radps = hold.sample.yaw_rate_radps;
+      const Vec3 hold_position = hold.sample.position_enu;
       auto candidates = first_leg_candidates(
-          *position_, planning_domain_map(), yaw_, 8, {.5, 1., 2.}, 1.);
+          hold_position, planning_domain_map(), hold.sample.yaw_rad, 8,
+          {.5, 1., 2.}, 1.);
       // Evaluate a bounded set and keep the leg with the shortest total
       // duration. Using the current yaw avoids a long in-place rotation that
       // otherwise dominates a 0.5 m hop (the 37 s budget seen in SITL).
@@ -1467,23 +1477,23 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
       for (const auto &candidate : candidates) {
         if (evaluated++ >= 8)
           break;
-        const Vec3 delta = candidate.goal - *position_;
+        const Vec3 delta = candidate.goal - hold_position;
         if (delta.head<2>().norm() < .2)
           continue;
         const double direction_yaw = std::atan2(delta.y(), delta.x());
-        if (std::abs(wrap_pi(direction_yaw - yaw_)) > .6)
+        if (std::abs(wrap_pi(direction_yaw - hold.sample.yaw_rad)) > .6)
           continue;
-        const Path out_path{*position_, candidate.goal};
-        auto outbound = build_motion_plan(domain, motion_state(), out_path, yaw_,
-                                          limits);
+        const Path out_path{hold_position, candidate.goal};
+        auto outbound = build_motion_plan(domain, hold_state, out_path,
+                                          hold.sample.yaw_rad, limits);
         if (!outbound.plan || outbound.plan->legs.empty())
           continue;
-        MotionState return_state = motion_state();
+        MotionState return_state = hold_state;
         return_state.position_enu = candidate.goal;
         return_state.velocity_enu.setZero();
-        const Path return_path{candidate.goal, *position_};
-        auto retreat = build_motion_plan(domain, return_state, return_path, yaw_,
-                                         limits);
+        const Path return_path{candidate.goal, hold_position};
+        auto retreat = build_motion_plan(domain, return_state, return_path,
+                                         hold.sample.yaw_rad, limits);
         if (!retreat.plan)
           continue;
         const auto outbox = union_safety_boxes(outbound.plan->safety_boxes);
@@ -1497,7 +1507,7 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         best_cost = cost;
         have_best = true;
         best_approach.goal = candidate.goal;
-        best_approach.yaw_rad = yaw_;
+        best_approach.yaw_rad = hold.sample.yaw_rad;
         best_approach.duration_scale = 1.;
         best_approach.outbound_footprint = outbox;
         best_approach.return_footprint = retbox;
@@ -1507,7 +1517,7 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
       }
       if (have_best) {
         initial_scan_handoff_ = InitialScanHandoff{
-            best_approach, *position_, yaw_, maps_.map_epoch,
+            best_approach, hold_position, hold.sample.yaw_rad, maps_.map_epoch,
             maps_.observation_revision, localization_epoch_, camera_revision_,
             hold.authorization_revision, std::nullopt};
         rotating_ = false;
@@ -1518,8 +1528,9 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         fields["required_s"] = number(best_approach.required_s, 6);
         fields["total_s"] = number(best_cost, 6);
         fields["yaw_error_rad"] = number(std::abs(wrap_pi(
-            std::atan2(best_approach.goal.y() - position_->y(),
-                       best_approach.goal.x() - position_->x()) - yaw_)), 6);
+            std::atan2(best_approach.goal.y() - hold_position.y(),
+                       best_approach.goal.x() - hold_position.x()) -
+            hold.sample.yaw_rad)), 6);
         event("initial_short_leg_selected", fields);
         return true;
       }
