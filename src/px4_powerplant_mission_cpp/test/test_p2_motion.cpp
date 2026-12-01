@@ -2,6 +2,7 @@
 #include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
 #include "px4_powerplant_mission_cpp/targeted_observation.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -2545,4 +2546,50 @@ TEST(P2MotionAdmission, ObservationRanksVisibleUnknownAndKeepsTheStationDeadline
   EXPECT_TRUE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
   stay.record_result(false);
   EXPECT_FALSE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
+}
+
+TEST(P2Motion, ProbePlanAdmitsConnectedPredictedCells) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  // The robust stop envelope of this short leg reaches ~1.3 m horizontally,
+  // so the observed free block must cover the whole swept footprint.
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  const auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+
+  // Strict admission rejects the unknown band above the free block.
+  const auto strict = build_motion_plan(domain, state, step, 0., limits);
+  EXPECT_FALSE(strict.plan);
+  EXPECT_EQ(strict.reason, "UNKNOWN_MOTION_ENVELOPE");
+
+  // The probe plan may admit the connected predicted-free band.
+  const auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot,
+                                      pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  EXPECT_TRUE(probe.plan->prediction_probe);
+  EXPECT_FALSE(probe.plan->safety_boxes.empty());
+
+  // Observed occupation inside the envelope always vetoes.
+  map->occupied.insert({0, 0, 11});
+  const auto vetoed = build_probe_plan(domain, state, step, 0., limits, snapshot,
+                                       pc);
+  EXPECT_FALSE(vetoed.plan);
+  EXPECT_EQ(vetoed.reason, "OCCUPIED_PROBE_ENVELOPE");
 }

@@ -1,4 +1,5 @@
 #include "px4_powerplant_mission_cpp/motion.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include <Eigen/Eigenvalues>
 
 namespace powerplant {
@@ -2053,6 +2054,61 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
         : "STRICT_HANDOFF_REQUIRES_SETTLED_HOLD";
     out.strict_promotion_ready=out.strict_promotion_reason.empty();
   }
+  return out;
+}
+
+MotionPlanResult build_probe_plan(
+    const MotionSafetyDomain &domain, const MotionState &state, const Path &path,
+    double goal_yaw, const MotionLimits &limits,
+    const PredictionSnapshot &snapshot, const PredictionConfig &config,
+    const Cancel &cancel, double input_age_s) {
+  MotionPlanResult out;
+  if (!domain.map || !domain.map_fresh) {
+    out.reason = "MOTION_MAP_STALE";
+    return out;
+  }
+  if (path.size() < 2 || !state.position_enu.allFinite() ||
+      !limits.robust_airborne_admission) {
+    out.reason = "INVALID_PROBE_ROUTE";
+    return out;
+  }
+  const Vec3 start = state.position_enu;
+  const auto leg = make_leg(start, path.back(), state.yaw_rad, goal_yaw, limits);
+  if (!std::isfinite(leg.duration_s) || leg.duration_s <= 0) {
+    out.reason = "INVALID_PROBE_LEG";
+    return out;
+  }
+  MotionPlan plan;
+  plan.policy_id = limits.policy_id;
+  plan.policy_revision = limits.policy_revision;
+  plan.reference_duration_scale = limits.reference_duration_scale;
+  plan.robust_airborne_admission = robust_airborne_admission(domain, limits);
+  plan.prediction_probe = true;
+  plan.route = {start, path.back()};
+  plan.goal_yaw_rad = wrap_pi(goal_yaw);
+  plan.epoch = domain.epoch;
+  plan.state_epoch = state.epoch;
+  plan.revision = domain.revision;
+  plan.certificate_kind = domain.certificate_kind;
+  plan.authorization_revision = domain.authorization_revision;
+  plan.authorization_session = domain.ground_support ? domain.ground_support->session : 0;
+  plan.survey_revision = domain.ground_support ? domain.ground_support->survey_revision : 0;
+  const size_t count = motion_intervals_per_leg + 1;
+  for (size_t i = 0; i < count; ++i) {
+    check_cancel(cancel);
+    const auto box = leg_interval_box(domain, leg, {}, i, state, limits, true,
+                                      input_age_s);
+    const auto probe = authorize_probe_box(*domain.map, snapshot, box, config,
+                                           limits.max_check_voxels);
+    if (!probe.authorized) {
+      out.reason = probe.reason;
+      return out;
+    }
+    plan.safety_boxes.push_back(box);
+  }
+  plan.legs.push_back(leg);
+  plan.duration_s = leg.duration_s;
+  out.plan = std::move(plan);
   return out;
 }
 

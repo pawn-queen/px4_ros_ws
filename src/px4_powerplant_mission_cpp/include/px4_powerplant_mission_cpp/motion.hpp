@@ -183,6 +183,10 @@ struct MotionPlan {
   MotionCertificateKind certificate_kind = MotionCertificateKind::AirborneStrict;
   uint64_t authorization_revision = 0, authorization_session = 0, survey_revision = 0;
   bool robust_airborne_admission = false;
+  // The plan admitted unknown cells through predicted-free evidence from a
+  // PredictionSnapshot. The executor must revalidate those cells with the
+  // probe authorizer against the current map.
+  bool prediction_probe = false;
 };
 
 struct MotionPlanBlockage {
