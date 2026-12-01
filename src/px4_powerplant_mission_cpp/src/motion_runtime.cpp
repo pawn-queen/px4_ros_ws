@@ -455,6 +455,15 @@ void MotionRuntime::run() {
   Vec3 observed_position_axes = Vec3::Zero(),
        observed_velocity_axes = Vec3::Zero();
   std::optional<PlanningBudget> observed_context;
+  // After an uncertainty latch the same plan must not be re-adopted; a plan
+  // proved with a larger anchor sigma (a real rebuild) clears the block.
+  bool latch_block_ = false;
+  double latch_sigma_ = 0;
+  uint64_t latch_generation_ = 0;
+  const auto latch_blocks = [&](double anchor_sigma, uint64_t generation) {
+    return latch_block_ && generation == latch_generation_ &&
+           anchor_sigma <= latch_sigma_ + 1e-9;
+  };
   std::shared_ptr<const MotionRuntimeInput> completed_preparation_context;
   bool prepared_for_admission = false;
   std::optional<MotionPlanBlockage> failed_blockage;
@@ -585,6 +594,7 @@ void MotionRuntime::run() {
         session = in->session;
         reset_serial = observed_reset;
         accepted = std::numeric_limits<uint64_t>::max();
+        latch_block_ = false;
         accepted_position_sigma = accepted_velocity_sigma = inf;
         accepted_position_axes.setConstant(inf);
         accepted_velocity_axes.setConstant(inf);
@@ -638,7 +648,10 @@ void MotionRuntime::run() {
           hold = report_;
         }
         if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold &&
-            hold.certificate_kind == MotionCertificateKind::AirborneStrict) {
+            hold.certificate_kind == MotionCertificateKind::AirborneStrict &&
+            !latch_blocks(in->prepared_state ? in->prepared_state->position_sigma_m
+                                             : in->state.position_sigma_m,
+                          in->generation)) {
           const MotionState &certified =
               in->prepared_state ? *in->prepared_state : in->state;
           std::string adopt_reason;
@@ -648,6 +661,7 @@ void MotionRuntime::run() {
                                         in->prediction.get(),
                                         &in->prediction_config)) {
             accepted = in->generation;
+            latch_block_ = false;
             retire_input(accepted_context);
             accepted_context = in;
             accepted_start = certified.position_enu;
@@ -758,6 +772,9 @@ void MotionRuntime::run() {
             " current_velocity_axes=" + axes_text(motion_velocity_axis_sigma_mps(checked_state)) +
             " prepared_velocity_axes=" + axes_text(accepted_velocity_axes));
         accepted = std::numeric_limits<uint64_t>::max();
+        latch_block_ = true;
+        latch_sigma_ = checked_state.position_sigma_m;
+        latch_generation_ = in->generation;
       }
       if (accepted_probe_plan_ && accepted_prediction_ && in->domain.map) {
         const auto contradiction = probe_plan_contradiction(
