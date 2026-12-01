@@ -669,8 +669,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
     const bool tracking_leg = motion_ &&
         motion_->report().mode == MotionMode::Tracking;
+    // The proved leg starts at the executor's hold sample. If that anchor has
+    // drifted (stop/hold transitions, yaw hold), rebuild once from the current
+    // hold instead of handing over a plan whose start no longer matches.
+    const bool anchor_matches = hold.valid &&
+        (hold.sample.position_enu - prepared_leg_state_->position_enu).norm() <= 1e-3 &&
+        std::abs(wrap_pi(hold.sample.yaw_rad - prepared_leg_state_->yaw_rad)) <= 1e-3;
     const bool cache_hit = matching_target &&
-        (tracking_leg || (prepared_leg_built_ns_ > 0 &&
+        (tracking_leg || (anchor_matches && prepared_leg_built_ns_ > 0 &&
                           ns() - prepared_leg_built_ns_ < 1000000000LL));
     if (!cache_hit) {
       prepared_leg_.reset();
