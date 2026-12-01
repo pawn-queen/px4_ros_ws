@@ -44,6 +44,8 @@ struct MotionTrackingGuardPolicy {
   double trigger_ratio = .60, recover_ratio = .35;
   // Settled position offset from the hold point accepted during recovery.
   double hold_tolerance_m = .15;
+  // Measured speed accepted as settled while the hold point is within band.
+  double settle_speed_mps = .15;
   double recovery_wait_s = 3, recovery_dwell_s = .3;
   uint32_t recovery_min_samples = 3;
 };

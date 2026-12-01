@@ -814,7 +814,9 @@ void MotionTrackingRecovery::update(
     // A settled vehicle inside the certified hold band has recovered even if
     // the normalized tracking ratio is higher: SITL position hold carries a
     // few centimetres of offset that must not fault the mission.
-    const bool recovered_sample = motion.stopped && state.healthy &&
+    const bool settled = motion.stopped ||
+        state.velocity_enu.norm() <= policy.settle_speed_mps;
+    const bool recovered_sample = settled && state.healthy &&
         std::isfinite(motion.tracking_risk_ratio) &&
         (motion.tracking_risk_ratio <= policy.recover_ratio ||
          motion.tracking_position_error_m <= policy.hold_tolerance_m);
