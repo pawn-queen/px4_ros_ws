@@ -139,6 +139,7 @@ bool OffboardMissionNode::update_px4_takeoff() {
       publish_status(motion_target_, motion_target_);
       return true;
     }
+    takeoff_hover_steady_ns_ = steady_ns();
     event("px4_takeoff_hover_reached");
     // The plan explicitly permits a new actual-state anchor after the ascent.
     // disable clears old work/authorization; publication remains single-owner.

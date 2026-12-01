@@ -1411,6 +1411,28 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // certificates see a coverage state equivalent to the C baseline.
   if (update_attitude_scan_sweep())
     return true;
+  // In-motion prediction: update the local prediction snapshot while the scan
+  // rotates and while it is stopped, without waiting for a strict HOLD. The
+  // first version only reports the local evidence; the failed-cell action
+  // selection consumes it in the next step.
+  if (position_ && age(scan_prediction_stamp_ns_) >= 1000000000LL) {
+    scan_prediction_stamp_ns_ = steady_ns();
+    const auto domain = motion_domain();
+    if (domain.map) {
+      PredictionConfig pc;
+      pc.window_m = 6.;
+      const auto snapshot = build_prediction_snapshot(
+          *domain.map, *position_, pc, maps_.observation_revision);
+      auto fields = object();
+      fields["map_revision"] = integer(maps_.observation_revision);
+      fields["observed_free"] = integer(int64_t(snapshot.observed_free));
+      fields["observed_occupied"] = integer(int64_t(snapshot.observed_occupied));
+      fields["predicted_cells"] = integer(int64_t(snapshot.cells.size()));
+      fields["coverage_fraction"] = number(scan_coverage_.fraction(), 6);
+      fields["rotating"] = rotating_;
+      event("scan_prediction", fields);
+    }
+  }
   if (coverage_ok && rotating_) {
     rotating_ = false;
     hover_since_ = 0;
@@ -1671,6 +1693,9 @@ bool OffboardMissionNode::handle_initial_scan_handoff() {
   fields["coverage_fraction"] = scan_coverage_.fraction();
   fields["accepted_observations"] = integer(scan_accepted_observations_);
   fields["known_grid_cells"] = integer(grid_known_);
+  if (takeoff_hover_steady_ns_)
+    fields["first_leg_ready_s"] =
+        number((steady_ns() - takeoff_hover_steady_ns_) * 1e-9, 6);
   event("initial_scan_complete", fields);
   auto accepted = std::move(*initial_scan_handoff_);
   enter_explore();
@@ -2108,6 +2133,9 @@ bool OffboardMissionNode::finish_airborne_leg(const MotionUpdate &report, const 
     fields["yaw_rad"] = number(report.sample.yaw_rad, 6);
     fields["stop_sample_ns"] = integer(report.admission_sample_stamp_ns);
     fields["reference_duration_scale"] = number(report.reference_duration_scale, 6);
+    if (takeoff_hover_steady_ns_)
+      fields["since_takeoff_hover_s"] =
+          number((steady_ns() - takeoff_hover_steady_ns_) * 1e-9, 6);
     event("motion_admission_leg_stopped", fields);
     admission_stay_ = {};
     last_admission_scan_pose_.reset();

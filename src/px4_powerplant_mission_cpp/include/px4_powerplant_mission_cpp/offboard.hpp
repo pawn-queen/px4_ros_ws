@@ -427,6 +427,10 @@ private:
   rclcpp::Publisher<px4_msgs::msg::VehicleAttitudeSetpoint>::SharedPtr
       attitude_setpoint_pub_;
   bool attitude_scan_active_ = false;
+  // Stage-1 timing/metrics: hover -> first-leg ready / stop, and the 1 Hz
+  // in-scan prediction update.
+  int64_t takeoff_hover_steady_ns_ = 0;
+  int64_t scan_prediction_stamp_ns_ = 0;
   AttitudeOffset attitude_offset_;
   std::vector<AttitudeOffset> attitude_scan_offsets_;
   size_t attitude_scan_index_ = 0;
