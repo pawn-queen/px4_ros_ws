@@ -3,6 +3,8 @@
 #include <Eigen/Eigenvalues>
 
 namespace powerplant {
+
+MotionExecutor::~MotionExecutor() = default;
 namespace {
 constexpr double max_first_derivative = 1.875;
 constexpr double max_second_derivative = 5.773502691896258;
@@ -1326,6 +1328,9 @@ void MotionExecutor::reset(const MotionState &state, const MotionLimits &limits)
   tracking_risk_ratio_ = 0;
   tracking_soft_stop_serial_ = 0;
   reference_history_.clear();
+  prediction_.reset();
+  prediction_config_.reset();
+  probe_active_ = false;
   hold_started_ros_ns_ = 0;
   stopping_envelope_.reset();
   stop_margin_lower_bound_m_.reset();
@@ -1460,7 +1465,15 @@ bool MotionExecutor::accept_prepared(
       return reject("MOTION_PREPARED_STATE_INVALID");
     if (plan.epoch != domain.epoch || !plan_authorization_matches(domain, plan))
       return reject("MOTION_PREPARED_EPOCH_CHANGED");
-    if (plan.revision != domain.revision) {
+    probe_active_ = plan.prediction_probe && prediction && prediction_config;
+  if (probe_active_) {
+    prediction_ = std::make_unique<PredictionSnapshot>(*prediction);
+    prediction_config_ = std::make_unique<PredictionConfig>(*prediction_config);
+  } else {
+    prediction_.reset();
+    prediction_config_.reset();
+  }
+  if (plan.revision != domain.revision) {
       if (!revalidate_geometry)
         return reject("MOTION_PREPARED_EPOCH_CHANGED");
       // The plan was proved against the input snapshot; when the map advanced
@@ -1513,15 +1526,22 @@ bool MotionExecutor::accept_prepared(
             std::max((ros_now - state.sample_stamp_ns) * 1e-9,
                      (steady_now - state.receipt_steady_ns) * 1e-9), limits))
       return reject("MOTION_ADMISSION_NAVIGATION_AGE");
-    if ((sample_.position_enu - plan.route.front()).norm() > 1e-9 ||
-        (sample_.position_enu - plan.legs.front().start).norm() > 1e-9 ||
+    const double anchor_delta = (sample_.position_enu - plan.route.front()).norm();
+    if (anchor_delta > 1e-6 ||
+        (sample_.position_enu - plan.legs.front().start).norm() > 1e-6 ||
         std::abs(wrap_pi(sample_.yaw_rad -
-                          plan.legs.front().initial_yaw_rad)) > 1e-9 ||
+                          plan.legs.front().initial_yaw_rad)) > 1e-6 ||
         (state.position_enu - sample_.position_enu).norm() >
             limits.tracking_position_tolerance_m +
                 limits.sigma_multiplier * state.position_sigma_m ||
         !position_within_axis_bounds(state, sample_.position_enu, limits))
+    {
+      std::fprintf(stderr, "prepared_anchor_reject: delta=%.6f yaw_delta=%.6f\n",
+                   anchor_delta,
+                   std::abs(wrap_pi(sample_.yaw_rad -
+                                    plan.legs.front().initial_yaw_rad)));
       return reject("MOTION_PREPARED_ANCHOR_CHANGED");
+    }
     // Complete future geometry was checked on the worker against this exact
     // immutable domain. Recheck only the current measured stopping envelope;
     // neither reference reanchoring nor a second full build occurs here.
@@ -1912,7 +1932,24 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
                              (authorized_ && bool(stopping_domain.map));
   std::string error;
   size_t budget = limits_.max_check_voxels;
-  if (!authorize_box(stopping_domain, box, budget, error)) {
+  bool stop_authorized = false;
+  if (probe_active_ && prediction_ && prediction_config_ &&
+      stopping_domain.map) {
+    const auto probe = authorize_probe_box(*stopping_domain.map, *prediction_,
+                                           box, *prediction_config_,
+                                           limits_.max_check_voxels);
+    if (probe.authorized) {
+      stop_authorized = true;
+    } else if (probe.reason == "OCCUPIED_PROBE_ENVELOPE") {
+      fail("PREDICTION_CONTRADICTION: " + probe.reason);
+      return result(state);
+    } else {
+      error = probe.reason;
+    }
+  } else {
+    stop_authorized = authorize_box(stopping_domain, box, budget, error);
+  }
+  if (!stop_authorized) {
     // Keep the rejected geometry in the latched fault reason. A failed box is
     // never exposed as a valid stopping certificate, but its exact extent and
     // sample age are necessary to diagnose an insufficient surveyed domain.

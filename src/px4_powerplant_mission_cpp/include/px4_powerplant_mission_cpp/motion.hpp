@@ -343,6 +343,7 @@ inline MotionPlanResult build_motion_plan_nominal(
 // conversion. No solver, filesystem or ROS dependency is used here.
 class MotionExecutor {
 public:
+  ~MotionExecutor();
   void reset(const MotionState &, const MotionLimits & = {});
   bool accept(const MotionPlan &, const MotionState &,
               const MotionSafetyDomain &, const MotionLimits &,
@@ -422,6 +423,11 @@ private:
   };
   std::deque<ReferencePhase> reference_history_;
   int64_t hold_started_ros_ns_ = 0;
+  // Probe evidence for the active plan; the stopping envelope is authorized
+  // with predicted-free evidence while it is set.
+  std::unique_ptr<PredictionSnapshot> prediction_;
+  std::unique_ptr<PredictionConfig> prediction_config_;
+  bool probe_active_ = false;
   void begin_reference_phase(MotionMode, int64_t ros_ns,
                              const MotionSample &,
                              std::shared_ptr<const MotionPlan> = {});
