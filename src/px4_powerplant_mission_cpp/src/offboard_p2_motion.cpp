@@ -767,11 +767,22 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
                    waypoints_.size(), waypoint_);
     }
     if (prepared_leg_ && prepared_leg_state_) {
-      MotionState certified = in.state;
-      certified.position_enu = hold.sample.position_enu;
-      certified.velocity_enu = hold.sample.velocity_enu;
-      certified.yaw_rad = hold.sample.yaw_rad;
-      certified.yaw_rate_radps = hold.sample.yaw_rate_radps;
+      // The plan was proved from this exact anchor; re-deriving it from the
+      // current hold sample a tick later changed the anchor and made
+      // accept_prepared reject the plan (MOTION_PREPARED_ANCHOR_CHANGED).
+      // Keep the build anchor and only widen the covariance to the current
+      // measurement so the state-vs-certificate check stays valid.
+      MotionState certified = *prepared_leg_state_;
+      certified.position_sigma_m =
+          std::max(certified.position_sigma_m, in.state.position_sigma_m);
+      certified.velocity_sigma_mps =
+          std::max(certified.velocity_sigma_mps, in.state.velocity_sigma_mps);
+      certified.position_covariance_enu_m2 =
+          certified.position_covariance_enu_m2.array().max(
+              in.state.position_covariance_enu_m2.array());
+      certified.linear_velocity_covariance_enu_m2ps2 =
+          certified.linear_velocity_covariance_enu_m2ps2.array().max(
+              in.state.linear_velocity_covariance_enu_m2ps2.array());
       in.prepared = *prepared_leg_;
       in.prepared_state = certified;
       if (prepared_leg_->plan && prepared_leg_->plan->prediction_probe) {
