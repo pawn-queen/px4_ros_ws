@@ -1,4 +1,5 @@
 #include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
+#include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include <gtest/gtest.h>
 
 using namespace powerplant;
@@ -259,4 +260,38 @@ TEST(PredictionProbe, ConfirmedColumnAuthorizesProbeCells) {
   const auto vetoed = authorize_probe_box(probe_domain(map, column), snapshot, box, c);
   EXPECT_FALSE(vetoed.authorized);
   EXPECT_EQ(vetoed.reason, "OCCUPIED_PROBE_ENVELOPE");
+}
+
+TEST(FirstLegCandidate, PrefersFrontierDirectionsWithClearance) {
+  auto map = grid_map();
+  for (int x = -2; x <= 0; ++x)
+    for (int y = -2; y <= 2; ++y)
+      for (int z = 6; z <= 10; ++z)
+        map->free.insert({x, y, z});
+  const auto candidates = first_leg_candidates(Vec3(0, 0, 2), *map, 0., 8, {.5, 1., 2.}, 1.);
+  ASSERT_FALSE(candidates.empty());
+  EXPECT_GT(candidates.front().frontier_cells, 0);
+  EXPECT_GE(candidates.front().score, candidates.back().score);
+  // The forward direction (+x) looks into the unknown; it should outrank a
+  // direction that stays inside the observed free block.
+  EXPECT_GT(candidates.front().goal.x(), 0.);
+}
+
+TEST(FirstLegCandidate, ObservedWallReducesTheMargin) {
+  auto map = grid_map();
+  for (int x = -2; x <= 2; ++x)
+    for (int y = -2; y <= 2; ++y)
+      for (int z = 6; z <= 10; ++z)
+        map->free.insert({x, y, z});
+  map->occupied.insert({4, 0, 8});
+  const auto candidates = first_leg_candidates(Vec3(0, 0, 2), *map, 0., 4, {1.5}, 1.5);
+  ASSERT_FALSE(candidates.empty());
+  double toward_wall = -1, away = -1;
+  for (const auto &c : candidates) {
+    if (c.goal.x() > 1.) toward_wall = c.margin_m;
+    if (c.goal.x() < -1.) away = c.margin_m;
+  }
+  ASSERT_GE(toward_wall, 0.);
+  ASSERT_GE(away, 0.);
+  EXPECT_LT(toward_wall, away);
 }
