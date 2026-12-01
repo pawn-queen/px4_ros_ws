@@ -27,6 +27,9 @@ struct MotionRuntimeInput {
   bool enabled = false, permit = false;
   bool request_strict_promotion = false;
   uint64_t generation = 0;
+  // Stable id of the current strict HOLD reference; a plan proved under the
+  // same reference must not be taken over twice.
+  uint64_t reference_serial = 0;
   uint64_t session = 0;
   double settle_dwell_s = .3;
   double minimum_short_leg_m = 0.;

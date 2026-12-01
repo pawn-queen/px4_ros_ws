@@ -458,6 +458,13 @@ void MotionRuntime::run() {
   // After an uncertainty latch the same plan must not be re-adopted; a plan
   // proved with a larger anchor sigma (a real rebuild) clears the block.
   bool latch_block_ = false;
+  // Duplicate-takeover guard: the same plan proved under the same hold
+  // reference must not be adopted again after a latch/route reset.
+  bool have_last_prepared_ = false;
+  uint64_t last_prepared_serial_ = 0;
+  Vec3 last_prepared_goal_ = Vec3::Zero();
+  double last_prepared_duration_ = -1;
+  bool last_prepared_probe_ = false;
   double latch_sigma_ = 0;
   uint64_t latch_generation_ = 0;
   const auto latch_blocks = [&](double anchor_sigma, uint64_t generation) {
@@ -595,6 +602,7 @@ void MotionRuntime::run() {
         reset_serial = observed_reset;
         accepted = std::numeric_limits<uint64_t>::max();
         latch_block_ = false;
+        have_last_prepared_ = false;
         accepted_position_sigma = accepted_velocity_sigma = inf;
         accepted_position_axes.setConstant(inf);
         accepted_velocity_axes.setConstant(inf);
@@ -651,7 +659,14 @@ void MotionRuntime::run() {
             hold.certificate_kind == MotionCertificateKind::AirborneStrict &&
             !latch_blocks(in->prepared_state ? in->prepared_state->position_sigma_m
                                              : in->state.position_sigma_m,
-                          in->generation)) {
+                          in->generation) &&
+            !(have_last_prepared_ &&
+              in->reference_serial == last_prepared_serial_ &&
+              in->prepared->plan->prediction_probe == last_prepared_probe_ &&
+              std::abs(in->prepared->plan->duration_s -
+                       last_prepared_duration_) <= 1e-9 &&
+              (in->prepared->plan->route.back() - last_prepared_goal_).norm() <=
+                  1e-9)) {
           const MotionState &certified =
               in->prepared_state ? *in->prepared_state : in->state;
           std::string adopt_reason;
@@ -662,6 +677,11 @@ void MotionRuntime::run() {
                                         &in->prediction_config)) {
             accepted = in->generation;
             latch_block_ = false;
+            have_last_prepared_ = true;
+            last_prepared_serial_ = in->reference_serial;
+            last_prepared_goal_ = in->prepared->plan->route.back();
+            last_prepared_duration_ = in->prepared->plan->duration_s;
+            last_prepared_probe_ = in->prepared->plan->prediction_probe;
             retire_input(accepted_context);
             accepted_context = in;
             accepted_start = certified.position_enu;

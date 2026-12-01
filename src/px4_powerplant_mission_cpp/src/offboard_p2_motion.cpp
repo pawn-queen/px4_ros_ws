@@ -623,6 +623,24 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   }
   MotionRuntimeInput in;
   in.state = motion_state();
+  // A new strict HOLD reference gets a new serial; the same reference keeps
+  // its serial so the runtime can refuse a second takeover of one plan.
+  if (motion_) {
+    const auto report = motion_->report();
+    if (report.valid && report.mode == MotionMode::Hold && report.stopped) {
+      if (!last_hold_valid_ ||
+          (report.sample.position_enu - last_hold_position_).norm() > 1e-3 ||
+          std::abs(wrap_pi(report.sample.yaw_rad - last_hold_yaw_)) > 1e-3) {
+        ++hover_reference_serial_;
+        last_hold_position_ = report.sample.position_enu;
+        last_hold_yaw_ = report.sample.yaw_rad;
+      }
+      last_hold_valid_ = true;
+    } else {
+      last_hold_valid_ = false;
+    }
+  }
+  in.reference_serial = hover_reference_serial_;
   in.domain = motion_domain();
   in.limits = motion_limits();
   in.limits.robust_airborne_admission = airborne_admission_enabled() || targeted_scan;
