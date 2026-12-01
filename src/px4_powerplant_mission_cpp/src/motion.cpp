@@ -206,14 +206,7 @@ bool column_contains_shape(const ConfirmedColumn &column,
 
 bool rounded_intersects_cell(const MotionSafetyBox &box, const Vec3 &lo,
                              const Vec3 &hi, double epsilon) {
-  if (!box.rounded) return true;
-  double squared = 0.;
-  for (int axis = 0; axis < 2; ++axis) {
-    const double gap = std::max({0., lo[axis]-box.reference_maximum[axis],
-                                     box.reference_minimum[axis]-hi[axis]});
-    squared += gap*gap;
-  }
-  return squared <= std::pow(box.horizontal_radius_m+epsilon, 2);
+  return motion_box_intersects_cell(box, lo, hi, epsilon);
 }
 
 bool plan_authorization_matches(const MotionSafetyDomain &domain,
@@ -1484,8 +1477,8 @@ bool MotionExecutor::accept_prepared(
             domain.map) {
           // Probe plans admitted unknown cells through predicted-free
           // evidence; re-check them with the same probe authorizer.
-          const auto probe = authorize_probe_box(*domain.map, *prediction,
-                                                 future, *prediction_config,
+          const auto probe = authorize_probe_box(domain, *prediction, future,
+                                                 *prediction_config,
                                                  limits.max_check_voxels);
           if (!probe.authorized)
             return reject(probe.reason.empty() ? "MOTION_PREPARED_GEOMETRY_CHANGED"
@@ -1939,8 +1932,8 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   bool stop_authorized = false;
   if (probe_active_ && prediction_ && prediction_config_ &&
       stopping_domain.map) {
-    const auto probe = authorize_probe_box(*stopping_domain.map, *prediction_,
-                                           box, *prediction_config_,
+    const auto probe = authorize_probe_box(stopping_domain, *prediction_, box,
+                                           *prediction_config_,
                                            limits_.max_check_voxels);
     if (probe.authorized) {
       stop_authorized = true;
@@ -2177,7 +2170,7 @@ MotionPlanResult build_probe_plan(
     check_cancel(cancel);
     const auto box = leg_interval_box(domain, leg, {}, i, state, limits, true,
                                       input_age_s);
-    const auto probe = authorize_probe_box(*domain.map, snapshot, box, config,
+    const auto probe = authorize_probe_box(domain, snapshot, box, config,
                                            limits.max_check_voxels);
     if (!probe.authorized) {
       out.reason = probe.reason;

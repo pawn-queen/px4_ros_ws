@@ -11,6 +11,20 @@ std::shared_ptr<PlanningMap> grid_map() {
   return map;
 }
 
+MotionSafetyDomain probe_domain(
+    const std::shared_ptr<PlanningMap> &map,
+    std::optional<ConfirmedColumn> column = std::nullopt) {
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  if (column)
+    domain.column = *column;
+  return domain;
+}
+
 PredictionSnapshot snapshot_around(const PlanningMap &map, const Vec3 &station,
                                    double window = 4.) {
   PredictionConfig c;
@@ -78,7 +92,7 @@ TEST(PredictionProbe, ObservedFreeEnvelopeIsAuthorized) {
   const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
   PredictionConfig c;
   const MotionSafetyBox box{Vec3(.01, .01, 2.01), Vec3(.24, .24, 2.24)};
-  const auto result = authorize_probe_box(*map, snapshot, box, c);
+  const auto result = authorize_probe_box(probe_domain(map), snapshot, box, c);
   ASSERT_TRUE(result.authorized) << result.reason;
   EXPECT_EQ(result.predicted_cells, 0u);
   EXPECT_GT(result.observed_free_cells, 0u);
@@ -93,7 +107,7 @@ TEST(PredictionProbe, ConnectedPredictedCellIsAuthorized) {
   const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
   PredictionConfig c;
   const MotionSafetyBox box{Vec3(.01, .01, 2.76), Vec3(.24, .24, 2.99)};
-  const auto result = authorize_probe_box(*map, snapshot, box, c);
+  const auto result = authorize_probe_box(probe_domain(map), snapshot, box, c);
   ASSERT_TRUE(result.authorized) << result.reason;
   EXPECT_EQ(result.predicted_cells, 1u);
 }
@@ -105,7 +119,7 @@ TEST(PredictionProbe, OccupiedCellVetoes) {
   const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
   PredictionConfig c;
   const MotionSafetyBox box{Vec3(.26, .01, 2.26), Vec3(.49, .24, 2.49)};
-  const auto result = authorize_probe_box(*map, snapshot, box, c);
+  const auto result = authorize_probe_box(probe_domain(map), snapshot, box, c);
   EXPECT_FALSE(result.authorized);
   EXPECT_EQ(result.reason, "OCCUPIED_PROBE_ENVELOPE");
 }
@@ -121,14 +135,14 @@ TEST(PredictionProbe, WallShadowOrUnpredictedCellIsRejected) {
   const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2), 6.);
   PredictionConfig c;
   const MotionSafetyBox shadow{Vec3(.51, .01, 2.26), Vec3(.74, .24, 2.49)};
-  const auto shadow_result = authorize_probe_box(*map, snapshot, shadow, c);
+  const auto shadow_result = authorize_probe_box(probe_domain(map), snapshot, shadow, c);
   EXPECT_FALSE(shadow_result.authorized);
   EXPECT_TRUE(shadow_result.reason == "DISCONNECTED_PROBE_ENVELOPE" ||
               shadow_result.reason == "PREDICTED_OBSTACLE_PROBE_ENVELOPE")
       << shadow_result.reason;
   // Outside the snapshot window and not observed: never assumed free.
   const MotionSafetyBox far{Vec3(5.01, 5.01, 5.01), Vec3(5.24, 5.24, 5.24)};
-  const auto far_result = authorize_probe_box(*map, snapshot, far, c);
+  const auto far_result = authorize_probe_box(probe_domain(map), snapshot, far, c);
   EXPECT_FALSE(far_result.authorized);
   EXPECT_TRUE(far_result.reason == "UNPREDICTED_PROBE_ENVELOPE" ||
               far_result.reason == "DISCONNECTED_PROBE_ENVELOPE" ||
@@ -191,7 +205,7 @@ TEST(PredictionProbe, SyntheticLayoutsHaveNoFalseFreeEnvelope) {
     const auto snapshot = build_prediction_snapshot(*scene.map, Vec3(0, 0, 2), c, 1);
     size_t authorized_cells = 0, false_free = 0;
     for (const auto &box : boxes) {
-      const auto result = authorize_probe_box(*scene.map, snapshot, box, c);
+      const auto result = authorize_probe_box(probe_domain(scene.map), snapshot, box, c);
       if (!result.authorized)
         continue;
       const double r = scene.map->resolution;
@@ -213,4 +227,36 @@ TEST(PredictionProbe, SyntheticLayoutsHaveNoFalseFreeEnvelope) {
   check(wall, {MotionSafetyBox{Vec3(.5, -.5, .5), Vec3(1.5, .5, 1.5)}});
   const Scene pipe = pipe_scene();
   check(pipe, {MotionSafetyBox{Vec3(.25, -1., .5), Vec3(1.0, 1., 1.5)}});
+}
+
+TEST(PredictionProbe, RoundedEnvelopeIgnoresCornerCells) {
+  MotionSafetyBox box;
+  box.rounded = true;
+  box.reference_minimum = Vec3(0., 0., 0.);
+  box.reference_maximum = Vec3(1., 1., 1.);
+  box.horizontal_radius_m = .1;
+  box.minimum = Vec3(-.1, -.1, 0.);
+  box.maximum = Vec3(1.1, 1.1, 1.);
+  const double eps = 1e-9;
+  EXPECT_TRUE(motion_box_intersects_cell(box, Vec3(.5, .5, .5), Vec3(.6, .6, .6), eps));
+  EXPECT_FALSE(motion_box_intersects_cell(box, Vec3(-.15, -.15, .5), Vec3(-.1, -.1, .6), eps));
+}
+
+TEST(PredictionProbe, ConfirmedColumnAuthorizesProbeCells) {
+  auto map = grid_map();
+  ConfirmedColumn column;
+  column.center_enu = Vec3(.5, .5, .5);
+  column.radius_m = 1.0;
+  column.z_min_m = 0.;
+  column.z_max_m = 1.;
+  column.confirmed = true;
+  PredictionConfig c;
+  MotionSafetyBox box{Vec3(.1, .1, .1), Vec3(.9, .9, .9)};
+  const auto snapshot = build_prediction_snapshot(*map, Vec3(.5, .5, .5), c, 1);
+  const auto authorized = authorize_probe_box(probe_domain(map, column), snapshot, box, c);
+  EXPECT_TRUE(authorized.authorized) << authorized.reason;
+  map->occupied.insert({2, 2, 2});
+  const auto vetoed = authorize_probe_box(probe_domain(map, column), snapshot, box, c);
+  EXPECT_FALSE(vetoed.authorized);
+  EXPECT_EQ(vetoed.reason, "OCCUPIED_PROBE_ENVELOPE");
 }

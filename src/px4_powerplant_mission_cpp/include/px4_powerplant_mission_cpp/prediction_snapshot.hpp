@@ -240,16 +240,21 @@ struct ProbeAuthorization {
 };
 
 inline ProbeAuthorization authorize_probe_box(
-    const PlanningMap &map, const PredictionSnapshot &snapshot,
+    const MotionSafetyDomain &domain, const PredictionSnapshot &snapshot,
     const MotionSafetyBox &box, const PredictionConfig &c,
     size_t max_cells = 20000) {
   ProbeAuthorization out;
+  if (!domain.map) {
+    out.reason = "INVALID_PROBE_MAP";
+    return out;
+  }
   if (!box.minimum.allFinite() || !box.maximum.allFinite() ||
       (box.minimum.array() > box.maximum.array()).any()) {
     out.reason = "INVALID_PROBE_ENVELOPE";
     return out;
   }
-  const double resolution = map.resolution > 0 ? map.resolution : snapshot.resolution;
+  const double resolution = domain.map->resolution > 0 ? domain.map->resolution
+                                                       : snapshot.resolution;
   if (!std::isfinite(resolution) || resolution <= 0) {
     out.reason = "INVALID_PROBE_RESOLUTION";
     return out;
@@ -275,13 +280,24 @@ inline ProbeAuthorization authorize_probe_box(
         if ((cell_min.array() > box.maximum.array() + epsilon).any() ||
             (cell_max.array() < box.minimum.array() - epsilon).any())
           continue;
+        // Same rounded-envelope geometry as the strict authorizer: a cell in
+        // the AABB corner but outside the body envelope cannot be hit.
+        if (!motion_box_intersects_cell(box, cell_min, cell_max, epsilon))
+          continue;
         ++out.checked_cells;
-        if (map.occupied.count(k)) {
+        if (domain.map->occupied.count(k)) {
           out.reason = "OCCUPIED_PROBE_ENVELOPE";
           out.failed_key = k;
           return out;
         }
-        if (map.free.count(k)) {
+        if (domain.column && column_contains_cell(*domain.column, cell_min,
+                                                  cell_max)) {
+          // The confirmed takeoff column carries the same clearance evidence
+          // for the probe path as it does for the strict path.
+          ++out.observed_free_cells;
+          continue;
+        }
+        if (domain.map->free.count(k)) {
           ++out.observed_free_cells;
           continue;
         }

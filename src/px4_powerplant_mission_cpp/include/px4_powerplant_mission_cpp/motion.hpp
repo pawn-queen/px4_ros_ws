@@ -139,6 +139,36 @@ struct MotionSafetyBox {
 // alignment may only discard the envelope above the surveyed column top when
 // the whole envelope also remains above the surveyed column footprint; outside
 // that footprint the discarded band could contain unknown cells.
+// Shared geometry used by both the strict and the probe authorizers.
+inline bool motion_box_intersects_cell(const MotionSafetyBox &box,
+                                       const Vec3 &lo, const Vec3 &hi,
+                                       double epsilon) {
+  if (!box.rounded)
+    return true;
+  double squared = 0.;
+  for (int axis = 0; axis < 2; ++axis) {
+    const double gap = std::max({0., lo[axis] - box.reference_maximum[axis],
+                                 box.reference_minimum[axis] - hi[axis]});
+    squared += gap * gap;
+  }
+  return squared <= std::pow(box.horizontal_radius_m + epsilon, 2);
+}
+
+inline bool column_contains_cell(const ConfirmedColumn &column,
+                                 const Vec3 &minimum, const Vec3 &maximum) {
+  if (!column.confirmed || !column.center_enu.allFinite() ||
+      !std::isfinite(column.radius_m) || column.radius_m <= 0 ||
+      !std::isfinite(column.z_min_m) || !std::isfinite(column.z_max_m) ||
+      column.z_min_m >= column.z_max_m || minimum.z() < column.z_min_m ||
+      maximum.z() > column.z_max_m)
+    return false;
+  const double x = std::max(std::abs(minimum.x() - column.center_enu.x()),
+                            std::abs(maximum.x() - column.center_enu.x()));
+  const double y = std::max(std::abs(minimum.y() - column.center_enu.y()),
+                            std::abs(maximum.y() - column.center_enu.y()));
+  return x * x + y * y <= column.radius_m * column.radius_m + 1e-12;
+}
+
 inline bool column_horizontally_contains(const ConfirmedColumn &column,
                                          const MotionSafetyBox &box) {
   if (!column.confirmed || !column.center_enu.allFinite() ||
