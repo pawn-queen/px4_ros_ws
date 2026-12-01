@@ -37,9 +37,26 @@
 - 合成场景：连续墙、竖直管道；授权包络内的真值 occupied 计数为 0，满足“合成布局无假 free”的断言；
 - 真实厂区布局 / 回放假 free 尚未完成，ADR 要求的 SITL ≤1%（样本 ≥10,000）与真机 0% 还没有数据。
 
+## 隐藏障碍注入
+
+`validation/sitl/inject_obstacle.py` 在运行中的 Gazebo 世界里注入一个临时静态方块：
+
+```bash
+python3 validation/sitl/inject_obstacle.py --world powerplant \
+    --pose 0.2 0.9 4.6 --size 0.5 0.5 0.8 --delay-s 240 --duration-s 120
+```
+
+运行流程：
+
+1. 用探针实验配置启动 SITL（`prediction_probe_enabled=true`、阈值 0.2）；
+2. 进入 EXPLORE 后，在**已采纳探步包络的预测空间内**注入方块；
+3. 期望：传感器首次观测该方块 → 运行时 `PREDICTION_CONTRADICTION` → 刹车、本站点严格、定向观测恢复；
+4. 验收证据：`prediction_contradiction` 事件、`PREDICTION_CONTRADICTION` 停止原因、随后的严格计划。
+
+注意：注入过早会被严格计划本身避开；注入点应选当前探步方向上的预测 free 区域。
+
 ## 未完成项
 
-- 隐藏障碍 SITL：验证“观测到障碍 → 立即刹车 → 本站点严格 → 定向观测恢复”；
 - 探步计划每拍重复采纳的根因与修复；
 - 真实厂区回放假 free 校准（独立布局、≥10,000 样本）；
 - 返航段准入（`no certified return`）与探步/严格候选的统一处理。
