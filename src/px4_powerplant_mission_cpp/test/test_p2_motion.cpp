@@ -3,6 +3,7 @@
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
 #include "px4_powerplant_mission_cpp/targeted_observation.hpp"
 #include "px4_powerplant_mission_cpp/prediction_probe.hpp"
+#include "px4_powerplant_mission_cpp/scan_action.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -2764,4 +2765,29 @@ TEST(P2PredictionProbe, RuntimeStopsOnObservedOccupationOfPredictedCell) {
   }
   EXPECT_TRUE(contradiction);
   runtime.disable();
+}
+
+TEST(P2ScanAction, ChoosesAboveCellWithinTheAttitudeEnvelope) {
+  const Vec3 position(0., 0., 2.);
+  const std::vector<Vec3> cells{Vec3(0.5, 0., 3.0)};
+  const auto action = choose_scan_action(position, 0., cells, 1.2, .5);
+  ASSERT_TRUE(action.valid);
+  EXPECT_NEAR(action.yaw_rad, 0., 1e-9);
+  EXPECT_GT(action.pitch_rad, .5);
+  EXPECT_LT(action.pitch_rad, 1.2);
+}
+
+TEST(P2ScanAction, RejectsCellsOutsideTheYawOrTiltEnvelope) {
+  const Vec3 position(0., 0., 2.);
+  EXPECT_FALSE(choose_scan_action(position, 0., {Vec3(-1., 0., 2.2)}, 1.0, .5).valid);
+  EXPECT_FALSE(choose_scan_action(position, 0., {Vec3(0.1, 0., 3.5)}, .5, 1.0).valid);
+}
+
+TEST(P2ScanAction, PrefersVerticalBlindSpotsNearTheHeading) {
+  const Vec3 position(0., 0., 2.);
+  const std::vector<Vec3> cells{Vec3(1., .6, 2.1), Vec3(.8, .1, 2.5)};
+  const auto action = choose_scan_action(position, 0., cells, 1.0, .8);
+  ASSERT_TRUE(action.valid);
+  EXPECT_GT(action.pitch_rad, .5);
+  EXPECT_NEAR(action.cell.x(), .8, 1e-9);
 }

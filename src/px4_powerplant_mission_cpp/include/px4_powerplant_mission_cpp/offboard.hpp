@@ -360,6 +360,7 @@ private:
   void note_airborne_blockage();
   bool begin_initial_scan_descent();
   bool begin_attitude_scan_sweep();
+  bool begin_scan_action(PlanResult &);
   bool update_attitude_scan_sweep();
   bool begin_airborne_observation(PlanResult &);
   bool begin_airborne_approach(const PlanResult &);
@@ -431,6 +432,9 @@ private:
   // in-scan prediction update.
   int64_t takeoff_hover_steady_ns_ = 0;
   int64_t scan_prediction_stamp_ns_ = 0;
+  bool scan_action_active_ = false;
+  int64_t scan_action_started_ = 0;
+  Vec3 scan_action_cell_ = Vec3::Zero();
   AttitudeOffset attitude_offset_;
   std::vector<AttitudeOffset> attitude_scan_offsets_;
   size_t attitude_scan_index_ = 0;

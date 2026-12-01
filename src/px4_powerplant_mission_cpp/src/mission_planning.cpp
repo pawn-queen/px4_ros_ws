@@ -2,6 +2,7 @@
 #include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/mission_motion_proof.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include "px4_powerplant_mission_cpp/scan_action.hpp"
 #include <utility>
 namespace powerplant {
 TaskRoi OffboardMissionNode::task_roi() const {
@@ -1411,6 +1412,18 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // certificates see a coverage state equivalent to the C baseline.
   if (update_attitude_scan_sweep())
     return true;
+  if (scan_action_active_) {
+    if (age(scan_action_started_) < d("motion_attitude_scan_dwell_s"))
+      return true;
+    scan_action_active_ = false;
+    attitude_offset_ = {};
+    attitude_scan_active_ = false;
+    explore_plan_stamp_ = 0;
+    auto fields = object();
+    fields["cell_enu_m"] = vector_json(scan_action_cell_, 6);
+    event("scan_action_finished", fields);
+    return true;
+  }
   // In-motion prediction: update the local prediction snapshot while the scan
   // rotates and while it is stopped, without waiting for a strict HOLD. The
   // first version only reports the local evidence; the failed-cell action
@@ -1550,6 +1563,8 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
     event("initial_scan_intent_checked", fields);
     if (coverage_ok && begin_initial_scan_descent())
+      return true;
+    if (context && begin_scan_action(*result))
       return true;
     if (context && begin_airborne_observation(*result))
       return true;
@@ -1813,6 +1828,42 @@ bool OffboardMissionNode::begin_initial_scan_descent() {
   update_motion_input(lower, hold.sample.yaw_rad, true, "certified initial-scan descent");
   initial_scan_descent_target_ = lower;
   scan_wait_ = "certified initial-scan descent";
+  return true;
+}
+
+bool OffboardMissionNode::begin_scan_action(PlanResult &result) {
+  if (scan_action_active_ || !position_ || !motion_ || !result.observation)
+    return false;
+  const auto hold = motion_->report();
+  if (!hold.valid || !hold.stopped || hold.mode != MotionMode::Hold ||
+      hold.certificate_kind != MotionCertificateKind::AirborneStrict ||
+      !map_fresh())
+    return false;
+  std::vector<Vec3> cells;
+  cells.reserve(std::min<size_t>(result.observation->missing.size(), 64));
+  for (const auto &key : result.observation->missing) {
+    if (cells.size() >= 64)
+      break;
+    cells.push_back(center(key, maps_.map.resolution));
+  }
+  const double max_tilt = d("motion_attitude_scan_max_deg") * pi / 180.;
+  const auto action = choose_scan_action(*position_, yaw_, cells, max_tilt, .6);
+  if (!action.valid)
+    return false;
+  attitude_offset_ = {};
+  attitude_offset_.roll_rad = action.roll_rad;
+  attitude_offset_.pitch_rad = action.pitch_rad;
+  attitude_scan_active_ = true;
+  scan_action_active_ = true;
+  scan_action_started_ = ns();
+  scan_action_cell_ = action.cell;
+  auto fields = object();
+  fields["cell_enu_m"] = vector_json(action.cell, 6);
+  fields["pitch_rad"] = number(action.pitch_rad, 6);
+  fields["roll_rad"] = number(action.roll_rad, 6);
+  fields["yaw_error_rad"] = number(std::abs(wrap_pi(action.yaw_rad - yaw_)), 6);
+  fields["missing_cells"] = integer(int64_t(cells.size()));
+  event("scan_action_started", fields);
   return true;
 }
 
