@@ -5,6 +5,7 @@
 #include "px4_powerplant_mission_cpp/scan_action.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
+#include "px4_powerplant_mission_cpp/switch_point.hpp"
 #include <utility>
 namespace powerplant {
 TaskRoi OffboardMissionNode::task_roi() const {
@@ -924,6 +925,69 @@ void OffboardMissionNode::prepare_explore() {
     explore_failure_ = PlanningFailure::ReturnReserveLow;
     enter_return("return reserve reached");
     return;
+  }
+  // Probe switch point: once the remaining outbound path is within the
+  // distance needed to stop (latency + braking + clearance), any cell that is
+  // still only predicted means the required observation did not arrive in
+  // time; execute the prepared stop branch instead of continuing.
+  if (!waypoints_.empty() && committed_leg_ && committed_leg_->probe &&
+      committed_leg_->prediction) {
+    double remaining_path = 0.;
+    Vec3 from = *position_;
+    for (size_t j = waypoint_; j < waypoints_.size(); ++j) {
+      remaining_path += (waypoints_[j] - from).norm();
+      from = waypoints_[j];
+    }
+    const double state_age =
+        odom_sample_ > 0 && ns() >= odom_sample_
+            ? double(ns() - odom_sample_) * 1e-9 : 0.;
+    const auto switch_point = compute_switch_point(
+        speed_, remaining_path, std::max(0., d("motion_reaction_time_s")) +
+                                     std::max(0., state_age),
+        d("motion_brake_horizontal_mps2"),
+        d("motion_tracking_position_tolerance_m"));
+    if (switch_point.valid && switch_point.progress_m <= 0.) {
+      const auto domain = motion_domain();
+      bool unconfirmed = false;
+      const double resolution =
+          domain.map && domain.map->resolution > 0 ? domain.map->resolution : .25;
+      const double step = resolution * .5;
+      Vec3 previous = *position_;
+      for (size_t j = waypoint_; j < waypoints_.size() && !unconfirmed; ++j) {
+        const Vec3 target = waypoints_[j];
+        const double length = (target - previous).norm();
+        const int samples = std::max(1, int(std::ceil(length / step)));
+        for (int k = 0; k <= samples && !unconfirmed; ++k) {
+          const Vec3 p =
+              previous + (target - previous) * (double(k) / double(samples));
+          const Key key = powerplant::key(p, resolution);
+          const Vec3 lo =
+              Vec3(double(key[0]), double(key[1]), double(key[2])) * resolution;
+          const Vec3 hi = lo + Vec3::Constant(resolution);
+          const bool occupied = domain.map && domain.map->occupied.count(key);
+          const bool column = domain.column &&
+                              column_contains_cell(*domain.column, lo, hi);
+          const bool free = domain.map && domain.map->free.count(key);
+          if (occupied || (!column && !free))
+            unconfirmed = true;
+        }
+        previous = target;
+      }
+      if (unconfirmed) {
+        auto fields = object();
+        fields["remaining_path_m"] = number(remaining_path, 6);
+        fields["progress_m"] = number(switch_point.progress_m, 6);
+        fields["stop_distance_m"] = number(switch_point.stop_distance_m, 6);
+        fields["speed_mps"] = number(speed_, 6);
+        fields["state_age_s"] = number(state_age, 6);
+        event("probe_switch_point_stop", fields);
+        explore_wait_ = "probe switch point reached without observation";
+        waypoints_.clear();
+        committed_leg_.reset();
+        stop_motion(explore_wait_);
+        return;
+      }
+    }
   }
   bool blocked = !waypoints_.empty() && !remaining_path_safe();
   if (blocked) {
