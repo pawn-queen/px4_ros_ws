@@ -671,9 +671,11 @@ void MotionRuntime::run() {
             accepted_velocity_axes = motion_velocity_axis_sigma_mps(baseline);
             accepted_velocity_axes.array() += vel_margin;
             std::fprintf(stderr,
-                         "loop_adopt_prepared: gen=%llu ok target=[%.3f,%.3f,%.3f] duration=%.3f legs=%zu\n",
-                         (unsigned long long)accepted, in->target.x(), in->target.y(),
-                         in->target.z(), in->prepared->plan->duration_s,
+                         "loop_adopt_prepared: gen=%llu ok probe=%d target=[%.3f,%.3f,%.3f] duration=%.3f legs=%zu\n",
+                         (unsigned long long)accepted,
+                         in->prepared->plan->prediction_probe ? 1 : 0,
+                         in->target.x(), in->target.y(), in->target.z(),
+                         in->prepared->plan->duration_s,
                          in->prepared->plan->legs.size());
           } else {
             std::fprintf(stderr,
