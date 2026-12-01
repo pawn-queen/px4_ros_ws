@@ -641,10 +641,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     // map revision (30 Hz). The executor revalidates the boxes against the
     // current map; the plan is refreshed at most once per second so a veto can
     // be recovered without churning the executor every cycle.
-    const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
+    const bool matching_target = prepared_leg_ && prepared_leg_state_ &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
-        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6 &&
-        prepared_leg_built_ns_ > 0 && ns() - prepared_leg_built_ns_ < 1000000000LL;
+        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
+    const bool tracking_leg = motion_ &&
+        motion_->report().mode == MotionMode::Tracking;
+    const bool cache_hit = matching_target &&
+        (tracking_leg || (prepared_leg_built_ns_ > 0 &&
+                          ns() - prepared_leg_built_ns_ < 1000000000LL));
     if (!cache_hit) {
       prepared_leg_.reset();
       prepared_leg_state_.reset();
