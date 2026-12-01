@@ -858,8 +858,10 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
               full, c.max_local_path_m * fraction,
               std::min(.25, std::max(0., c.clearance_radius_m) / 2.));
           if (candidate_step.size() < 2 ||
-              (candidate_step.back() - candidate_step.front()).norm() < 1e-6 ||
-              !path_is_known_free(m, candidate_step, c))
+              (candidate_step.back() - candidate_step.front()).norm() < 1e-6)
+            continue;
+          const bool strict_step = path_is_known_free(m, candidate_step, c);
+          if (!strict_step && !(c.probe_admits && c.probe_admits(candidate_step)))
             continue;
           const Key step_key = key(candidate_step.back(), m.resolution);
           if (!homeward.distance.count(step_key))
@@ -879,7 +881,7 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
               c.viewpoint_dwell_s;
           double candidate_back = path_length(candidate_return) / c.return_speed_mps +
                                   candidate_turn_home;
-          if (c.path_time_s) {
+          if (c.path_time_s && strict_step) {
             const auto go =
                 c.path_time_s(candidate_step, c.current_yaw_rad, view.yaw, false);
             const auto home_time =

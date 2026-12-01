@@ -411,6 +411,8 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   auto retry = std::exchange(admission_retry_, std::nullopt);
   const double capture_cost =
       d("inspection_capture_timeout_s") * i("inspection_max_view_attempts");
+  const bool prediction_probe = b("prediction_probe_enabled");
+  const double prediction_threshold = d("prediction_probe_cell_threshold");
   plan_submitted_ns_ = ns();
   planning_ = true;
   planning_phase_ = phase;
@@ -424,7 +426,8 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                    capture_cost, domain_revision, roi_revision, minimum_leg, settle, observation_wait,
                    retry = std::move(retry), initial_scan, initial_anchor, attempted_scan_poses,
                    scan_yaw_rate,
-                   access_available](const auto &token) mutable {
+                   access_available, prediction_probe,
+                   prediction_threshold](const auto &token) mutable {
     PlanResult out;
     out.phase = phase;
     out.revision = revision;
@@ -558,6 +561,15 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         auto variance_at = [&](const Key &k) {
           return variance + growth * (center(k, map.resolution) - start).norm();
         };
+        if (prediction_probe) {
+          PredictionConfig pc;
+          pc.cell_threshold = prediction_threshold;
+          auto snapshot = std::make_shared<const PredictionSnapshot>(
+              build_prediction_snapshot(map, start, pc, revision, cancelled));
+          c.probe_admits = [snapshot, domain, pc](const Path &path) {
+            return path_is_probe_authorized(path, domain, *snapshot, pc);
+          };
+        }
         auto decision =
             plan_frontier_detailed(map, start, home, remaining, variance, c,
                                    surfaces, variance_at, {}, cancelled);

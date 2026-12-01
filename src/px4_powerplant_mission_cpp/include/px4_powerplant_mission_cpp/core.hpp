@@ -232,6 +232,10 @@ struct ExplorationConfig {
   Vec3 camera_rotation_rpy_rad = Vec3::Zero();
   KeyMap<uint64_t> visited_yaw_masks;
   std::optional<TaskRoi> task_roi, access_region;
+  // Optional probe admission for steps that are not strictly known-free.
+  // The mission sets this only when prediction is enabled; empty keeps the
+  // strict planner behavior.
+  std::function<bool(const Path &)> probe_admits;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   double roi_access_margin_m = 10, roi_revisit_penalty_s = 5;
   KeyMap<size_t> roi_recent_observations;
