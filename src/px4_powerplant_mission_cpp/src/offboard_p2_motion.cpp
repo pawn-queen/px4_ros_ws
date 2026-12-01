@@ -598,6 +598,29 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   motion_permit_ = permit;
   motion_input_reason_ = unmatched_scan ? "waiting for exact scan or departure intent" : reason;
   refresh_motion_geometry();
+  // A probe contradiction is produced by the runtime when a predicted-free
+  // cell inside the accepted probe envelope is later observed occupied. Mark
+  // the station strict, drop the proved probe leg and let the normal stop /
+  // re-plan path take over. Recovery requires a strict targeted observation.
+  if (motion_) {
+    const auto report = motion_->report();
+    const bool contradiction_now =
+        report.reason.rfind("PREDICTION_CONTRADICTION", 0) == 0;
+    if (contradiction_now && !prediction_contradiction_active_) {
+      ++prediction_contradictions_;
+      prediction_disabled_station_ = true;
+      motion_brake_requested_ = true;
+      prepared_leg_.reset();
+      prepared_leg_state_.reset();
+      prepared_leg_prediction_.reset();
+      auto fields = object();
+      fields["reason"] = report.reason;
+      fields["contradictions"] = integer(prediction_contradictions_);
+      fields["prediction_disabled"] = true;
+      event("prediction_contradiction", fields);
+    }
+    prediction_contradiction_active_ = contradiction_now;
+  }
   MotionRuntimeInput in;
   in.state = motion_state();
   in.domain = motion_domain();
@@ -671,7 +694,35 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
           prepared_leg_yaw_ = in.target_yaw;
           prepared_leg_revision_ = maps_.observation_revision;
           prepared_leg_built_ns_ = ns();
+          prepared_leg_prediction_.reset();
+          prepared_leg_prediction_config_ = {};
           prepared_reason.clear();
+        } else if (b("prediction_probe_enabled") &&
+                   !prediction_disabled_station_ && in.domain.map) {
+          PredictionConfig pc;
+          pc.cell_threshold = d("prediction_probe_cell_threshold");
+          auto snapshot = std::make_shared<const PredictionSnapshot>(
+              build_prediction_snapshot(*in.domain.map, certified.position_enu,
+                                        pc, maps_.observation_revision));
+          auto probe = build_probe_plan(
+              in.domain, certified, {certified.position_enu, in.target},
+              in.target_yaw, in.limits, *snapshot, pc);
+          if (probe.plan &&
+              (probe.plan->route.back() - in.target).norm() <= 1e-6) {
+            prepared_leg_ = std::move(probe);
+            prepared_leg_state_ = certified;
+            prepared_leg_target_ = in.target;
+            prepared_leg_yaw_ = in.target_yaw;
+            prepared_leg_revision_ = maps_.observation_revision;
+            prepared_leg_built_ns_ = ns();
+            prepared_leg_prediction_ = snapshot;
+            prepared_leg_prediction_config_ = pc;
+            prepared_reason = "probe plan";
+          } else {
+            prepared_reason = "strict: " + prepared.reason +
+                              "; probe: " +
+                              (probe.plan ? "route shortened" : probe.reason);
+          }
         } else {
           prepared_reason = prepared.plan ? "route shortened" : prepared.reason;
         }
@@ -710,6 +761,10 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       certified.yaw_rate_radps = hold.sample.yaw_rate_radps;
       in.prepared = *prepared_leg_;
       in.prepared_state = certified;
+      if (prepared_leg_->plan && prepared_leg_->plan->prediction_probe) {
+        in.prediction = prepared_leg_prediction_;
+        in.prediction_config = prepared_leg_prediction_config_;
+      }
     }
   }
   in.generation = motion_generation_;

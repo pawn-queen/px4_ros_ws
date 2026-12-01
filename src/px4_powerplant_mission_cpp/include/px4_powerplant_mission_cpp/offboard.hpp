@@ -3,6 +3,7 @@
 #include "px4_powerplant_mission_cpp/inspection.hpp"
 #include "px4_powerplant_mission_cpp/map_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include "px4_powerplant_mission_cpp/scan_coverage.hpp"
 #include "px4_powerplant_mission_cpp/topology.hpp"
 #include "px4_powerplant_mission_cpp/worker.hpp"
@@ -305,6 +306,11 @@ private:
   int64_t prepared_leg_built_ns_ = 0;
   int64_t prepared_attach_logged_generation_ = -1;
   int64_t input_logged_generation_ = -1;
+  std::shared_ptr<const PredictionSnapshot> prepared_leg_prediction_;
+  PredictionConfig prepared_leg_prediction_config_;
+  int prediction_contradictions_ = 0;
+  bool prediction_disabled_station_ = false;
+  bool prediction_contradiction_active_ = false;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
   Vec3 route_origin_ = Vec3::Zero();

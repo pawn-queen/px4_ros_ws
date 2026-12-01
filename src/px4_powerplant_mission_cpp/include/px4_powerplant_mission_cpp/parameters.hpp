@@ -114,6 +114,10 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_tracking_velocity_tolerance_mps", .25);
   n.declare_parameter<bool>("motion_tracking_soft_guard_enabled", false);
   n.declare_parameter<bool>("motion_envelope_admission_enabled", false);
+  // Prediction probe: default off; enabling still requires the ADR-0005
+  // validation gate and is only exposed for the SITL experiment.
+  n.declare_parameter<bool>("prediction_probe_enabled", false);
+  n.declare_parameter<double>("prediction_probe_cell_threshold", .1);
   n.declare_parameter<bool>("motion_targeted_initial_scan_enabled", true);
   n.declare_parameter<double>("motion_tracking_soft_trigger_ratio", .60);
   n.declare_parameter<double>("motion_tracking_soft_recover_ratio", .35);
