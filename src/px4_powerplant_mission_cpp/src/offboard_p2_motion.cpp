@@ -688,6 +688,18 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         fields["route_back_enu_m"] = vector_json(prepared_leg_->plan->route.back(), 6);
       event("prepared_leg_probe", fields);
     }
+    if (prepared_leg_ && prepared_leg_state_ &&
+        prepared_attach_logged_generation_ != int64_t(motion_generation_)) {
+      prepared_attach_logged_generation_ = int64_t(motion_generation_);
+      std::fprintf(stderr,
+                   "prepared_attach: gen=%llu target=[%.3f,%.3f,%.3f] route_back=[%.3f,%.3f,%.3f] waypoints=%zu waypoint=%zu\n",
+                   (unsigned long long)motion_generation_, in.target.x(), in.target.y(),
+                   in.target.z(),
+                   prepared_leg_->plan ? prepared_leg_->plan->route.back().x() : 0.,
+                   prepared_leg_->plan ? prepared_leg_->plan->route.back().y() : 0.,
+                   prepared_leg_->plan ? prepared_leg_->plan->route.back().z() : 0.,
+                   waypoints_.size(), waypoint_);
+    }
     if (prepared_leg_ && prepared_leg_state_) {
       MotionState certified = in.state;
       certified.position_enu = hold.sample.position_enu;

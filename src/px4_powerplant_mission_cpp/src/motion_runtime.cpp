@@ -219,6 +219,18 @@ bool MotionRuntime::input_prepared(MotionRuntimeInput value) {
   }
   const MotionPlan plan = *value.prepared->plan;
   const MotionState certified = value.prepared_state.value_or(value.state);
+  std::fprintf(stderr,
+               "input_prepared_geometry: gen=%llu target=[%.3f,%.3f,%.3f] start=[%.3f,%.3f,%.3f] route_back=[%.3f,%.3f,%.3f] duration=%.3f legs=%zu first_len=%.3f\n",
+               (unsigned long long)value.generation, value.target.x(), value.target.y(),
+               value.target.z(), plan.route.empty() ? 0. : plan.route.front().x(),
+               plan.route.empty() ? 0. : plan.route.front().y(),
+               plan.route.empty() ? 0. : plan.route.front().z(),
+               plan.route.empty() ? 0. : plan.route.back().x(),
+               plan.route.empty() ? 0. : plan.route.back().y(),
+               plan.route.empty() ? 0. : plan.route.back().z(), plan.duration_s,
+               plan.legs.size(),
+               plan.legs.empty() ? 0.
+                                 : (plan.legs.front().goal - plan.legs.front().start).norm());
   const MotionState state = value.state;
   const MotionSafetyDomain domain = value.domain;
   const MotionLimits limits = value.limits;
