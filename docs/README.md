@@ -13,7 +13,7 @@
 | 新增/归档资产、权重或 evidence | [ADR-0003](adr/0003-artifact-placement.md) |
 | 改 Python/C++ JSON 契约 | [mission contract](design/mission-contract.md)、[ADR-0002](adr/0002-mission-contract.md) |
 | 实施停机包络边界修复 | [Issue #46 实施计划](design/issue46-motion-envelope-admission.md)、[远端验证记录](validation/issue46-motion-envelope-admission.md) |
-| 实施预测探步（默认关闭） | [预测探步设计](design/issue46-prediction-probe.md)、[ADR-0005](adr/0005-prediction-probe.md) |
+| 实施首段快速通道与预测探步 | [设计](design/issue46-prediction-probe.md)、[ADR-0005](adr/0005-prediction-probe.md) |
 | 预测探步验证记录 | [验证记录](validation/issue46-prediction-probe.md) |
 | 查历史 P0/P1/P2 | [设计文档](design)、[验证记录](validation)、[历史](history) |
 | 做研究/实验 | [研究文档](research) |
