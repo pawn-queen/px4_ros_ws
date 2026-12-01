@@ -18,6 +18,10 @@ powerplant_offboard_mission:
     motion_takeoff_bootstrap_duration_s: 4.5
     motion_tracking_position_tolerance_m: 0.10
     motion_tracking_soft_guard_enabled: true
+    # Prediction probe (ADR-0005): SITL experiment only, must stay false for
+    # real flight and until the replay/hidden-obstacle validation is complete.
+    prediction_probe_enabled: false
+    prediction_probe_cell_threshold: 0.1
     # Enabled only in the runner's derived motion profile after the actual
     # world/body support audit. Ordinary launch remains usable in strict IDLE.
     takeoff_response_sync_enabled: false
