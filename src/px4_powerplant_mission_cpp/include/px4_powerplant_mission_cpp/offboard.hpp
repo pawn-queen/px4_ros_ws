@@ -302,6 +302,7 @@ private:
   Vec3 prepared_leg_target_ = Vec3::Zero();
   double prepared_leg_yaw_ = 0;
   int64_t prepared_leg_revision_ = -1;
+  int64_t prepared_leg_built_ns_ = 0;
   int64_t prepared_attach_logged_generation_ = -1;
   int64_t input_logged_generation_ = -1;
   int64_t scan_move_started_ = 0;

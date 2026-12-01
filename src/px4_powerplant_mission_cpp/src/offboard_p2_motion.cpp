@@ -637,10 +637,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     // executor re-adopt a slightly different plan each cycle and starved the
     // control loop; the measured covariance is instead carried at attach time
     // and bounded by the audited handover margin in the runtime.
+    // Keep one proved plan stable for the whole leg: do not rebuild on every
+    // map revision (30 Hz). The executor revalidates the boxes against the
+    // current map; the plan is refreshed at most once per second so a veto can
+    // be recovered without churning the executor every cycle.
     const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
-        prepared_leg_revision_ == maps_.observation_revision &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
-        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
+        std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6 &&
+        prepared_leg_built_ns_ > 0 && ns() - prepared_leg_built_ns_ < 1000000000LL;
     if (!cache_hit) {
       prepared_leg_.reset();
       prepared_leg_state_.reset();
@@ -662,6 +666,7 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
           prepared_leg_target_ = in.target;
           prepared_leg_yaw_ = in.target_yaw;
           prepared_leg_revision_ = maps_.observation_revision;
+          prepared_leg_built_ns_ = ns();
           prepared_reason.clear();
         } else {
           prepared_reason = prepared.plan ? "route shortened" : prepared.reason;
