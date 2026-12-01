@@ -1,6 +1,7 @@
 #include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
+#include "px4_powerplant_mission_cpp/switch_point.hpp"
 #include <gtest/gtest.h>
 
 using namespace powerplant;
@@ -337,4 +338,26 @@ TEST(ContinuationEvidence, ConfirmedColumnCoversUnknownPathCells) {
   PredictionConfig c;
   const Path route{Vec3(0, 0, 2), Vec3(.8, 0, 2.2)};
   EXPECT_TRUE(path_is_probe_authorized(route, probe_domain(map, column), snapshot, c));
+}
+
+TEST(SwitchPoint, LatencyBrakingAndClearanceMoveTheSwitchEarlier) {
+  const auto slow = compute_switch_point(.2, 2., .2, .5, .2);
+  ASSERT_TRUE(slow.valid);
+  EXPECT_NEAR(slow.stop_distance_m, .2 * .2 + .04 / 1. + .2, 1e-9);
+  EXPECT_NEAR(slow.progress_m, 2. - slow.stop_distance_m, 1e-9);
+  const auto fast = compute_switch_point(.8, 2., .2, .5, .2);
+  ASSERT_TRUE(fast.valid);
+  EXPECT_LT(fast.progress_m, slow.progress_m);
+  const auto late = compute_switch_point(.2, 2., .6, .5, .2);
+  EXPECT_LT(late.progress_m, slow.progress_m);
+  EXPECT_TRUE(std::isinf(compute_switch_point(0., 2., .2, .5, .2).time_to_switch_s));
+}
+
+TEST(SwitchPoint, InvalidInputsAreRejectedAndNoProgressRemainsWhenSlow) {
+  EXPECT_FALSE(compute_switch_point(.5, -1., .2, .5, .2).valid);
+  EXPECT_FALSE(compute_switch_point(.5, 1., -.2, .5, .2).valid);
+  EXPECT_FALSE(compute_switch_point(.5, 1., .2, 0., .2).valid);
+  const auto blocked = compute_switch_point(1.5, .5, .3, .4, .2);
+  ASSERT_TRUE(blocked.valid);
+  EXPECT_DOUBLE_EQ(blocked.progress_m, 0.);
 }
