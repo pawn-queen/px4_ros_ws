@@ -20,6 +20,7 @@
 | 失败体素扫描动作 | `scan_action.hpp`、`begin_scan_action` | `P2ScanAction.*` |
 | 首段快速通道（提前出门 + 短首段） | `update_targeted_initial_scan` 早退/短段、交接统一 0.08 m/s | SITL 飞行记录（下节） |
 | 续飞共享证据 | `continuation_evidence.hpp`、`remaining_path_safe` | `ContinuationEvidence.*` |
+| 预测候选进入规划器 | `ExplorationConfig::probe_admits`、frontier planner | `test_p2_mission`、`test_p2_motion` |
 | 最晚切换点 | `switch_point.hpp`（延迟+制动+净空） | `SwitchPoint.*` |
 
 预测相关参数默认关闭；严格 `build_motion_plan` / `authorize_box` 路径未修改。
@@ -67,7 +68,13 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 | `regress-switch` | 切换点接线后的严格回归 | 1 段腿、0 次切换点停止、无故障 |
 | `c-group` | 预测开启（阈值 0.2） | 2 段腿、620 次准备探测，但无预测计划；无切换点停止/矛盾 |
 
-说明：预测续飞、切换点与矛盾路径目前只有单元/集成测试覆盖；开阔场景中严格计划持续成功，预测腿尚未被飞行触发。“必须使用预测”的场景（目标仅预测可证）仍需构造。
+说明：预测续飞、切换点与矛盾路径目前只有单元/集成测试覆盖。C 组中 `c-probe` 首次出现规划器选出的预测候选并被运行时采纳：
+
+```
+loop_adopt_prepared: gen=33 ok probe=1 target=[-0.125,0.625,4.875] duration=4.909
+```
+
+`c-contra`（初扫期限）与 `c-contra2`（2 段严格腿、无预测计划）未复现预测腿；预测腿与矛盾/切换点的飞行触发仍受运行变异影响。
 
 ## 阶段 1 飞行记录
 
