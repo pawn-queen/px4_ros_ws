@@ -235,6 +235,8 @@ struct ProbeAuthorization {
   bool authorized = false;
   std::string reason;
   size_t observed_free_cells = 0, predicted_cells = 0, checked_cells = 0;
+  // First cell that caused a rejection, for diagnostics.
+  Key failed_key{};
 };
 
 inline ProbeAuthorization authorize_probe_box(
@@ -276,6 +278,7 @@ inline ProbeAuthorization authorize_probe_box(
         ++out.checked_cells;
         if (map.occupied.count(k)) {
           out.reason = "OCCUPIED_PROBE_ENVELOPE";
+          out.failed_key = k;
           return out;
         }
         if (map.free.count(k)) {
@@ -285,15 +288,18 @@ inline ProbeAuthorization authorize_probe_box(
         const auto found = snapshot.cells.find(k);
         if (found == snapshot.cells.end()) {
           out.reason = "UNPREDICTED_PROBE_ENVELOPE";
+          out.failed_key = k;
           return out;
         }
         const auto &cell = found->second;
         if (!cell.connected_to_observed_free) {
           out.reason = "DISCONNECTED_PROBE_ENVELOPE";
+          out.failed_key = k;
           return out;
         }
         if (cell.obstacle_probability > c.cell_threshold) {
           out.reason = "PREDICTED_OBSTACLE_PROBE_ENVELOPE";
+          out.failed_key = k;
           return out;
         }
         ++out.predicted_cells;

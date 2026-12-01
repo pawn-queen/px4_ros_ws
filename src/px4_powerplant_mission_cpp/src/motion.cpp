@@ -2131,6 +2131,11 @@ MotionPlanResult build_probe_plan(
                                            limits.max_check_voxels);
     if (!probe.authorized) {
       out.reason = probe.reason;
+      std::fprintf(stderr,
+                   "probe_reject: reason=%s key=[%d,%d,%d] checked=%zu\n",
+                   probe.reason.c_str(), probe.failed_key[0],
+                   probe.failed_key[1], probe.failed_key[2],
+                   probe.checked_cells);
       return out;
     }
     plan.safety_boxes.push_back(box);
