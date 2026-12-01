@@ -811,14 +811,13 @@ void MotionTrackingRecovery::update(
   }
   if (active_ && !failed_ && motion.valid && motion.mode == MotionMode::Hold) {
     if (!wait_started_ns_) wait_started_ns_ = steady_now;
-    // In HOLD the vehicle is not chasing a trajectory; the settle flag and
-    // the certified position band (risk <= 1) are the meaningful criteria.
-    // The tighter tracking ratio rejected a stationary vehicle whose actual
-    // position-hold offset was ~0.07 m in SITL.
-    const double recover_limit = std::max(policy.recover_ratio, 1.0);
+    // A settled vehicle inside the certified hold band has recovered even if
+    // the normalized tracking ratio is higher: SITL position hold carries a
+    // few centimetres of offset that must not fault the mission.
     const bool recovered_sample = motion.stopped && state.healthy &&
         std::isfinite(motion.tracking_risk_ratio) &&
-        motion.tracking_risk_ratio <= recover_limit;
+        (motion.tracking_risk_ratio <= policy.recover_ratio ||
+         motion.tracking_position_error_m <= policy.hold_tolerance_m);
     if (!recovered_sample) {
       stable_since_ns_ = stable_since_sample_ns_ = 0;
       stable_samples_ = 0;
@@ -1633,6 +1632,7 @@ MotionUpdate MotionExecutor::result(const MotionState &state) const {
                 position_within_axis_bounds(state, sample_.position_enu, limits_);
   out.stop_time_s = brake_duration_s_;
   out.tracking_risk_ratio = tracking_risk_ratio_;
+  out.tracking_position_error_m = tracking_position_error_m_;
   out.tracking_soft_stop_serial = tracking_soft_stop_serial_;
   out.policy_id = limits_.policy_id;
   out.policy_revision = limits_.policy_revision;
@@ -1866,7 +1866,12 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   // reject a vehicle that had already settled after a soft brake.
   tracking_risk_ratio_ = motion_tracking_risk_ratio(
       state, mode_ == MotionMode::Hold ? sample_ : *sampled_reference, limits_);
-  const double position_error = (state.position_enu - sampled_reference->position_enu).norm();
+  const double position_error = (state.position_enu - (mode_ == MotionMode::Hold
+                                                           ? sample_
+                                                           : *sampled_reference)
+                                      .position_enu)
+                                    .norm();
+  tracking_position_error_m_ = position_error;
   const double velocity_error = (state.velocity_enu - sampled_reference->velocity_enu).norm();
   if (position_error > limits_.tracking_position_tolerance_m +
                            limits_.sigma_multiplier * state.position_sigma_m ||

@@ -42,6 +42,8 @@ struct MotionTrackingGuardPolicy {
   // Off by default so hardware behavior changes only after explicit setup.
   bool enabled = false;
   double trigger_ratio = .60, recover_ratio = .35;
+  // Settled position offset from the hold point accepted during recovery.
+  double hold_tolerance_m = .15;
   double recovery_wait_s = 3, recovery_dwell_s = .3;
   uint32_t recovery_min_samples = 3;
 };
@@ -163,6 +165,7 @@ struct MotionStrictAcknowledgement {
   MotionSafetyBox stopping_envelope;
   MotionLimits limits;
   double tracking_risk_ratio = 0;
+  double tracking_position_error_m = 0;
 };
 
 struct QuinticMotionLeg {
@@ -234,6 +237,7 @@ struct MotionUpdate {
   int64_t strict_promotion_stamp_ns = 0;
   std::shared_ptr<const MotionStrictAcknowledgement> strict_ack;
   double tracking_risk_ratio = 0;
+  double tracking_position_error_m = 0;
   // A monotonic execution event, never a mission generation. Runtime uses it
   // to invalidate in-flight planner work once and latch a recovery HOLD.
   uint64_t tracking_soft_stop_serial = 0;
@@ -395,6 +399,7 @@ private:
   int64_t validation_pending_since_ = 0;
   double brake_duration_s_ = 0;
   double tracking_risk_ratio_ = 0;
+  double tracking_position_error_m_ = 0;
   uint64_t tracking_soft_stop_serial_ = 0;
   std::optional<MotionSafetyBox> stopping_envelope_;
   std::optional<double> stop_margin_lower_bound_m_;
