@@ -10,9 +10,9 @@
 | 局部概率快照（距离上界、连通性、成熟度） | `prediction_snapshot.hpp` | `PredictionSnapshot.*` |
 | 探步包络授权（观测 occupied 否决） | `authorize_probe_box` | `PredictionProbe.*` |
 | 探步计划构建与短前缀 | `build_probe_plan` | `P2Motion.ProbePlanAdmitsConnectedPredictedCells` |
-| 执行器复核（计划与停止证书） | `accept_prepared`、`MotionExecutor::update` | 运行时采纳用例 |
+| 执行器复核（计划与停止证书） | `accept_prepared`、`MotionExecutor::update` | 运行时采纳与矛盾停用例 |
 | 任务层开关与矛盾处理 | `prediction_probe_enabled`、`prepared_leg_*` | 运行时采纳用例 |
-| 运行时矛盾检测 | `probe_plan_contradiction` | `P2Motion.ProbeContradiction…` |
+| 运行时矛盾检测 | `probe_plan_contradiction` | `P2Motion.ProbeContradiction…`、`RuntimeStopsOnObservedOccupationOfPredictedCell` |
 
 全部参数默认关闭；严格 `build_motion_plan` / `authorize_box` 路径未修改。
 

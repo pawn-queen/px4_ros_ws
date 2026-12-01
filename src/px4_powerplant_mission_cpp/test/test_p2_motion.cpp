@@ -2692,3 +2692,76 @@ TEST(P2PredictionProbe, RuntimeAdoptsAProbePlanOnlyWithPredictionEvidence) {
   EXPECT_TRUE(run(true));
   EXPECT_FALSE(run(false));
 }
+
+TEST(P2PredictionProbe, RuntimeStopsOnObservedOccupationOfPredictedCell) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+  auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot, pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  probe.plan->revision = 0;
+  const auto prediction = std::make_shared<const PredictionSnapshot>(snapshot);
+  MotionRuntime runtime(monotonic_now, [](const MotionSample &, int64_t) {});
+  MotionRuntimeInput input;
+  input.state = state;
+  input.domain = domain;
+  input.limits = limits;
+  input.target = Vec3(0., 0., 2.5);
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 1;
+  input.settle_dwell_s = 0;
+  input.prepared = probe;
+  input.prepared_state = state;
+  input.prediction = prediction;
+  input.prediction_config = pc;
+  bool adopted = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline) {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input_prepared(input);
+    if (runtime.report().mode == MotionMode::Tracking) {
+      adopted = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(adopted);
+  // Observed occupation of a cell the probe admitted as predicted-free is a
+  // contradiction and must stop the leg immediately.
+  map->occupied.insert({0, 0, 17});
+  input.domain.revision = 2;
+  bool contradiction = false;
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input_prepared(input);
+    const auto report = runtime.report();
+    if (report.reason.rfind("PREDICTION_CONTRADICTION", 0) == 0) {
+      contradiction = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(contradiction);
+  runtime.disable();
+}
