@@ -303,6 +303,7 @@ private:
   double prepared_leg_yaw_ = 0;
   int64_t prepared_leg_revision_ = -1;
   int64_t prepared_attach_logged_generation_ = -1;
+  int64_t input_logged_generation_ = -1;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
   Vec3 route_origin_ = Vec3::Zero();

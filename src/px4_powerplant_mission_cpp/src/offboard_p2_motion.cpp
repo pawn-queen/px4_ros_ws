@@ -637,13 +637,13 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     // handed to the executor always come from the same input tick.
     const bool sigma_changed = prepared_leg_state_ &&
         (std::abs(in.state.position_sigma_m -
-                  prepared_leg_state_->position_sigma_m) > 1e-9 ||
+                  prepared_leg_state_->position_sigma_m) > 1.5e-3 ||
          std::abs(in.state.velocity_sigma_mps -
-                  prepared_leg_state_->velocity_sigma_mps) > 1e-9 ||
+                  prepared_leg_state_->velocity_sigma_mps) > 2e-3 ||
          (motion_position_axis_sigma_m(in.state) -
-          motion_position_axis_sigma_m(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1e-9 ||
+          motion_position_axis_sigma_m(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1.5e-3 ||
          (motion_velocity_axis_sigma_mps(in.state) -
-          motion_velocity_axis_sigma_mps(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1e-9);
+          motion_velocity_axis_sigma_mps(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 2e-3);
     const bool cache_hit = prepared_leg_ && prepared_leg_state_ && !sigma_changed &&
         prepared_leg_revision_ == maps_.observation_revision &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
@@ -716,6 +716,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   if (phase_ == Phase::Takeoff &&
       takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict)
     in.max_tracking_recovery_attempts = uint32_t(i("takeoff_tracking_max_recoveries"));
+  if (phase_ == Phase::Explore && input_logged_generation_ != int64_t(motion_generation_)) {
+    input_logged_generation_ = int64_t(motion_generation_);
+    std::fprintf(stderr,
+                 "motion_input_explore: gen=%llu target=[%.3f,%.3f,%.3f] permit=%d reason=%s waypoints=%zu waypoint=%zu\n",
+                 (unsigned long long)motion_generation_, in.target.x(), in.target.y(),
+                 in.target.z(), in.permit ? 1 : 0, in.reason.c_str(),
+                 waypoints_.size(), waypoint_);
+  }
   const bool prepared_leg = in.prepared.has_value();
   if (prepared_leg) {
     (void)motion_->input_prepared(std::move(in));

@@ -513,6 +513,7 @@ void MotionRuntime::run() {
   uint64_t accepted = std::numeric_limits<uint64_t>::max();
   uint64_t session = 0, reset_serial = 0, outstanding = 0;
   bool just_picked = false;
+  int64_t runtime_diag_next_steady = 0;
   std::optional<Work> active_work;
   std::shared_ptr<const MotionRuntimeInput> accepted_context;
   double accepted_position_sigma = inf, accepted_velocity_sigma = inf;
@@ -770,6 +771,17 @@ void MotionRuntime::run() {
         accepted = std::numeric_limits<uint64_t>::max();
       }
       auto update = executor_.update(checked_state, in->domain, now, steady);
+      if (steady - runtime_diag_next_steady >= 1000000000LL) {
+        runtime_diag_next_steady = steady;
+        std::fprintf(stderr,
+                     "runtime_diag: accepted=%llu gen=%llu mode=%d reason=%s sample=[%.3f,%.3f,%.3f] target=[%.3f,%.3f,%.3f] permit=%d\n",
+                     (unsigned long long)accepted,
+                     (unsigned long long)(in ? in->generation : 0), int(update.mode),
+                     update.reason.c_str(), update.sample.position_enu.x(),
+                     update.sample.position_enu.y(), update.sample.position_enu.z(),
+                     in ? in->target.x() : 0., in ? in->target.y() : 0.,
+                     in ? in->target.z() : 0., in && in->permit ? 1 : 0);
+      }
       if (just_picked) {
         just_picked = false;
         std::fprintf(stderr, "post_pickup: mode=%d reason=%s valid=%d stopped=%d\n",
