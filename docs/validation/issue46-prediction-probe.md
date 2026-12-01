@@ -60,6 +60,20 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 
 期望证据：`prediction_contradiction` 事件、`PREDICTION_CONTRADICTION` 停止原因、随后的严格计划；同时覆盖“到切换点仍没看清 → 执行备用分支”的情况。
 
+## A/B/C 汇总工具
+
+`validation/analyze_issue46_runs.py <run-dirs...>` 读取每次运行的 `events.jsonl` 与 `mission.log`，输出首段授权/停稳、腿数、预测计划生成/采纳、切换点停止与矛盾计数。当前汇总：
+
+| 运行 | 首段授权 | 覆盖率 | 腿数 | 首段停稳 | 预测生成 | 预测采纳 | 切换点停止 | 矛盾 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ab-strict`（A） | — | — | 0 | — | 0 | 0 | 0 | 0 |
+| `ab-fast`（B） | 11.3 s | 0.222 | 1 | 61.3 s | 0 | 0 | 0 | 0 |
+| `c-probe`（C） | 9.9 s | 0.222 | 3 | 57.1 s | 1 | 1 | 0 | 0 |
+| `c-contra2`（C） | 10.9 s | 0.222 | 2 | 61.8 s | 0 | 0 | 0 | 0 |
+| `stage1-short4`（B） | 8.3 s | 0.222 | 4 | 15.6 s | 0 | 0 | 0 | 0 |
+
+切换点与矛盾路径的飞行证据仍待补；预测腿的生成/采纳受运行变异影响。
+
 ## 阶段 3 飞行记录
 
 | 运行 | 内容 | 结果 |
