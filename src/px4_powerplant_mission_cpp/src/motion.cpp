@@ -1971,7 +1971,16 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
     if (stopping_domain.column)
       detail += " column_z=[" + std::to_string(stopping_domain.column->z_min_m) +
                 "," + std::to_string(stopping_domain.column->z_max_m) + "]";
-    if (mode_ == MotionMode::Hold && !authorized_) {
+    // A stationary HOLD cannot create new motion risk even if the map around
+    // it still lacks the full stopping certificate. Wait for evidence (the
+    // mission re-plans from this hold) instead of latching a fault that ends
+    // the whole exploration.
+    const bool stationary_hold = mode_ == MotionMode::Hold &&
+        state.velocity_enu.norm() <= limits_.tracking_velocity_tolerance_mps &&
+        (state.position_enu - sample_.position_enu).norm() <=
+            limits_.tracking_position_tolerance_m +
+                limits_.sigma_multiplier * state.position_sigma_m;
+    if (mode_ == MotionMode::Hold && (!authorized_ || stationary_hold)) {
       reason_ = "MOTION_WAITING_FOR_SAFE_HOLD: " + error + detail;
       return result(state);
     }
