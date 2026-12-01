@@ -2593,3 +2593,35 @@ TEST(P2Motion, ProbePlanAdmitsConnectedPredictedCells) {
   EXPECT_FALSE(vetoed.plan);
   EXPECT_EQ(vetoed.reason, "OCCUPIED_PROBE_ENVELOPE");
 }
+
+TEST(P2Motion, ProbeContradictionDetectsNewlyOccupiedPredictedCell) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  const auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+  const auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot, pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  EXPECT_FALSE(probe_plan_contradiction(*probe.plan, *map, snapshot, pc).found);
+  map->occupied.insert({0, 0, 17});
+  const auto contradiction = probe_plan_contradiction(*probe.plan, *map, snapshot, pc);
+  EXPECT_TRUE(contradiction.found);
+  EXPECT_EQ(contradiction.key, (Key{0, 0, 17}));
+}

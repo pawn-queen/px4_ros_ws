@@ -1,5 +1,6 @@
 #pragma once
 #include "px4_powerplant_mission_cpp/motion.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include "px4_powerplant_mission_cpp/px4_takeoff.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -38,6 +39,11 @@ struct MotionRuntimeInput {
   // second certificate from a later measured state.
   std::optional<MotionPlanResult> prepared;
   std::optional<MotionState> prepared_state;
+  // Evidence that admitted a probe plan's predicted-free cells. Required when
+  // prepared->plan has prediction_probe set; the runtime revalidates the leg
+  // against the current map on every cycle.
+  std::shared_ptr<const PredictionSnapshot> prediction;
+  PredictionConfig prediction_config;
   // Zero means no count limit; each individual recovery still has a deadline.
   uint32_t max_tracking_recovery_attempts = 0;
   std::string reason;
@@ -78,6 +84,9 @@ private:
   // this generation on its next iteration so it does not re-prepare it.
   std::atomic_bool handed_over_pending_{false};
   std::optional<uint64_t> externally_accepted_generation_;
+  std::shared_ptr<const PredictionSnapshot> accepted_prediction_;
+  PredictionConfig accepted_prediction_config_;
+  std::shared_ptr<const MotionPlan> accepted_probe_plan_;
   uint64_t externally_accepted_session_ = 0;
   Vec3 externally_accepted_start_ = Vec3::Zero();
   Vec3 externally_accepted_goal_ = Vec3::Zero();

@@ -650,6 +650,15 @@ void MotionRuntime::run() {
             accepted_context = in;
             accepted_start = certified.position_enu;
             accepted_goal = in->prepared->plan->route.back();
+            if (in->prepared->plan->prediction_probe) {
+              accepted_prediction_ = in->prediction;
+              accepted_prediction_config_ = in->prediction_config;
+              accepted_probe_plan_ =
+                  std::make_shared<const MotionPlan>(*in->prepared->plan);
+            } else {
+              accepted_prediction_.reset();
+              accepted_probe_plan_.reset();
+            }
             constexpr double pos_margin = .01;
             constexpr double vel_margin = .02;
             const MotionState baseline = certificate_state(in->state);
@@ -745,6 +754,21 @@ void MotionRuntime::run() {
             " current_velocity_axes=" + axes_text(motion_velocity_axis_sigma_mps(checked_state)) +
             " prepared_velocity_axes=" + axes_text(accepted_velocity_axes));
         accepted = std::numeric_limits<uint64_t>::max();
+      }
+      if (accepted_probe_plan_ && accepted_prediction_ && in->domain.map) {
+        const auto contradiction = probe_plan_contradiction(
+            *accepted_probe_plan_, *in->domain.map, *accepted_prediction_,
+            accepted_prediction_config_);
+        if (contradiction.found) {
+          std::fprintf(stderr,
+                       "prediction_contradiction: key=[%d,%d,%d]\n",
+                       contradiction.key[0], contradiction.key[1],
+                       contradiction.key[2]);
+          executor_.request_stop("PREDICTION_CONTRADICTION");
+          accepted = std::numeric_limits<uint64_t>::max();
+          accepted_prediction_.reset();
+          accepted_probe_plan_.reset();
+        }
       }
       auto update = executor_.update(checked_state, in->domain, now, steady);
       if (steady - runtime_diag_next_steady >= 1000000000LL) {
