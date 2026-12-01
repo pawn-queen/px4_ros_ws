@@ -2152,7 +2152,9 @@ TEST(P2TrackingGuard, RuntimeCannotRestartGroundedGoalAcrossRecoveryLatch) {
   MotionRuntimeInput input;
   input.state = state_at();
   input.domain = free_domain();
-  input.target = input.state.position_enu + Vec3(0, 0, .20);
+  // A goal far outside the certified position band is a real tracking
+  // failure; a small hold offset within the band is now recoverable.
+  input.target = input.state.position_enu + Vec3(0, 0, .60);
   input.enabled = input.permit = true;
   input.session = 42;
   input.generation = 1;
