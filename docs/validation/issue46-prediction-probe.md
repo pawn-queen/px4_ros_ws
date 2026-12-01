@@ -20,6 +20,7 @@
 | 失败体素扫描动作 | `scan_action.hpp`、`begin_scan_action` | `P2ScanAction.*` |
 | 首段快速通道（提前出门 + 短首段） | `update_targeted_initial_scan` 早退/短段、交接统一 0.08 m/s | SITL 飞行记录（下节） |
 | 续飞共享证据 | `continuation_evidence.hpp`、`remaining_path_safe` | `ContinuationEvidence.*` |
+| 最晚切换点 | `switch_point.hpp`（延迟+制动+净空） | `SwitchPoint.*` |
 
 预测相关参数默认关闭；严格 `build_motion_plan` / `authorize_box` 路径未修改。
 
@@ -87,7 +88,8 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 
 ## 未完成项
 
-- 续飞统一（阶段 3）与首段被挡动作链；
+- 续飞统一（阶段 3）：切换点已实现、尚未接入任务层；接管一次（稳定参考编号 + 已证起始范围）未做；
+- 首段被挡动作链；
 - 探步计划重复采纳的根因与修复；
 - 遮挡场景假 free 校准（≥10,000 样本、0/N 报告）；
 - 返航段准入（`no certified return`）；
