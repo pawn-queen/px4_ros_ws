@@ -19,6 +19,7 @@
 | 首段候选评分 | `first_leg_candidate.hpp` | `FirstLegCandidate.*` |
 | 失败体素扫描动作 | `scan_action.hpp`、`begin_scan_action` | `P2ScanAction.*` |
 | 首段快速通道（提前出门 + 短首段） | `update_targeted_initial_scan` 早退/短段、交接统一 0.08 m/s | SITL 飞行记录（下节） |
+| 续飞共享证据 | `continuation_evidence.hpp`、`remaining_path_safe` | `ContinuationEvidence.*` |
 
 预测相关参数默认关闭；严格 `build_motion_plan` / `authorize_box` 路径未修改。
 

@@ -795,6 +795,16 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         in.prediction = prepared_leg_prediction_;
         in.prediction_config = prepared_leg_prediction_config_;
       }
+      if (prepared_leg_->plan) {
+        CommittedLegEvidence evidence;
+        evidence.route = prepared_leg_->plan->route;
+        evidence.origin = route_origin_.allFinite() ? route_origin_
+                                                     : in.state.position_enu;
+        evidence.probe = prepared_leg_->plan->prediction_probe;
+        evidence.prediction = prepared_leg_prediction_;
+        evidence.config = prepared_leg_prediction_config_;
+        committed_leg_ = std::move(evidence);
+      }
     }
   }
   in.generation = motion_generation_;

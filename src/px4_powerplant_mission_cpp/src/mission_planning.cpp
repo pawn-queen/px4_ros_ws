@@ -4,6 +4,7 @@
 #include "px4_powerplant_mission_cpp/offboard.hpp"
 #include "px4_powerplant_mission_cpp/scan_action.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
+#include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
 #include <utility>
 namespace powerplant {
 TaskRoi OffboardMissionNode::task_roi() const {
@@ -274,9 +275,22 @@ bool OffboardMissionNode::battery_low() const {
 bool OffboardMissionNode::remaining_path_safe() const {
   if (!map_fresh() || !position_)
     return false;
+  const bool probe_leg = committed_leg_ && committed_leg_->probe &&
+      committed_leg_->prediction && !waypoints_.empty() &&
+      (waypoints_.front() - committed_leg_->route.back()).norm() <= 1e-6;
   Path path{*position_};
   for (size_t j = waypoint_; j < waypoints_.size(); ++j)
     path.push_back(waypoints_[j]);
+  if (probe_leg) {
+    // Same short prefix + retreat evidence as the executor: observed free,
+    // confirmed column or approved predicted-free cells; occupied always
+    // vetoes. This replaces the strict remote-goal check only for the
+    // committed probe leg.
+    path.push_back(committed_leg_->origin);
+    const auto domain = motion_domain();
+    return path_is_probe_authorized(path, domain, *committed_leg_->prediction,
+                                    committed_leg_->config);
+  }
   return path_is_known_free(planning_domain_map(), path, config());
 }
 bool OffboardMissionNode::set_local_route(const Path &path, double limit) {

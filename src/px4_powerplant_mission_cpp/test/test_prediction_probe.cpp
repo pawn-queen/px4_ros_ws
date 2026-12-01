@@ -1,5 +1,6 @@
 #include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
+#include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
 #include <gtest/gtest.h>
 
 using namespace powerplant;
@@ -294,4 +295,46 @@ TEST(FirstLegCandidate, ObservedWallReducesTheMargin) {
   ASSERT_GE(toward_wall, 0.);
   ASSERT_GE(away, 0.);
   EXPECT_LT(toward_wall, away);
+}
+
+TEST(ContinuationEvidence, RouteThroughFreeAndPredictedCellsIsAuthorized) {
+  auto map = grid_map();
+  for (int x = -2; x <= 2; ++x)
+    for (int y = -2; y <= 2; ++y)
+      for (int z = 6; z <= 10; ++z)
+        map->free.insert({x, y, z});
+  const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
+  PredictionConfig c;
+  c.cell_threshold = .1;
+  const Path route{Vec3(0, 0, 2), Vec3(.2, .2, 2.4)};
+  EXPECT_TRUE(path_is_probe_authorized(route, probe_domain(map), snapshot, c));
+  const Path off_route{Vec3(0, 0, 2), Vec3(0, 0, 3.5)};
+  EXPECT_FALSE(path_is_probe_authorized(off_route, probe_domain(map), snapshot, c));
+}
+
+TEST(ContinuationEvidence, OccupiedCellAlwaysVetoes) {
+  auto map = grid_map();
+  for (int x = -2; x <= 2; ++x)
+    for (int y = -2; y <= 2; ++y)
+      for (int z = 6; z <= 10; ++z)
+        map->free.insert({x, y, z});
+  map->occupied.insert({1, 1, 8});
+  const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
+  PredictionConfig c;
+  const Path route{Vec3(0, 0, 2), Vec3(.5, .5, 2.2)};
+  EXPECT_FALSE(path_is_probe_authorized(route, probe_domain(map), snapshot, c));
+}
+
+TEST(ContinuationEvidence, ConfirmedColumnCoversUnknownPathCells) {
+  auto map = grid_map();
+  ConfirmedColumn column;
+  column.center_enu = Vec3(0, 0, 2);
+  column.radius_m = 1.5;
+  column.z_min_m = 0.;
+  column.z_max_m = 3.;
+  column.confirmed = true;
+  const auto snapshot = snapshot_around(*map, Vec3(0, 0, 2));
+  PredictionConfig c;
+  const Path route{Vec3(0, 0, 2), Vec3(.8, 0, 2.2)};
+  EXPECT_TRUE(path_is_probe_authorized(route, probe_domain(map, column), snapshot, c));
 }

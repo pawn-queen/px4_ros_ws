@@ -305,6 +305,16 @@ private:
   int64_t prepared_leg_revision_ = -1;
   int64_t prepared_leg_built_ns_ = 0;
   int64_t prepared_attach_logged_generation_ = -1;
+  // Evidence for the committed short/probe leg, used by the task-layer
+  // continuation check (short prefix + retreat, same approved cells).
+  struct CommittedLegEvidence {
+    Path route;
+    Vec3 origin = Vec3::Zero();
+    bool probe = false;
+    std::shared_ptr<const PredictionSnapshot> prediction;
+    PredictionConfig config;
+  };
+  std::optional<CommittedLegEvidence> committed_leg_;
   int64_t input_logged_generation_ = -1;
   std::shared_ptr<const PredictionSnapshot> prepared_leg_prediction_;
   PredictionConfig prepared_leg_prediction_config_;
