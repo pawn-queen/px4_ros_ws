@@ -973,10 +973,18 @@ void MotionRuntime::run() {
           accepted_goal = result->prepared.plan->route.back();
           retire_input(accepted_context);
           accepted_context = in;
-          accepted_position_sigma = result->work.anchor.position_sigma_m;
-          accepted_velocity_sigma = result->work.anchor.velocity_sigma_mps;
+          // Same bounded covariance growth allowance as the prepared path;
+          // without it a 1 mm sigma increase re-latched every cycle and the
+          // loop re-adopted the same plan repeatedly.
+          constexpr double pos_margin = .01;
+          constexpr double vel_margin = .02;
+          accepted_position_sigma = result->work.anchor.position_sigma_m + pos_margin;
+          accepted_velocity_sigma =
+              result->work.anchor.velocity_sigma_mps + vel_margin;
           accepted_position_axes = motion_position_axis_sigma_m(result->work.anchor);
+          accepted_position_axes.array() += pos_margin;
           accepted_velocity_axes = motion_velocity_axis_sigma_mps(result->work.anchor);
+          accepted_velocity_axes.array() += vel_margin;
           update = executor_.update(checked_state, in->domain, now, steady);
           stopped_since = 0;
         } else {
