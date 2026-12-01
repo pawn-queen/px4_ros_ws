@@ -506,6 +506,9 @@ private:
   void initialize();
   void reset_scan();
   void enter_scan(const Vec3 &);
+  // Observation-only: prefer a heading that looks at frontier space with
+  // clearance; fall back to the coverage-driven unseen sector.
+  double preferred_scan_heading(double fallback) const;
   bool update_scan();
   std::pair<bool, std::string> scan_pose_ready(bool hover) const;
   std::pair<bool, std::string> scan_data_ready() const;

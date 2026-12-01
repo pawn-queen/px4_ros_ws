@@ -1,5 +1,6 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 namespace powerplant {
 void OffboardMissionNode::cancel_jobs() {
   planner_.cancel();
@@ -703,7 +704,8 @@ bool OffboardMissionNode::update_scan() {
     }
     rotating_ = true;
     hover_since_ = 0;
-    scan_heading_ = scan_coverage_.next_unseen(yaw_, 2 * pi / scan_->steps);
+    scan_heading_ = preferred_scan_heading(
+        scan_coverage_.next_unseen(yaw_, 2 * pi / scan_->steps));
     scan_heading_started_ = ns();
     step_depth_base_ = maps_.depth_count;
     step_lidar_base_ = maps_.lidar_count;
@@ -733,7 +735,8 @@ bool OffboardMissionNode::update_scan() {
       age(scan_->reached_since) >= d("initial_scan_heading_timeout_s");
   if ((dwell_complete || heading_timeout) && (!targeted || motion_stopped())) {
     ++scan_->index;
-    scan_heading_ = scan_coverage_.next_unseen(yaw_, 2 * pi / scan_->steps);
+    scan_heading_ = preferred_scan_heading(
+        scan_coverage_.next_unseen(yaw_, 2 * pi / scan_->steps));
     scan_heading_started_ = ns();
     scan_->reached_since = 0;
     step_depth_base_ = maps_.depth_count;
@@ -751,6 +754,22 @@ bool OffboardMissionNode::update_scan() {
         "coverage sufficient; waiting for a known-free initial segment";
   return false;
 }
+double OffboardMissionNode::preferred_scan_heading(double fallback) const {
+  if (!position_)
+    return fallback;
+  const auto candidates = first_leg_candidates(*position_, planning_domain_map(),
+                                               yaw_, 8, {1., 1.5}, 1.5);
+  for (const auto &candidate : candidates) {
+    if (candidate.score <= 0)
+      continue;
+    const Vec3 delta = candidate.goal - *position_;
+    if (delta.head<2>().norm() < .2)
+      continue;
+    return std::atan2(delta.y(), delta.x());
+  }
+  return fallback;
+}
+
 void OffboardMissionNode::enter_explore() {
   update_roi_access_budget();
   cancel_jobs();
