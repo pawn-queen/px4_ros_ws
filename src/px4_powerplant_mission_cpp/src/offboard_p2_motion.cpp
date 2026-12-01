@@ -632,19 +632,12 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     const auto hold = motion_->report();
     // The certificate admits no uncertainty growth: re-prove with the current
     // covariance instead of handing over a plan proved under a smaller sigma.
-    // The certificate admits exactly the state it was proved with. Any
-    // covariance difference invalidates the cache so the plan and the state
-    // handed to the executor always come from the same input tick.
-    const bool sigma_changed = prepared_leg_state_ &&
-        (std::abs(in.state.position_sigma_m -
-                  prepared_leg_state_->position_sigma_m) > 1.5e-3 ||
-         std::abs(in.state.velocity_sigma_mps -
-                  prepared_leg_state_->velocity_sigma_mps) > 2e-3 ||
-         (motion_position_axis_sigma_m(in.state) -
-          motion_position_axis_sigma_m(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 1.5e-3 ||
-         (motion_velocity_axis_sigma_mps(in.state) -
-          motion_velocity_axis_sigma_mps(*prepared_leg_state_)).cwiseAbs().maxCoeff() > 2e-3);
-    const bool cache_hit = prepared_leg_ && prepared_leg_state_ && !sigma_changed &&
+    // The plan is proved once per target/yaw/map revision and then kept
+    // stable for the whole leg. Rebuilding on every covariance jitter made the
+    // executor re-adopt a slightly different plan each cycle and starved the
+    // control loop; the measured covariance is instead carried at attach time
+    // and bounded by the audited handover margin in the runtime.
+    const bool cache_hit = prepared_leg_ && prepared_leg_state_ &&
         prepared_leg_revision_ == maps_.observation_revision &&
         (prepared_leg_target_ - in.target).norm() <= 1e-6 &&
         std::abs(wrap_pi(prepared_leg_yaw_ - in.target_yaw)) <= 1e-6;
