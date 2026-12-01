@@ -1856,7 +1856,11 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
     fail("MOTION_REFERENCE_HISTORY_UNAVAILABLE");
     return result(state);
   }
-  tracking_risk_ratio_ = motion_tracking_risk_ratio(state, *sampled_reference, limits_);
+  // During a HOLD the relevant reference is the actual hold point. Using a
+  // stale plan reference from the history made the tracking-recovery window
+  // reject a vehicle that had already settled after a soft brake.
+  tracking_risk_ratio_ = motion_tracking_risk_ratio(
+      state, mode_ == MotionMode::Hold ? sample_ : *sampled_reference, limits_);
   const double position_error = (state.position_enu - sampled_reference->position_enu).norm();
   const double velocity_error = (state.velocity_enu - sampled_reference->velocity_enu).norm();
   if (position_error > limits_.tracking_position_tolerance_m +
