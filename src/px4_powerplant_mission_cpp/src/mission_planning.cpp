@@ -1513,6 +1513,8 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         fields["frontier_cells"] = integer(candidate.frontier_cells);
         fields["margin_m"] = number(candidate.margin_m, 6);
         fields["required_s"] = number(approach.required_s, 6);
+        fields["outbound_s"] = number(outbound.plan->duration_s, 6);
+        fields["retreat_s"] = number(retreat.plan->duration_s, 6);
         event("initial_short_leg_selected", fields);
         return true;
       }
