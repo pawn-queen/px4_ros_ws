@@ -811,9 +811,14 @@ void MotionTrackingRecovery::update(
   }
   if (active_ && !failed_ && motion.valid && motion.mode == MotionMode::Hold) {
     if (!wait_started_ns_) wait_started_ns_ = steady_now;
+    // In HOLD the vehicle is not chasing a trajectory; the settle flag and
+    // the certified position band (risk <= 1) are the meaningful criteria.
+    // The tighter tracking ratio rejected a stationary vehicle whose actual
+    // position-hold offset was ~0.07 m in SITL.
+    const double recover_limit = std::max(policy.recover_ratio, 1.0);
     const bool recovered_sample = motion.stopped && state.healthy &&
         std::isfinite(motion.tracking_risk_ratio) &&
-        motion.tracking_risk_ratio <= policy.recover_ratio;
+        motion.tracking_risk_ratio <= recover_limit;
     if (!recovered_sample) {
       stable_since_ns_ = stable_since_sample_ns_ = 0;
       stable_samples_ = 0;
