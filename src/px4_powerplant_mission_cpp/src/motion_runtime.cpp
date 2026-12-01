@@ -719,6 +719,15 @@ void MotionRuntime::run() {
             same_motion_authorization(accepted_context->domain,in->domain) &&
             accepted_context->state.epoch == in->state.epoch &&
             accepted_context->domain.epoch == in->domain.epoch;
+        std::fprintf(stderr,
+                     "config_change: intent=%d limits=%d column=%d auth=%d state_epoch=%d domain_epoch=%d gen=%llu\n",
+                     same_admission_intent(*accepted_context, *in) ? 1 : 0,
+                     same_limits(accepted_context->limits, in->limits) ? 1 : 0,
+                     same_column(accepted_context->domain.column, in->domain.column) ? 1 : 0,
+                     same_motion_authorization(accepted_context->domain, in->domain) ? 1 : 0,
+                     accepted_context->state.epoch == in->state.epoch ? 1 : 0,
+                     accepted_context->domain.epoch == in->domain.epoch ? 1 : 0,
+                     (unsigned long long)in->generation);
         executor_.request_stop("motion configuration changed");
         accepted = std::numeric_limits<uint64_t>::max();
         cancel_work();
