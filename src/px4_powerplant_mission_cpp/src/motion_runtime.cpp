@@ -774,13 +774,16 @@ void MotionRuntime::run() {
       if (steady - runtime_diag_next_steady >= 1000000000LL) {
         runtime_diag_next_steady = steady;
         std::fprintf(stderr,
-                     "runtime_diag: accepted=%llu gen=%llu mode=%d reason=%s sample=[%.3f,%.3f,%.3f] target=[%.3f,%.3f,%.3f] permit=%d\n",
+                     "runtime_diag: accepted=%llu gen=%llu mode=%d reason=%s sample=[%.3f,%.3f,%.3f] target=[%.3f,%.3f,%.3f] permit=%d risk=%.3f pos_err=%.3f stopped=%d\n",
                      (unsigned long long)accepted,
                      (unsigned long long)(in ? in->generation : 0), int(update.mode),
                      update.reason.c_str(), update.sample.position_enu.x(),
                      update.sample.position_enu.y(), update.sample.position_enu.z(),
                      in ? in->target.x() : 0., in ? in->target.y() : 0.,
-                     in ? in->target.z() : 0., in && in->permit ? 1 : 0);
+                     in ? in->target.z() : 0., in && in->permit ? 1 : 0,
+                     update.tracking_risk_ratio,
+                     (update.sample.position_enu - checked_state.position_enu).norm(),
+                     update.stopped ? 1 : 0);
       }
       if (just_picked) {
         just_picked = false;
