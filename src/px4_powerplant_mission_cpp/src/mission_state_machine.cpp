@@ -1,5 +1,7 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 namespace powerplant {
 void OffboardMissionNode::cancel_jobs() {
@@ -354,8 +356,46 @@ void OffboardMissionNode::tick() {
     const auto report = motion_->report();
     stop_motion("initial scan deadline; finish the certified stop");
     if (report.valid && report.certificate_kind == MotionCertificateKind::AirborneStrict &&
-        motion_stopped())
+        motion_stopped()) {
+      // Strict first leg was not found in time. Before giving up, try the
+      // probe first leg once (design Q2-C): a predicted-free short leg from the
+      // stopped hover, re-proved by the runtime probe authorizer.
+      if (b("prediction_probe_enabled") && position_ && map_fresh() &&
+          !initial_scan_probe_used_) {
+        initial_scan_probe_used_ = true;
+        PredictionConfig pc;
+        pc.cell_threshold = d("prediction_probe_cell_threshold");
+        auto map = planning_domain_map();
+        auto snapshot = build_prediction_snapshot(map, *position_, pc,
+                                                 maps_.observation_revision);
+        auto domain = motion_domain();
+        auto limits = motion_limits();
+        MotionState state = motion_state();
+        for (const auto &candidate : first_leg_candidates(*position_, map, yaw_)) {
+          if ((candidate.goal - *position_).norm() < d("target_acceptance_m"))
+            continue;
+          auto probe = build_probe_plan(domain, state, {*position_, candidate.goal},
+                                        yaw_, limits, snapshot, pc);
+          if (!probe.plan || probe.plan->route.size() < 2)
+            continue;
+          phase_ = Phase::Explore;
+          waypoints_.assign(probe.plan->route.begin() + 1, probe.plan->route.end());
+          waypoint_ = 0;
+          ++motion_generation_;
+          explore_plan_stamp_ = ns();
+          explore_wait_ = "probe first leg at scan deadline";
+          publish_path();
+          auto fields = object();
+          fields["goal_enu_m"] = vector_json(candidate.goal, 6);
+          fields["duration_s"] = number(probe.plan->duration_s, 3);
+          fields["margin_m"] = number(candidate.margin_m, 3);
+          event("probe_first_leg_selected", fields);
+          publish_status();
+          return;
+        }
+      }
       enter_return("initial scan deadline: " + scan_wait_);
+    }
     publish_status();
     return;
   }
