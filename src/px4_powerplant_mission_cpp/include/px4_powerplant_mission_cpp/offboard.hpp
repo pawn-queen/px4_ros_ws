@@ -376,6 +376,9 @@ private:
   std::optional<InitialScanHandoff> initial_scan_handoff_;
   std::vector<TargetedObservationPose> initial_scan_attempted_;
   bool initial_scan_probe_used_ = false;
+  // Separate from the strict first-leg check flag: that one is set when the
+  // targeted scan starts its first-leg check, long before the deadline.
+  bool initial_scan_probe_fallback_used_ = false;
   bool targeted_initial_scan_enabled() const;
   bool update_targeted_initial_scan(bool coverage_ok);
   bool handle_initial_scan_handoff();

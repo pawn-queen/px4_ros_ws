@@ -361,8 +361,8 @@ void OffboardMissionNode::tick() {
       // probe first leg once (design Q2-C): a predicted-free short leg from the
       // stopped hover, re-proved by the runtime probe authorizer.
       if (b("prediction_probe_enabled") && position_ && map_fresh() &&
-          !initial_scan_probe_used_) {
-        initial_scan_probe_used_ = true;
+          !initial_scan_probe_fallback_used_) {
+        initial_scan_probe_fallback_used_ = true;
         PredictionConfig pc;
         pc.cell_threshold = d("prediction_probe_cell_threshold");
         auto map = planning_domain_map();
@@ -480,6 +480,7 @@ void OffboardMissionNode::reset_scan() {
   scan_anchor_.reset();
   initial_scan_attempted_.clear();
   initial_scan_probe_used_ = false;
+  initial_scan_probe_fallback_used_ = false;
   scan_.reset();
   scan_entered_ = hover_since_ = 0;
   rotating_ = false;
@@ -504,6 +505,7 @@ void OffboardMissionNode::enter_scan(const Vec3 &target) {
   scan_original_anchor_ = target;
   initial_scan_attempted_.clear();
   initial_scan_probe_used_ = false;
+  initial_scan_probe_fallback_used_ = false;
   explore_plan_stamp_ = 0;
   scan_moves_ = 0;
   initial_scan_descent_attempted_ = false;
