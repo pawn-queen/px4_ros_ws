@@ -236,6 +236,11 @@ struct ExplorationConfig {
   // The mission sets this only when prediction is enabled; empty keeps the
   // strict planner behavior.
   std::function<bool(const Path &)> probe_admits;
+  // Optional progress target (map surface frontier in EXPLORE, nearest
+  // uncovered inspection patch in TARGET). The view score rewards reducing
+  // the distance to it along the executed step.
+  std::optional<Vec3> progress_target;
+  double progress_weight = 0, progress_max_step_m = 2;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   double roi_access_margin_m = 10, roi_revisit_penalty_s = 5;
   KeyMap<size_t> roi_recent_observations;

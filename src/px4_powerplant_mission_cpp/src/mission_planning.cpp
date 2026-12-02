@@ -2,6 +2,7 @@
 #include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/mission_motion_proof.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include "px4_powerplant_mission_cpp/surface_frontier.hpp"
 #include "px4_powerplant_mission_cpp/scan_action.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
@@ -355,6 +356,26 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
     c.max_search_radius_m = std::max(
         c.max_search_radius_m, (double(map.free.size()) + 1) * map.resolution);
   Vec3 start = *position_, home = home_air().value_or(start);
+  if (b("explore_progress_enabled")) {
+    if (phase == Phase::Explore) {
+      const auto roi = task_roi();
+      if (roi.valid())
+        c.progress_target = nearest_surface_frontier(map, roi, start);
+    } else if (phase == Phase::Target) {
+      double best = std::numeric_limits<double>::infinity();
+      for (const auto &patch : inspection_.patches()) {
+        if (!patch.required || patch.covered || !patch.stable)
+          continue;
+        const double d = (patch.position - start).norm();
+        if (d < best) {
+          best = d;
+          c.progress_target = patch.position;
+        }
+      }
+    }
+    c.progress_weight = d("explore_progress_weight");
+    c.progress_max_step_m = c.max_local_path_m;
+  }
   int64_t revision = maps_.observation_revision;
   double remaining = remaining_flight(), variance = xy_variance_;
   double growth =
@@ -616,6 +637,18 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         out.inspection_model_revision = inspection_session.model_revision();
         auto views = inspection_session.candidate_views(map, start, home, c,
                                                         rgb_camera, cancelled);
+        if (c.progress_target && c.progress_weight > 0 && c.progress_max_step_m > 0) {
+          const double d_now =
+              (c.progress_target->head<2>() - start.head<2>()).norm();
+          for (auto &view : views) {
+            const double d_view =
+                (c.progress_target->head<2>() - view.position.head<2>()).norm();
+            view.score += c.progress_weight *
+                          std::clamp(d_now - d_view, 0., c.progress_max_step_m);
+          }
+          std::sort(views.begin(), views.end(),
+                    [](const auto &a, const auto &b) { return a.score > b.score; });
+        }
         for (const auto &view : views) {
           auto go =
               c.path_time_s(view.path, c.current_yaw_rad, view.yaw_rad, false);

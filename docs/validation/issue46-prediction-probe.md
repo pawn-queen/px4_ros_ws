@@ -209,6 +209,17 @@ A 组在同一场景下 0 段腿、等待初扫覆盖率直至期限；B 组在 
 - 飞行 `safe-region2`：`free_added=17538`、`occupied_inside=0`，声明生效；3 段腿仍在 0.26–0.48 m 量级，说明**声明区解决了“步长被 unknown 卡住”，但规划器仍偏好近处观察视点**，实际位移没有显著增加。
 - 参考帧修正：安全区锚点从地面 `home_` 改为**实测起飞悬停锚点**；`safe-region3` 中 `anchor=[-0.03,-0.05,4.97]`、区域 z=2.97–6.97、`free_added=24999`、`occupied_inside=0`，腿数由 3 增至 12，但步长仍为 0.38–1.12 m——声明区只解除了 unknown 否决，**选点仍由“可见未知体素最大化的近处视点”主导**。
 
+## ROI/表面进度奖励
+
+按决定实现：
+
+- EXPLORE：进度目标 = ROI 内“unknown 且与 occupied 相邻”的表面体素聚簇中心（`surface_frontier.hpp`）；
+- TARGET：自动切换为最近的 `required && !covered` 巡检片；
+- 评分增加 `progress_weight · clamp(d_now − d_view, 0, 单段步长)`，默认权重 0.5，参数 `explore_progress_enabled`（默认开）、`explore_progress_weight`；
+- 仅影响视点选择，准入/证书不变（非安全放宽）。
+
+飞行 `progress1`（安全区 + 进度奖励）：6 段腿，目标最远到 y=2.38 m，1 Hz 轨迹总长约 5.8 m（此前 `c-watch8` 约 2.5 m、`safe-region3` 为 12 段微步），返航正常完成、无故障。
+
 ## 未完成项
 
 - 续飞统一（阶段 3）：切换点已实现、尚未接入任务层；接管一次（稳定参考编号 + 已证起始范围）未做；

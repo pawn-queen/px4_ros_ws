@@ -124,6 +124,10 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // anchor). Inside it cells are free unless observed occupied; this is a
   // declared evidence class like the confirmed takeoff column.
   n.declare_parameter<bool>("safe_region_enabled", false);
+  // Progress reward toward the nearest unobserved surface (EXPLORE: map
+  // surface frontier; TARGET: nearest uncovered inspection patch).
+  n.declare_parameter<bool>("explore_progress_enabled", true);
+  n.declare_parameter<double>("explore_progress_weight", 0.5);
   n.declare_parameter<double>("safe_region_min_x_m", -3.0);
   n.declare_parameter<double>("safe_region_max_x_m", 3.0);
   n.declare_parameter<double>("safe_region_min_y_m", -3.0);

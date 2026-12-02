@@ -1,3 +1,4 @@
+#include "px4_powerplant_mission_cpp/surface_frontier.hpp"
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
 #include <filesystem>
@@ -476,5 +477,23 @@ TEST(P2Mission, TinyTakeoffReferencesRequireArmingAndExecutedReferenceCompletion
 }
 TEST(P2Mission, StartupBootstrapWaitsForArmingAndUsesContinuousHoldReference) {
   P2MissionTestAccess::bootstrap_uses_continuous_hold();
+}
+} // namespace powerplant
+
+namespace powerplant {
+TEST(SurfaceFrontier, FindsUnknownAdjacentToObservedOccupiedInsideRoi) {
+  PlanningMap map;
+  map.resolution = .25;
+  map.bounds = {key(Vec3(-2, -2, 0), .25), key(Vec3(2, 2, 2), .25)};
+  map.occupied.insert(key(Vec3(1, 0, 1), .25));
+  TaskRoi roi;
+  roi.minimum = Vec3(-2, -2, 0);
+  roi.maximum = Vec3(2, 2, 2);
+  const auto target = nearest_surface_frontier(map, roi, Vec3(0, 0, 1));
+  ASSERT_TRUE(target.has_value());
+  EXPECT_NEAR((*target - Vec3(1, 0, 1)).norm(), .25, .45);
+  PlanningMap empty = map;
+  empty.occupied.clear();
+  EXPECT_FALSE(nearest_surface_frontier(empty, roi, Vec3(0, 0, 1)).has_value());
 }
 } // namespace powerplant

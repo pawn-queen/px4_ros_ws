@@ -913,6 +913,13 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
             c.travel_time_weight * (out + back) + c.clearance_weight * clear -
             c.localization_weight * quality * (1 + out + back) +
             c.reserve_weight * margin / std::max(remaining, 1.0);
+        if (c.progress_target && c.progress_weight > 0 &&
+            c.progress_max_step_m > 0) {
+          const double d_now = (c.progress_target->head<2>() - current.head<2>()).norm();
+          const double d_view = (c.progress_target->head<2>() - p.head<2>()).norm();
+          score += c.progress_weight *
+                   std::clamp(d_now - d_view, 0., c.progress_max_step_m);
+        }
         const double access_cost = roi_access
             ? out + c.task_roi->distance_m(p) / c.cruise_speed_mps + revisit_cost(k)
             : 0.0;
