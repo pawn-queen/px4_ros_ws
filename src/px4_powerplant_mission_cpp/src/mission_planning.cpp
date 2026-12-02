@@ -1570,6 +1570,12 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
   // certificates see a coverage state equivalent to the C baseline.
   if (update_attitude_scan_sweep())
     return true;
+  // A pending first-leg handoff owns the transition to EXPLORE. Without this
+  // guard the scan continued rotating/waiting while the handoff waited for the
+  // strict stop, and the scan deadline could fire first ("holding stable
+  // hover for lidar contour").
+  if (initial_scan_handoff_)
+    return true;
   if (scan_action_active_) {
     if (age(scan_action_started_) < d("motion_attitude_scan_dwell_s"))
       return true;
