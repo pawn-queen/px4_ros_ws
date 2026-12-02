@@ -458,6 +458,7 @@ void MotionRuntime::run() {
   // After an uncertainty latch the same plan must not be re-adopted; a plan
   // proved with a larger anchor sigma (a real rebuild) clears the block.
   bool latch_block_ = false;
+  int64_t probe_check_next_steady_ = 0;
   // Duplicate-takeover guard: the same plan proved under the same hold
   // reference must not be adopted again after a latch/route reset.
   bool have_last_prepared_ = false;
@@ -809,6 +810,15 @@ void MotionRuntime::run() {
         const auto contradiction = probe_plan_contradiction(
             *accepted_probe_plan_, *in->domain.map, *accepted_prediction_,
             accepted_prediction_config_);
+        if (probe_check_next_steady_ == 0 ||
+            steady - probe_check_next_steady_ >= 1000000000LL) {
+          probe_check_next_steady_ = steady;
+          std::fprintf(stderr,
+                       "probe_box_check: boxes=%zu checked=%llu found=%d\n",
+                       accepted_probe_plan_->safety_boxes.size(),
+                       (unsigned long long)contradiction.checked_cells,
+                       contradiction.found ? 1 : 0);
+        }
         if (contradiction.found) {
           std::fprintf(stderr,
                        "prediction_contradiction: key=[%d,%d,%d]\n",
