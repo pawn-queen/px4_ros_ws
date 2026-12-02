@@ -528,13 +528,17 @@ MotionSafetyDomain OffboardMissionNode::motion_domain() const {
     c.confirmed = true;
     out.column = c;
   }
-  if (home_ && b("safe_region_enabled")) {
+  // The region is declared around the measured takeoff hover anchor, not the
+  // ground home: the operator reasons about the altitude the vehicle flies at.
+  if (px4_takeoff_anchor_ && b("safe_region_enabled")) {
     DeclaredSafeRegion r;
-    r.minimum = *home_ + Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
-                              d("safe_region_min_z_m"));
-    r.maximum = *home_ + Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
-                              d("safe_region_max_z_m"));
-    if (!r.valid() || !r.contains(*home_, *home_))
+    r.minimum = *px4_takeoff_anchor_ +
+                Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
+                     d("safe_region_min_z_m"));
+    r.maximum = *px4_takeoff_anchor_ +
+                Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
+                     d("safe_region_max_z_m"));
+    if (!r.valid() || !r.contains(*px4_takeoff_anchor_, *px4_takeoff_anchor_))
       throw std::invalid_argument("invalid declared safe region");
     out.safe_region = r;
   }
@@ -981,12 +985,14 @@ PlanningMap OffboardMissionNode::planning_domain_map() const {
             p.z() + res / 2 <= hi.z())
           m.free.insert(k);
       }
-  if (b("safe_region_enabled")) {
+  if (px4_takeoff_anchor_ && b("safe_region_enabled")) {
     DeclaredSafeRegion region;
-    region.minimum = *home_ + Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
-                                   d("safe_region_min_z_m"));
-    region.maximum = *home_ + Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
-                                   d("safe_region_max_z_m"));
+    region.minimum = *px4_takeoff_anchor_ +
+                     Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
+                          d("safe_region_min_z_m"));
+    region.maximum = *px4_takeoff_anchor_ +
+                     Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
+                          d("safe_region_max_z_m"));
     if (!region.valid())
       throw std::invalid_argument("invalid declared safe region");
     const auto stats = seed_declared_free(m, region);
@@ -994,8 +1000,11 @@ PlanningMap OffboardMissionNode::planning_domain_map() const {
     if (last_seed_revision != maps_.observation_revision) {
       last_seed_revision = maps_.observation_revision;
       std::fprintf(stderr,
-                   "safe_region_seed: min=[%.2f,%.2f,%.2f] max=[%.2f,%.2f,%.2f] "
+                   "safe_region_seed: anchor=[%.2f,%.2f,%.2f] "
+                   "min=[%.2f,%.2f,%.2f] max=[%.2f,%.2f,%.2f] "
                    "free_added=%zu occupied_inside=%zu\n",
+                   px4_takeoff_anchor_->x(), px4_takeoff_anchor_->y(),
+                   px4_takeoff_anchor_->z(),
                    region.minimum.x(), region.minimum.y(), region.minimum.z(),
                    region.maximum.x(), region.maximum.y(), region.maximum.z(),
                    stats.free_added, stats.occupied_cells);

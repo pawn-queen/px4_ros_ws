@@ -207,6 +207,7 @@ A 组在同一场景下 0 段腿、等待初扫覆盖率直至期限；B 组在 
 - 审计：`safe_region_seed: free_added=… occupied_inside=…`；
 - 单元测试：声明区域授权、区域外仍 unknown、occupied 否决（`test_p2_motion 85/85`）；
 - 飞行 `safe-region2`：`free_added=17538`、`occupied_inside=0`，声明生效；3 段腿仍在 0.26–0.48 m 量级，说明**声明区解决了“步长被 unknown 卡住”，但规划器仍偏好近处观察视点**，实际位移没有显著增加。
+- 参考帧修正：安全区锚点从地面 `home_` 改为**实测起飞悬停锚点**；`safe-region3` 中 `anchor=[-0.03,-0.05,4.97]`、区域 z=2.97–6.97、`free_added=24999`、`occupied_inside=0`，腿数由 3 增至 12，但步长仍为 0.38–1.12 m——声明区只解除了 unknown 否决，**选点仍由“可见未知体素最大化的近处视点”主导**。
 
 ## 未完成项
 
