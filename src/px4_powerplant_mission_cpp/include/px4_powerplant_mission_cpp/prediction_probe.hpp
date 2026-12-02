@@ -45,10 +45,11 @@ inline ProbeContradiction probe_plan_contradiction(
       for (int64_t y = first[1]; y <= last[1]; ++y)
         for (int64_t z = first[2]; z <= last[2]; ++z) {
           const Key k{int(x), int(y), int(z)};
-          const auto predicted = snapshot.cells.find(k);
-          if (predicted == snapshot.cells.end() ||
-              predicted->second.obstacle_probability > config.cell_threshold)
-            continue;
+          // Any occupied cell inside the active probe plan's safety boxes
+          // contradicts the evidence that authorized it, whether the cell was
+          // predicted-free or observed-free at authorization time. The boxes
+          // were clear then; an occupied observation now is the contradiction
+          // the ADR asks the runtime to count and stop on.
           ++out.checked_cells;
           if (map.occupied.count(k)) {
             out.found = true;
