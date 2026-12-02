@@ -76,6 +76,8 @@ python3 validation/sitl/inject_obstacle.py --world powerplant \
 
 `prepared_leg_probe` 事件现在会记录 `probe_predicted_keys`（探步允许进入的“仅预测”格），watcher 优先在该格中心注入障碍；`c-watch9` 本次无预测计划（严格路径），未触发。
 
+`c-watch10` 中 watcher 对一条 9.8 s 的预测腿（gen=33）在预测格中心注入障碍，随后任务状态显示 `MOTION_BRAKE_COMPLETE: MOTION_ADMISSION_CONTINUATION_BRAKING: UNKNOWN_MOTION_ENVELOPE` 并转入 RETURN_HOME：活动预测腿的续飞/停止复核在注入后制动并中止，未出现 PREDICTION_CONTRADICTION（障碍被观测为 occupied/unknown，而非“已授权预测格被观测为 occupied”的计数事件）。这是目前最接近“探针腿被新证据中止”的飞行证据。
+
 ## 阶段 3 飞行记录
 
 | 运行 | 内容 | 结果 |
