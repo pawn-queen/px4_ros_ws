@@ -239,6 +239,9 @@ private:
   // Proven strict HOLD stops, newest last; used for the bounded retreat when
   // no strictly certified return path exists.
   std::deque<std::pair<Vec3, double>> proven_stops_;
+  // Unknown cells that blocked more than once at this station; a repeated
+  // blocker forces a different viewpoint/search direction.
+  KeyMap<int> failed_cell_counts_;
   bool return_retreat_active_ = false;
   std::optional<Vec3> return_retreat_target_;
   double return_retreat_yaw_ = 0.;

@@ -198,6 +198,28 @@ void OffboardMissionNode::tick() {
       admission_retry_->blocked_route = {*position_, waypoints_[waypoint_]};
       admission_retry_->yaw_rad = motion_target_yaw_;
       admission_retry_->missing.insert(blockage->unknown_keys.begin(), blockage->unknown_keys.end());
+      // Same-cell-again policy: a cell that has now blocked twice forces a
+      // different viewpoint/search direction instead of retrying the same
+      // candidate until the station deadline.
+      bool repeated = false;
+      size_t counted = 0;
+      for (const auto &key : blockage->unknown_keys) {
+        if (counted++ >= 32)
+          break;
+        const int count = ++failed_cell_counts_[key];
+        if (count >= 2)
+          repeated = true;
+      }
+      if (failed_cell_counts_.size() > 1024)
+        failed_cell_counts_.clear();
+      if (repeated && !explore_global_search_) {
+        explore_global_search_ = true;
+        explore_plan_stamp_ = 0;
+        auto fields = object();
+        fields["reason"] = "same unknown cells blocked twice";
+        fields["station"] = vector_json(*position_, 6);
+        event("failed_cell_repeat", fields);
+      }
     }
     admission_approach_ = false;
     initial_scan_handoff_.reset();
