@@ -784,6 +784,41 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       fields["body_radius_m"] = number(in.limits.body_radius_m, 6);
       if (prepared_leg_)
         fields["route_back_enu_m"] = vector_json(prepared_leg_->plan->route.back(), 6);
+      // Cells the probe plan is allowed to enter only by prediction; the
+      // obstacle watcher targets one of them so an injected obstacle can
+      // actually contradict an active predicted envelope.
+      auto predicted_keys = array();
+      if (prepared_leg_ && prepared_leg_prediction_) {
+        const double resolution =
+            maps_.map.resolution > 0 ? maps_.map.resolution : .25;
+        const auto &route = prepared_leg_->plan->route;
+        for (size_t i = 1; i < route.size() && predicted_keys.size() < 6; ++i) {
+          const Vec3 a = route[i - 1], b = route[i];
+          const int samples =
+              std::max(1, int(std::ceil((b - a).norm() / (resolution * .5))));
+          for (int k = 0; k <= samples && predicted_keys.size() < 6; ++k) {
+            const Vec3 p = a + (b - a) * (double(k) / double(samples));
+            const Key key = powerplant::key(p, resolution);
+            const Vec3 lo =
+                Vec3(double(key[0]), double(key[1]), double(key[2])) * resolution;
+            const Vec3 hi = lo + Vec3::Constant(resolution);
+            if (maps_.map.occupied.count(key) || maps_.map.free.count(key))
+              continue;
+            if (in.domain.column &&
+                column_contains_cell(*in.domain.column, lo, hi))
+              continue;
+            const auto found = prepared_leg_prediction_->cells.find(key);
+            if (found == prepared_leg_prediction_->cells.end() ||
+                !found->second.connected_to_observed_free ||
+                found->second.obstacle_probability >
+                    prepared_leg_prediction_config_.cell_threshold)
+              continue;
+            predicted_keys.append(
+                vector_json(center(key, resolution), 6));
+          }
+        }
+      }
+      fields["probe_predicted_keys"] = predicted_keys;
       event("prepared_leg_probe", fields);
     }
     if (prepared_leg_ && prepared_leg_state_ &&

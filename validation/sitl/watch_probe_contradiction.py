@@ -10,6 +10,7 @@ predicted-free envelope while the leg is being flown.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -23,6 +24,24 @@ ADOPT = re.compile(
     r"loop_adopt_prepared: gen=(\d+) ok probe=1 "
     r"target=\[([-\d.]+),([-\d.]+),([-\d.]+)\] duration=([-\d.]+)")
 CONTRA = "PREDICTION_CONTRADICTION"
+
+
+def predicted_cell(run_dir: Path):
+    """Last predicted-only cell a probe plan is allowed to enter."""
+    path = run_dir / "events.jsonl"
+    if not path.exists():
+        return None
+    last = None
+    for line in path.read_text(errors="ignore").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") == "prepared_leg_probe":
+            keys = event.get("probe_predicted_keys") or []
+            if keys:
+                last = keys[0]
+    return tuple(float(x) for x in last) if last else None
 
 
 def spawn(world: str, pose: tuple[float, float, float], name: str,
@@ -74,7 +93,10 @@ def main() -> int:
                 if duration < args.min_duration_s:
                     continue
                 target = tuple(float(match.group(i)) for i in (2, 3, 4))
-                if current is None:
+                predicted = predicted_cell(args.mission_log.parent)
+                if predicted is not None:
+                    pose = predicted
+                elif current is None:
                     pose = target
                 else:
                     # Inject along the remaining probe path, not at its end, so
