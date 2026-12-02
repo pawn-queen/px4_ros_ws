@@ -371,13 +371,19 @@ void OffboardMissionNode::tick() {
         auto domain = motion_domain();
         auto limits = motion_limits();
         MotionState state = motion_state();
+        int probe_tried = 0;
+        std::string probe_reason;
+        bool probe_selected = false;
         for (const auto &candidate : first_leg_candidates(*position_, map, yaw_)) {
           if ((candidate.goal - *position_).norm() < d("target_acceptance_m"))
             continue;
+          ++probe_tried;
           auto probe = build_probe_plan(domain, state, {*position_, candidate.goal},
                                         yaw_, limits, snapshot, pc);
-          if (!probe.plan || probe.plan->route.size() < 2)
+          if (!probe.plan || probe.plan->route.size() < 2) {
+            probe_reason = probe.reason;
             continue;
+          }
           phase_ = Phase::Explore;
           waypoints_.assign(probe.plan->route.begin() + 1, probe.plan->route.end());
           waypoint_ = 0;
@@ -391,7 +397,14 @@ void OffboardMissionNode::tick() {
           fields["margin_m"] = number(candidate.margin_m, 3);
           event("probe_first_leg_selected", fields);
           publish_status();
-          return;
+          probe_selected = true;
+          break;
+        }
+        if (!probe_selected) {
+          auto fields = object();
+          fields["candidates"] = integer(probe_tried);
+          fields["reason"] = probe_reason;
+          event("probe_first_leg_unavailable", fields);
         }
       }
       enter_return("initial scan deadline: " + scan_wait_);
