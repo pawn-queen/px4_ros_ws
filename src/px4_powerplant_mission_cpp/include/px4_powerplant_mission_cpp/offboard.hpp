@@ -242,6 +242,8 @@ private:
   // Unknown cells that blocked more than once at this station; a repeated
   // blocker forces a different viewpoint/search direction.
   KeyMap<int> failed_cell_counts_;
+  int64_t admission_deadline_stay_ns_ = 0;
+  bool admission_deadline_handled_ = false;
   bool return_retreat_active_ = false;
   std::optional<Vec3> return_retreat_target_;
   double return_retreat_yaw_ = 0.;

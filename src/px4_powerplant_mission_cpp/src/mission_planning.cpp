@@ -2466,6 +2466,16 @@ bool OffboardMissionNode::update_admission_deadline() {
   if (!airborne_admission_enabled() || !admission_stay_.started_ns ||
       admission_stay_.remaining_s(ns()) > 0.)
     return false;
+  // One deadline handling per station: after enter_return() the normal return
+  // path owns the mission. Without this guard every tick re-emitted the
+  // fallback event and re-entered the same branch.
+  if (admission_deadline_stay_ns_ != admission_stay_.started_ns) {
+    admission_deadline_stay_ns_ = admission_stay_.started_ns;
+    admission_deadline_handled_ = false;
+  }
+  if (admission_deadline_handled_)
+    return false;
+  admission_deadline_handled_ = true;
   const auto report = motion_->report();
   if (!airborne_observation_ && report.mode == MotionMode::Tracking &&
       report.admission_generation && *report.admission_generation == motion_generation_)
