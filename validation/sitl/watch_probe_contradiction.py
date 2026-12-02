@@ -17,6 +17,8 @@ import tempfile
 import time
 from pathlib import Path
 
+SAMPLE = re.compile(
+    r"runtime_diag: .* sample=\[([-\d.]+),([-\d.]+),([-\d.]+)\]")
 ADOPT = re.compile(
     r"loop_adopt_prepared: gen=(\d+) ok probe=1 "
     r"target=\[([-\d.]+),([-\d.]+),([-\d.]+)\] duration=([-\d.]+)")
@@ -65,13 +67,24 @@ def main() -> int:
             print("CONTRADICTION OBSERVED", flush=True)
             return 0
         if not spawned:
+            samples = SAMPLE.findall(text)
+            current = (tuple(float(x) for x in samples[-1]) if samples else None)
             for match in ADOPT.finditer(text):
                 duration = float(match.group(5))
                 if duration < args.min_duration_s:
                     continue
-                pose = tuple(float(match.group(i)) for i in (2, 3, 4))
+                target = tuple(float(match.group(i)) for i in (2, 3, 4))
+                if current is None:
+                    pose = target
+                else:
+                    # Inject along the remaining probe path, not at its end, so
+                    # the obstacle appears inside the active predicted envelope
+                    # while the leg is still being flown.
+                    pose = tuple(current[i] + .4 * (target[i] - current[i])
+                                 for i in range(3))
                 print(f"probe leg gen={match.group(1)} duration={duration} "
-                      f"pose={pose}; spawning obstacle", flush=True)
+                      f"target={target} pose={pose}; spawning obstacle",
+                      flush=True)
                 if args.dry_run:
                     print("dry-run: obstacle would be spawned at", pose)
                     return 0

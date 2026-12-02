@@ -554,6 +554,9 @@ private:
   void update_landing();
   void prepare_explore();
   void prepare_return();
+  // Strict bounded retreat to an earlier proven HOLD when no certified return
+  // path exists. Returns true when a retreat leg was dispatched.
+  bool try_return_retreat();
   void prepare_target();
   void submit_plan(Phase phase, const Path &goals = {},
                    const std::vector<int> &ids = {});

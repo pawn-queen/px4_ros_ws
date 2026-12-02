@@ -1223,6 +1223,34 @@ void OffboardMissionNode::prepare_explore() {
   explore_wait_ = "planning next safe frontier viewpoint";
   submit_plan(Phase::Explore);
 }
+bool OffboardMissionNode::try_return_retreat() {
+  if (!position_ || return_retreat_active_ || return_retreat_attempts_ >= 2)
+    return false;
+  for (auto it = proven_stops_.rbegin(); it != proven_stops_.rend(); ++it) {
+    if ((it->first - *position_).norm() <= maps_.map.resolution)
+      continue;
+    auto retreat = build_motion_plan(motion_domain(), motion_state(),
+                                     {*position_, it->first}, it->second,
+                                     motion_limits());
+    if (!retreat.plan || retreat.plan->route.size() < 2)
+      continue;
+    ++return_retreat_attempts_;
+    return_retreat_active_ = true;
+    return_retreat_target_ = it->first;
+    return_retreat_yaw_ = it->second;
+    waypoints_.assign(retreat.plan->route.begin() + 1, retreat.plan->route.end());
+    waypoint_ = 0;
+    publish_path();
+    return_plan_stamp_ = 0;
+    auto p = object();
+    p["target_enu_m"] = vector_json(it->first, 6);
+    p["attempt"] = integer(return_retreat_attempts_);
+    event("return_retreat_started", p);
+    return true;
+  }
+  return false;
+}
+
 void OffboardMissionNode::prepare_return() {
   if (!position_ || !return_goal_)
     return;
@@ -1300,33 +1328,8 @@ void OffboardMissionNode::prepare_return() {
         return;
       note_airborne_blockage();
       // Bounded strict retreat: no fully certified return route from here.
-      // Fly a strictly proved short leg back to an earlier proven HOLD and
-      // retry the return from there.
-      if (!return_retreat_active_ && return_retreat_attempts_ < 2) {
-        for (auto it = proven_stops_.rbegin(); it != proven_stops_.rend(); ++it) {
-          if ((it->first - *position_).norm() <= maps_.map.resolution)
-            continue;
-          auto retreat = build_motion_plan(
-              motion_domain(), motion_state(), {*position_, it->first},
-              it->second, motion_limits());
-          if (!retreat.plan || retreat.plan->route.size() < 2)
-            continue;
-          ++return_retreat_attempts_;
-          return_retreat_active_ = true;
-          return_retreat_target_ = it->first;
-          return_retreat_yaw_ = it->second;
-          waypoints_.assign(retreat.plan->route.begin() + 1,
-                            retreat.plan->route.end());
-          waypoint_ = 0;
-          publish_path();
-          return_plan_stamp_ = 0;
-          auto p = object();
-          p["target_enu_m"] = vector_json(it->first, 6);
-          p["attempt"] = integer(return_retreat_attempts_);
-          event("return_retreat_started", p);
-          return;
-        }
-      }
+      if (try_return_retreat())
+        return;
       waypoints_.clear();
       explore_wait_ = "no known-free 3D return path; holding";
       if (result->revision != maps_.observation_revision)
@@ -2488,6 +2491,12 @@ bool OffboardMissionNode::update_admission_deadline() {
     admission_stay_ = {};
     prepare_return();
   } else {
+    // A retreat leg in flight owns the return; do not fault while it is being
+    // flown or its completion/retry would be pre-empted by the deadline tick.
+    if (return_retreat_active_)
+      return true;
+    if (try_return_retreat())
+      return true;
     fault(reason + "; no certified return, configured PX4 takeover required");
   }
   return true;
