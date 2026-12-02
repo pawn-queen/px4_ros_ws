@@ -1,5 +1,6 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
+#include "px4_powerplant_mission_cpp/safe_region.hpp"
 
 namespace powerplant {
 OffboardMissionNode::~OffboardMissionNode() { motion_.reset(); }
@@ -527,6 +528,16 @@ MotionSafetyDomain OffboardMissionNode::motion_domain() const {
     c.confirmed = true;
     out.column = c;
   }
+  if (home_ && b("safe_region_enabled")) {
+    DeclaredSafeRegion r;
+    r.minimum = *home_ + Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
+                              d("safe_region_min_z_m"));
+    r.maximum = *home_ + Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
+                              d("safe_region_max_z_m"));
+    if (!r.valid() || !r.contains(*home_, *home_))
+      throw std::invalid_argument("invalid declared safe region");
+    out.safe_region = r;
+  }
   out.authorization_revision = takeoff_authorization_revision_;
   out.certificate_kind = takeoff_safety_stage_;
   if (home_ && b("takeoff_ground_support_enabled") &&
@@ -819,8 +830,10 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
             const Vec3 hi = lo + Vec3::Constant(resolution);
             if (maps_.map.occupied.count(key) || maps_.map.free.count(key))
               continue;
-            if (in.domain.column &&
-                column_contains_cell(*in.domain.column, lo, hi))
+            if ((in.domain.column &&
+                 column_contains_cell(*in.domain.column, lo, hi)) ||
+                (in.domain.safe_region &&
+                 in.domain.safe_region->contains(lo, hi)))
               continue;
             const auto found = prepared_leg_prediction_->cells.find(key);
             if (found == prepared_leg_prediction_->cells.end() ||
@@ -968,6 +981,26 @@ PlanningMap OffboardMissionNode::planning_domain_map() const {
             p.z() + res / 2 <= hi.z())
           m.free.insert(k);
       }
+  if (b("safe_region_enabled")) {
+    DeclaredSafeRegion region;
+    region.minimum = *home_ + Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
+                                   d("safe_region_min_z_m"));
+    region.maximum = *home_ + Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
+                                   d("safe_region_max_z_m"));
+    if (!region.valid())
+      throw std::invalid_argument("invalid declared safe region");
+    const auto stats = seed_declared_free(m, region);
+    static int64_t last_seed_revision = -1;
+    if (last_seed_revision != maps_.observation_revision) {
+      last_seed_revision = maps_.observation_revision;
+      std::fprintf(stderr,
+                   "safe_region_seed: min=[%.2f,%.2f,%.2f] max=[%.2f,%.2f,%.2f] "
+                   "free_added=%zu occupied_inside=%zu\n",
+                   region.minimum.x(), region.minimum.y(), region.minimum.z(),
+                   region.maximum.x(), region.maximum.y(), region.maximum.z(),
+                   stats.free_added, stats.occupied_cells);
+    }
+  }
   // A derived planning view carries surveyed evidence; the receiver and its
   // published voxel map are never changed by this authorization.
   m.index.reset();

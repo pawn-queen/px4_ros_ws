@@ -2791,3 +2791,25 @@ TEST(P2ScanAction, PrefersVerticalBlindSpotsNearTheHeading) {
   EXPECT_GT(action.pitch_rad, .5);
   EXPECT_NEAR(action.cell.x(), .8, 1e-9);
 }
+
+TEST(MotionSafetyDomain, DeclaredSafeRegionAuthorizesUnobservedAir) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = {key(Vec3(-2, -2, -1), .25), key(Vec3(4, 4, 2), .25)};
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 3;
+  DeclaredSafeRegion region;
+  region.minimum = Vec3(-1, -1, -.5);
+  region.maximum = Vec3(2, 2, 1.5);
+  domain.safe_region = region;
+  const MotionSafetyBox inside{Vec3(.4, .4, .4), Vec3(.9, .9, .8)};
+  std::string reason;
+  EXPECT_TRUE(motion_box_is_authorized(domain, inside, 100000, &reason));
+  const MotionSafetyBox outside{Vec3(2.6, .4, .4), Vec3(3.1, .9, .8)};
+  EXPECT_FALSE(motion_box_is_authorized(domain, outside, 100000, &reason));
+  // An observed occupied cell always vetoes, even inside the declaration.
+  map->occupied.insert(key(Vec3(.6, .6, .6), .25));
+  EXPECT_FALSE(motion_box_is_authorized(domain, inside, 100000, &reason));
+}

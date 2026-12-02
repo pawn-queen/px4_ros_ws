@@ -120,6 +120,16 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // Stage-1 A/B switch: when false, the old full-coverage scan gate and the
   // planner-only first leg are restored.
   n.declare_parameter<bool>("first_leg_fast_path_enabled", true);
+  // Operator-declared, surveyed-clear AABB (ENU offsets from the takeoff
+  // anchor). Inside it cells are free unless observed occupied; this is a
+  // declared evidence class like the confirmed takeoff column.
+  n.declare_parameter<bool>("safe_region_enabled", false);
+  n.declare_parameter<double>("safe_region_min_x_m", -3.0);
+  n.declare_parameter<double>("safe_region_max_x_m", 3.0);
+  n.declare_parameter<double>("safe_region_min_y_m", -3.0);
+  n.declare_parameter<double>("safe_region_max_y_m", 3.0);
+  n.declare_parameter<double>("safe_region_min_z_m", -2.0);
+  n.declare_parameter<double>("safe_region_max_z_m", 2.0);
   n.declare_parameter<double>("prediction_probe_cell_threshold", .1);
   n.declare_parameter<bool>("motion_targeted_initial_scan_enabled", true);
   n.declare_parameter<double>("motion_tracking_soft_trigger_ratio", .60);

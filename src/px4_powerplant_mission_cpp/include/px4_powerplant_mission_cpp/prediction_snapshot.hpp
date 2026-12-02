@@ -290,10 +290,13 @@ inline ProbeAuthorization authorize_probe_box(
           out.failed_key = k;
           return out;
         }
-        if (domain.column && column_contains_cell(*domain.column, cell_min,
-                                                  cell_max)) {
-          // The confirmed takeoff column carries the same clearance evidence
-          // for the probe path as it does for the strict path.
+        if ((domain.column && column_contains_cell(*domain.column, cell_min,
+                                                   cell_max)) ||
+            (domain.safe_region &&
+             domain.safe_region->contains(cell_min, cell_max))) {
+          // The confirmed takeoff column and the operator-declared safe region
+          // carry the same clearance evidence for the probe path as for the
+          // strict path.
           ++out.observed_free_cells;
           continue;
         }

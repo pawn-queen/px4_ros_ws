@@ -197,6 +197,17 @@ A 组在同一场景下 0 段腿、等待初扫覆盖率直至期限；B 组在 
   - watcher 对 `gen=22`（14.7 s 预测腿）注入障碍，但未触发矛盾（障碍未落入活动盒/未被观测为 occupied）；
   - 运行仍停在 EXPLORE 的首段预检，期间反复采纳预测计划（397 次采纳、1 段腿），存在“反复接管但未起步”的抖动。
 
+## 声明安全区（实施）
+
+按评审决定实现 AABB 声明安全区（相对起飞锚点，参数 `safe_region_*`，默认关闭）：
+
+- 证据：`MotionSafetyDomain.safe_region`；严格 `authorize_box` 将区域内格视为与柱体同等的“声明可用”；探针授权、续飞证据、预测格判定同步识别；
+- 地图：`planning_domain_map()` 将区域内未被 occupied 的格注入 free；运行时会话只读声明，不改发布体素；
+- occupied 永远否决：区域内实测 occupied 立即通过安全盒/续飞检查制动；
+- 审计：`safe_region_seed: free_added=… occupied_inside=…`；
+- 单元测试：声明区域授权、区域外仍 unknown、occupied 否决（`test_p2_motion 85/85`）；
+- 飞行 `safe-region2`：`free_added=17538`、`occupied_inside=0`，声明生效；3 段腿仍在 0.26–0.48 m 量级，说明**声明区解决了“步长被 unknown 卡住”，但规划器仍偏好近处观察视点**，实际位移没有显著增加。
+
 ## 未完成项
 
 - 续飞统一（阶段 3）：切换点已实现、尚未接入任务层；接管一次（稳定参考编号 + 已证起始范围）未做；

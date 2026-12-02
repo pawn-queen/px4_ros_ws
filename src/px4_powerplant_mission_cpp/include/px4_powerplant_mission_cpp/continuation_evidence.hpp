@@ -36,7 +36,8 @@ inline bool path_is_probe_authorized(const Path &path,
       const Vec3 hi = lo + Vec3::Constant(resolution);
       if (domain.map->occupied.count(k))
         return false;
-      if (domain.column && column_contains_cell(*domain.column, lo, hi))
+      if ((domain.column && column_contains_cell(*domain.column, lo, hi)) ||
+          (domain.safe_region && domain.safe_region->contains(lo, hi)))
         continue;
       if (domain.map->free.count(k))
         continue;

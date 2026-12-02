@@ -311,11 +311,14 @@ bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
   }
   budget -= count;
   const bool entire_surveyed = domain.column && column_contains_shape(*domain.column, box);
+  const bool entire_declared = domain.safe_region && domain.safe_region->valid() &&
+      domain.safe_region->contains(box.minimum, box.maximum);
   const bool entire_supported = contact_kind(domain.certificate_kind) &&
       ground_geometry_valid(domain) && column_contains_shape(*domain.column, box, true,
           domain.ground_support->plane_z_m + domain.ground_support->plane_error_m);
-  if ((entire_surveyed || entire_supported) && (!domain.map || domain.map->occupied.empty()))
-    return true; // Complete surveyed shape, with no actual occupied veto to query.
+  if ((entire_surveyed || entire_declared || entire_supported) &&
+      (!domain.map || domain.map->occupied.empty()))
+    return true; // Complete surveyed/declared shape, with no occupied veto to query.
   bool contains_unknown = false;
   for (int64_t x = first[0]; x <= last[0]; ++x)
     for (int64_t y = first[1]; y <= last[1]; ++y)
@@ -337,9 +340,11 @@ bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
             domain.map->free.count(k);
         const bool surveyed =
             entire_surveyed || (domain.column && column_contains(*domain.column, minimum, maximum));
+        const bool declared = entire_declared || (domain.safe_region &&
+            domain.safe_region->contains(minimum, maximum));
         const bool supported = entire_supported || (contact_kind(domain.certificate_kind) &&
                                ground_contains(domain, minimum, maximum));
-        if (!observed && !surveyed && !supported) {
+        if (!observed && !surveyed && !declared && !supported) {
           if (missing && domain.map && domain.map_fresh) {
             missing->record(k);
             contains_unknown = true;

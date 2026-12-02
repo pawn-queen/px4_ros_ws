@@ -979,8 +979,10 @@ void OffboardMissionNode::prepare_explore() {
           const bool occupied = domain.map && domain.map->occupied.count(key);
           const bool column = domain.column &&
                               column_contains_cell(*domain.column, lo, hi);
+          const bool declared = domain.safe_region &&
+                                domain.safe_region->contains(lo, hi);
           const bool free = domain.map && domain.map->free.count(key);
-          if (occupied || (!column && !free))
+          if (occupied || (!column && !declared && !free))
             unconfirmed = true;
         }
         previous = target;

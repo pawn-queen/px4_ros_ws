@@ -110,9 +110,25 @@ struct GroundSupportAuthorization {
   int64_t armed_ros_ns = 0, armed_steady_ns = 0;
 };
 
+// Operator-declared, surveyed-clear airspace (AABB, ENU). Cells inside are
+// treated as strictly admissible like the confirmed column; an observed
+// occupied cell always vetoes and revocation is automatic through the map.
+struct DeclaredSafeRegion {
+  Vec3 minimum = Vec3::Zero(), maximum = Vec3::Zero();
+  bool valid() const {
+    return minimum.allFinite() && maximum.allFinite() &&
+           (minimum.array() <= maximum.array()).all();
+  }
+  bool contains(const Vec3 &lo, const Vec3 &hi) const {
+    return valid() && (lo.array() >= minimum.array()).all() &&
+           (hi.array() <= maximum.array()).all();
+  }
+};
+
 struct MotionSafetyDomain {
   std::shared_ptr<const PlanningMap> map;
   std::optional<ConfirmedColumn> column;
+  std::optional<DeclaredSafeRegion> safe_region;
   bool map_fresh = false;
   int64_t epoch = 0, revision = 0;
   MotionCertificateKind certificate_kind = MotionCertificateKind::AirborneStrict;
