@@ -236,6 +236,13 @@ private:
   std::deque<FusedDepthEvidence> admission_depth_evidence_;
   int64_t explore_revision_ = -1, return_revision_ = -1, target_revision_ = -1;
   int64_t explore_task_started_ = 0, explore_task_steady_ = 0;
+  // Proven strict HOLD stops, newest last; used for the bounded retreat when
+  // no strictly certified return path exists.
+  std::deque<std::pair<Vec3, double>> proven_stops_;
+  bool return_retreat_active_ = false;
+  std::optional<Vec3> return_retreat_target_;
+  double return_retreat_yaw_ = 0.;
+  int return_retreat_attempts_ = 0;
   int64_t explore_plan_stamp_ = 0, return_plan_stamp_ = 0,
           target_plan_stamp_ = 0;
   bool planning_ = false;

@@ -634,6 +634,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         ++hover_reference_serial_;
         last_hold_position_ = report.sample.position_enu;
         last_hold_yaw_ = report.sample.yaw_rad;
+        if (report.certificate_kind == MotionCertificateKind::AirborneStrict) {
+          if (proven_stops_.empty() ||
+              (proven_stops_.back().first - last_hold_position_).norm() >
+                  maps_.map.resolution)
+            proven_stops_.emplace_back(last_hold_position_, last_hold_yaw_);
+          while (proven_stops_.size() > 8)
+            proven_stops_.pop_front();
+        }
       }
       last_hold_valid_ = true;
     } else {

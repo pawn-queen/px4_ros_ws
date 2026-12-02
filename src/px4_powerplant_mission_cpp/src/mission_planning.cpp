@@ -1226,6 +1226,20 @@ void OffboardMissionNode::prepare_explore() {
 void OffboardMissionNode::prepare_return() {
   if (!position_ || !return_goal_)
     return;
+  if (return_retreat_active_) {
+    if (motion_stopped() && return_retreat_target_ &&
+        (*return_retreat_target_ - *position_).norm() <=
+            std::max(.15, d("target_acceptance_m"))) {
+      return_retreat_active_ = false;
+      return_retreat_target_.reset();
+      waypoints_.clear();
+      waypoint_ = 0;
+      return_plan_stamp_ = 0;
+      event("return_retreat_complete");
+    } else {
+      return;
+    }
+  }
   if (reached(*return_goal_) && motion_stopped()) {
     // Require a short verified stop at the return target before landing: the
     // stop is part of the return evidence and must not collapse into the same
@@ -1285,6 +1299,34 @@ void OffboardMissionNode::prepare_return() {
       if (begin_airborne_observation(*result))
         return;
       note_airborne_blockage();
+      // Bounded strict retreat: no fully certified return route from here.
+      // Fly a strictly proved short leg back to an earlier proven HOLD and
+      // retry the return from there.
+      if (!return_retreat_active_ && return_retreat_attempts_ < 2) {
+        for (auto it = proven_stops_.rbegin(); it != proven_stops_.rend(); ++it) {
+          if ((it->first - *position_).norm() <= maps_.map.resolution)
+            continue;
+          auto retreat = build_motion_plan(
+              motion_domain(), motion_state(), {*position_, it->first},
+              it->second, motion_limits());
+          if (!retreat.plan || retreat.plan->route.size() < 2)
+            continue;
+          ++return_retreat_attempts_;
+          return_retreat_active_ = true;
+          return_retreat_target_ = it->first;
+          return_retreat_yaw_ = it->second;
+          waypoints_.assign(retreat.plan->route.begin() + 1,
+                            retreat.plan->route.end());
+          waypoint_ = 0;
+          publish_path();
+          return_plan_stamp_ = 0;
+          auto p = object();
+          p["target_enu_m"] = vector_json(it->first, 6);
+          p["attempt"] = integer(return_retreat_attempts_);
+          event("return_retreat_started", p);
+          return;
+        }
+      }
       waypoints_.clear();
       explore_wait_ = "no known-free 3D return path; holding";
       if (result->revision != maps_.observation_revision)
