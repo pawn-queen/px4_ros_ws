@@ -593,6 +593,21 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       std::abs(wrap_pi(command_yaw - motion_target_yaw_)) > .02 ||
       permit != motion_permit_)
     ++motion_generation_;
+  // A prediction contradiction disables prediction at the current station.
+  // A new station (different target) re-enables it: the contradiction path
+  // itself is stopped and re-planned, so the strict evidence is re-established
+  // at the new viewpoint instead of keeping prediction off for the rest of the
+  // flight.
+  if (prediction_disabled_station_ && last_motion_target_valid_ &&
+      (command_target - last_motion_target_).norm() > maps_.map.resolution) {
+    prediction_disabled_station_ = false;
+    auto p = object();
+    p["reason"] = "new station after a prediction contradiction";
+    p["target_enu_m"] = vector_json(command_target, 6);
+    event("prediction_station_retry", p);
+  }
+  last_motion_target_ = command_target;
+  last_motion_target_valid_ = true;
   motion_target_ = command_target;
   motion_target_yaw_ = command_yaw;
   motion_permit_ = permit;

@@ -332,6 +332,8 @@ private:
   PredictionConfig prepared_leg_prediction_config_;
   int prediction_contradictions_ = 0;
   bool prediction_disabled_station_ = false;
+  Vec3 last_motion_target_ = Vec3::Zero();
+  bool last_motion_target_valid_ = false;
   bool prediction_contradiction_active_ = false;
   int64_t scan_move_started_ = 0;
   std::optional<Vec3> scan_original_anchor_;
