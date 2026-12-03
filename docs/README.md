@@ -18,7 +18,7 @@
 | 查历史 P0/P1/P2 | [设计文档](design)、[验证记录](validation)、[历史](history) |
 | 做研究/实验 | [研究文档](research) |
 | 参与开发/CI/发布 | [CONTRIBUTING](CONTRIBUTING.md)、[CI 架构](CI_ARCHITECTURE.md)、[分支规范](BRANCHING.md)、[发布流程](RELEASE_PROCESS.md) |
-| 用 Agent 工作 | [AGENTS.md](../AGENTS.md)、[领域文档说明](agents/domain.md)、[改动与验证流程](agents/workflows/change-and-verify.md) |
+| 用 Agent 工作 | [AGENTS.md](../AGENTS.md)、[领域文档说明](agents/domain.md)、[改动与验证流程](agents/workflows/change-and-verify.md)、[远端构建与测试](agents/workflows/remote-build-test.md) |
 
 ## 文档分类
 

@@ -29,7 +29,7 @@ git status --short -- src/px4_powerplant_mission
 
 ## 3. 验证
 
-修改纯计算逻辑后运行包内测试；新增计算行为时补充有意义的测试：
+本机只跑不依赖 ROS 的纯计算测试（见下）；出现 Python 包、C++、ROS 话题、PX4 接口或飞行行为改动时，构建、gtest 与 SITL 全部转到 HP 主工作树，流程见 [远端构建与测试](remote-build-test.md)。不要在本机运行 `colcon build`、`ctest`、launch 或 SITL。
 
 ```bash
 cd /home/pawn/px4_ros_ws
@@ -37,17 +37,6 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src/px4_powerplant_mission \
   python3 -m pytest -p no:cacheprovider -q src/px4_powerplant_mission/test/test_core_math.py
 ```
 
-修改 Python 节点、参数、launch 或打包配置后，用系统 Python 构建本包：
+在 HP 上用 `cmake --build build/px4_powerplant_mission_cpp -j5` + `cmake --install` 构建，直接运行 gtest 二进制，并按需跑 SITL；先在默认配置下检查 Gazebo 真值、`/uwb/pose`、定位和 external vision 是否持续发布，再按需要显式启用 `use_yolo:=true`、`use_control:=true`。控制节点启动后默认仍不会执行任务；只有需要验证完整飞行流程时才调用 `/start_powerplant_mission`，并观察 `/powerplant/control/mission_status` 与安全状态。传感器话题缺失时按 README 检查 `gz_sensor_bridge.launch.py`。
 
-```bash
-cd /home/pawn/px4_ros_ws
-deactivate 2>/dev/null || true
-source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install --packages-select px4_powerplant_mission \
-  --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
-source install/setup.bash
-```
-
-涉及 ROS 话题、PX4 接口或飞行行为时，再按 README 的顺序启动 DDS Agent、PX4/Gazebo 和任务栈做仿真验证。先在默认配置下检查 Gazebo 真值、`/uwb/pose`、定位和 external vision 是否持续发布，再按需要显式启用 `use_yolo:=true`、`use_control:=true`。控制节点启动后默认仍不会执行任务；只有需要验证完整飞行流程时才调用 `/start_powerplant_mission`，并观察 `/powerplant/control/mission_status` 与安全状态。传感器话题缺失时按 README 检查 `gz_sensor_bridge.launch.py`。
-
-最后检查 `git diff --check -- src/px4_powerplant_mission`，报告验证结果及尚未覆盖的运行场景。
+源码改动在本机提交并推送到 GitHub；HP 不产生提交。最后检查 `git diff --check`，报告 HP 上的命令、结果及尚未覆盖的运行场景。
