@@ -1,7 +1,16 @@
 #include "px4_powerplant_mission_cpp/map_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/planning_index.hpp"
+#include "px4_powerplant_mission_cpp/ray_evidence_wire.hpp"
+#include <utility>
 namespace powerplant {
+namespace {
+bool same_ray_match(const MapRayEvidenceMatch &a, const MapRayEvidenceMatch &b) {
+  return a.epoch == b.epoch && a.sequence == b.sequence &&
+         a.stamp == b.stamp && a.revision == b.revision &&
+         a.count == b.count && a.fingerprint == b.fingerprint;
+}
+}
 bool MapSnapshotReceiver::update_status(const std::string &text, int64_t now,
                                         int64_t monotonic_now) {
   if (!monotonic_now)
@@ -56,6 +65,8 @@ bool MapSnapshotReceiver::update_status(const std::string &text, int64_t now,
     map.resolution = retired->map.resolution;
     retired_geometry_.push_back(std::move(retired));
     committed_evidence_.reset();
+    committed_ray_match_.reset();
+    ray_evidence_.reset();
     committed_status_sequence_ = 0;
     ++observation_revision;
     deltas_.clear();
@@ -140,6 +151,13 @@ bool MapSnapshotReceiver::commit(const std::string &frame, int64_t now,
   if (int64_t(rows.size()) != expected)
     return false;
   Keys observed, free, occupied;
+  // Counts are validated against the decoded sets below; here they only size
+  // the tables, capped by the decoded row count.
+  observed.reserve(rows.size());
+  free.reserve(size_t(std::clamp<int64_t>(p["free_voxel_count"].asInt64(), 0,
+                                          int64_t(rows.size()))));
+  occupied.reserve(size_t(std::clamp<int64_t>(
+      p["occupied_voxel_count"].asInt64(), 0, int64_t(rows.size()))));
   std::optional<Bounds> decoded_bounds;
   for (const auto &row : rows) {
     Vec3 v(row[0], row[1], row[2]);
@@ -217,6 +235,18 @@ bool MapSnapshotReceiver::commit(const std::string &frame, int64_t now,
       pose_sample, pose_received, depth_sample, lidar_sample, depth_received,
       lidar_received, depth_received_steady, lidar_received_steady};
   committed_status_sequence_ = status_sequence;
+  committed_ray_match_.reset();
+  ray_evidence_.reset();
+  const auto &ray_revision = p["ray_evidence_revision"];
+  const auto &ray_count = p["ray_evidence_count"];
+  const auto &ray_fingerprint = p["ray_evidence_fingerprint"];
+  if (ray_revision.isInt64() && ray_revision.asInt64() >= 0 &&
+      ray_count.isInt64() && ray_count.asInt64() >= 0 &&
+      uint64_t(ray_count.asInt64()) <= maximum_sensor_rays &&
+      ray_fingerprint.isString() && !ray_fingerprint.asString().empty())
+    committed_ray_match_ = MapRayEvidenceMatch{
+        map_epoch, status_sequence, ts, ray_revision.asInt64(),
+        ray_count.asInt64(), ray_fingerprint.asString()};
   complete = true;
   cloud.reset();
   status.reset();
@@ -312,6 +342,8 @@ bool MapSnapshotReceiver::adopt_geometry(MapSnapshotReceiver &decoded,
   std::swap(delta_cells_, decoded.delta_cells_);
   std::swap(delta_floor_, decoded.delta_floor_);
   std::swap(committed_evidence_, decoded.committed_evidence_);
+  std::swap(committed_ray_match_, decoded.committed_ray_match_);
+  std::swap(ray_evidence_, decoded.ray_evidence_);
   revision = decoded.revision;
   observation_revision = decoded.observation_revision;
   stamp = decoded.stamp;
@@ -322,6 +354,38 @@ bool MapSnapshotReceiver::adopt_geometry(MapSnapshotReceiver &decoded,
   return true;
 }
 
+std::optional<MapRayEvidenceRequest> MapSnapshotReceiver::make_ray_request(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr &payload,
+    const std::string &frame) const {
+  if (!complete || !localization_healthy || !committed_ray_match_ || !payload)
+    return {};
+  const auto &match = *committed_ray_match_;
+  if (match.epoch != map_epoch || match.sequence != committed_status_sequence_ ||
+      payload->header.frame_id != frame ||
+      stamp_ns(payload->header.stamp) != match.stamp ||
+      payload->height != 1 || payload->width != uint64_t(match.count) ||
+      !ray_wire_matches_identity(*payload, match.epoch, match.sequence))
+    return {};
+  return MapRayEvidenceRequest{match, payload};
+}
+
+bool MapSnapshotReceiver::adopt_ray_evidence(MapRayEvidenceResult result) {
+  if (!complete || !localization_healthy || !committed_ray_match_ ||
+      !result.evidence || !same_ray_match(*committed_ray_match_, result.match) ||
+      result.evidence->epoch != result.match.epoch ||
+      result.evidence->status_sequence != result.match.sequence ||
+      result.evidence->stamp_ns != result.match.stamp ||
+      result.evidence->revision != result.match.revision ||
+      result.evidence->rays.size() != uint64_t(result.match.count))
+    return false;
+  ray_evidence_ = std::move(result.evidence);
+  return true;
+}
+
+std::shared_ptr<const SensorRaySnapshot> MapSnapshotReceiver::ray_evidence() const {
+  return complete && localization_healthy ? ray_evidence_ : nullptr;
+}
+
 std::vector<std::shared_ptr<MapSnapshotReceiver>>
 MapSnapshotReceiver::take_retired_geometry() {
   std::vector<std::shared_ptr<MapSnapshotReceiver>> retired;
@@ -329,7 +393,8 @@ MapSnapshotReceiver::take_retired_geometry() {
   return retired;
 }
 
-AsyncMapCommitter::AsyncMapCommitter() : thread_([this] { run(); }) {}
+AsyncMapCommitter::AsyncMapCommitter()
+    : thread_([this] { run(); }), rays_thread_([this] { run_rays(); }) {}
 AsyncMapCommitter::~AsyncMapCommitter() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -337,7 +402,9 @@ AsyncMapCommitter::~AsyncMapCommitter() {
     ++generation_;
   }
   ready_.notify_one();
+  rays_ready_.notify_one();
   thread_.join();
+  rays_thread_.join();
 }
 void AsyncMapCommitter::submit(MapCommitRequest request) {
   {
@@ -348,6 +415,17 @@ void AsyncMapCommitter::submit(MapCommitRequest request) {
     pending_ = Pending{generation_, std::move(request)};
   }
   ready_.notify_one();
+}
+void AsyncMapCommitter::submit_rays(MapRayEvidenceRequest request) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_rays_ = std::move(request);
+  }
+  rays_ready_.notify_one();
+}
+std::optional<MapRayEvidenceResult> AsyncMapCommitter::take_rays() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return std::exchange(ray_result_, std::nullopt);
 }
 std::optional<MapCommitResult> AsyncMapCommitter::take() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -368,6 +446,8 @@ void AsyncMapCommitter::cancel() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++generation_;
     pending_.reset();
+    pending_rays_.reset();
+    ray_result_.reset();
     if (result_ && result_->decoded) retired_.push_back(std::move(result_->decoded));
     result_.reset();
   }
@@ -441,6 +521,34 @@ void AsyncMapCommitter::run() {
       }
     }
     // Replaced/cancelled output containers also retire on this thread.
+  }
+}
+
+void AsyncMapCommitter::run_rays() {
+  for (;;) {
+    MapRayEvidenceRequest request;
+    uint64_t generation;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      rays_ready_.wait(lock, [this] { return stop_ || pending_rays_; });
+      if (stop_)
+        return;
+      request = std::move(*pending_rays_);
+      pending_rays_.reset();
+      generation = generation_;
+    }
+    MapRayEvidenceResult result{std::move(request.match), {}};
+    try {
+      auto decoded = decode_ray_evidence(*request.cloud, result.match.epoch,
+                                         result.match.revision, result.match.sequence);
+      if (decoded && cloud_fingerprint(*request.cloud) == result.match.fingerprint)
+        result.evidence = std::move(decoded);
+    } catch (const std::exception &) {
+      // Optional evidence never invalidates an independently committed map.
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (generation == generation_)
+      ray_result_ = std::move(result);
   }
 }
 } // namespace powerplant

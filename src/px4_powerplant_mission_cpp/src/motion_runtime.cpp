@@ -1,6 +1,7 @@
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
 #include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
+#include <utility>
 
 namespace powerplant {
 namespace {
@@ -78,9 +79,16 @@ bool same_column(const std::optional<ConfirmedColumn> &a,
                 a->z_max_m == b->z_max_m && a->confirmed == b->confirmed);
 }
 
+bool same_safe_region(const std::optional<DeclaredSafeRegion> &a,
+                      const std::optional<DeclaredSafeRegion> &b) {
+  return bool(a) == bool(b) &&
+      (!a || (a->minimum == b->minimum && a->maximum == b->maximum));
+}
+
 bool same_domain(const MotionSafetyDomain &a, const MotionSafetyDomain &b) {
   return a.map == b.map && a.epoch == b.epoch && a.revision == b.revision &&
          a.map_fresh == b.map_fresh && same_column(a.column, b.column) &&
+         same_safe_region(a.safe_region, b.safe_region) &&
          same_motion_authorization(a,b);
 }
 
@@ -136,6 +144,57 @@ bool publication_context_matches(const MotionRuntimeInput &source,
         motion_position_axis_sigma_m(source.state).array()).all() &&
        (motion_velocity_axis_sigma_mps(latest.state).array() <=
         motion_velocity_axis_sigma_mps(source.state).array()).all();
+}
+
+bool rolling_context_matches(const MotionRuntimeInput &source,
+                             const MotionRuntimeInput &latest) {
+  return source.rolling && source.rolling == latest.rolling &&
+      latest.enabled && latest.permit && !latest.px4_takeoff &&
+      latest.state.healthy && !latest.admission_preflight &&
+      latest.domain.map_fresh && latest.domain.map && source.domain.map &&
+      source.session == latest.session && source.generation == latest.generation &&
+      source.target == latest.target && source.target_yaw == latest.target_yaw &&
+      source.state.epoch == latest.state.epoch &&
+      source.domain.epoch == latest.domain.epoch &&
+      source.domain.map->resolution == latest.domain.map->resolution &&
+      same_column(source.domain.column, latest.domain.column) &&
+      same_safe_region(source.domain.safe_region, latest.domain.safe_region) &&
+      same_motion_authorization(source.domain, latest.domain) &&
+      same_admission_intent(source, latest) &&
+      same_limits(source.limits, latest.limits);
+}
+
+// The worker proves the real return trajectory first. Collect its intersected
+// cells so a later map update can be checked without replanning on the 50 Hz
+// loop. Free evidence seen in the proof map stays a dependency; cells inside
+// a surveyed region with no free reading depend on its unchanged geometry.
+bool collect_return_dependencies(const MotionPlan &plan, const PlanningMap &map,
+                                 size_t budget, Keys &footprint, Keys &free,
+                                 const Cancel &cancel) {
+  const double resolution = map.resolution;
+  const double epsilon = 1e-9 * std::max(1., resolution);
+  for (const auto &box : plan.safety_boxes) {
+    check_cancel(cancel);
+    const Key first = key(box.minimum - Vec3::Constant(epsilon), resolution);
+    const Key last = key(box.maximum + Vec3::Constant(epsilon), resolution);
+    for (int64_t x = first[0]; x <= last[0]; ++x)
+      for (int64_t y = first[1]; y <= last[1]; ++y)
+        for (int64_t z = first[2]; z <= last[2]; ++z) {
+          const Key cell{int(x), int(y), int(z)};
+          const Vec3 lower = Vec3(double(x), double(y), double(z)) * resolution;
+          if (!motion_box_intersects_cell(box, lower,
+                                        lower + Vec3::Constant(resolution),
+                                        epsilon))
+            continue;
+          if (!footprint.insert(cell).second)
+            continue;
+          if (footprint.size() > budget)
+            return false;
+          if (inside(cell, map.bounds) && map.free.count(cell))
+            free.insert(cell);
+        }
+  }
+  return !footprint.empty();
 }
 }
 
@@ -226,6 +285,7 @@ void MotionRuntime::disable() {
     std::lock_guard<std::mutex> lock(mutex_);
     previous = std::move(input_);
     report_ = {};
+    rolling_report_ = {};
     takeoff_report_.reset();
     planning_budget_.reset();
     strict_promotion_.reset();
@@ -238,6 +298,16 @@ void MotionRuntime::disable() {
 MotionUpdate MotionRuntime::report() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return report_;
+}
+
+std::optional<MotionProbeAcceptance> MotionRuntime::take_probe_acceptance() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return std::exchange(probe_acceptance_, std::nullopt);
+}
+
+MotionRollingStatus MotionRuntime::rolling_report() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return rolling_report_;
 }
 
 std::optional<Px4TakeoffUpdate> MotionRuntime::takeoff_report() const {
@@ -255,6 +325,7 @@ bool MotionRuntime::same_planning_context(
          same_limits(physical_limits, input.limits) &&
          same_strict_limits(budget.strict_limits, input.strict_limits) &&
          same_column(budget.column, input.domain.column) &&
+         same_safe_region(budget.safe_region, input.domain.safe_region) &&
          budget.certificate_kind==input.domain.certificate_kind &&
          budget.authorization_revision==input.domain.authorization_revision &&
          same_ground_support(budget.ground_support,input.domain.ground_support);
@@ -422,12 +493,49 @@ void MotionRuntime::work_loop() {
         if (!result.prepared.plan && preview_rejected)
           result.prepared.reason = "REFERENCE_GOVERNOR_NO_CANDIDATE";
         }
-      } else {
+      } else if (work.kind == WorkKind::Validate) {
         const double elapsed = std::max(
             0., (clock_() - work.validation.start_ros_ns) * 1e-9);
         result.authorized = motion_plan_is_authorized(
             work.input->domain, *work.validation.plan, elapsed,
             work.input->limits, &result.reason, cancelled);
+      } else {
+        const auto &request = *work.input->rolling;
+        const auto &domain = work.input->domain;
+        if (!std::isfinite(request.remaining_s) || request.remaining_s <= 0. ||
+            !std::isfinite(request.return_budget_s) || request.return_budget_s < 0. ||
+            request.return_path.size() < 2 ||
+            (request.return_path.front() - request.goal).norm() > 1e-9) {
+          result.reason = "MOTION_ROLLING_RETURN_INTENT_INVALID";
+        } else {
+          auto next = build_rolling_motion_plan(
+              domain, work.anchor, *work.rolling_anchor, request.goal,
+              request.goal_yaw, work.rolling_limits, cancelled);
+          if (next.plan) {
+            MotionState terminal = work.anchor;
+            terminal.position_enu = request.goal;
+            terminal.velocity_enu.setZero();
+            terminal.yaw_rad = request.goal_yaw;
+            terminal.yaw_rate_radps = 0.;
+            const auto retreat = build_motion_plan(
+                domain, terminal, request.return_path, request.goal_yaw,
+                work.rolling_limits, cancelled);
+            if (!retreat.plan ||
+                (retreat.plan->route.back() - request.return_path.back()).norm() > 1e-9)
+              result.reason = "MOTION_ROLLING_RETURN_UNAUTHORIZED: " + retreat.reason;
+            else if (!collect_return_dependencies(
+                         *retreat.plan, *domain.map, work.rolling_limits.max_check_voxels,
+                         result.rolling_return_cells, result.rolling_return_free,
+                         cancelled))
+              result.reason = "MOTION_ROLLING_RETURN_CHECK_BUDGET";
+            else {
+              result.rolling_return_duration_s = retreat.plan->duration_s;
+              result.rolling_plan = std::make_shared<const MotionPlan>(std::move(*next.plan));
+            }
+          } else {
+            result.reason = std::move(next.reason);
+          }
+        }
       }
     } catch (const std::exception &exception) {
       result.prepared.reason = result.reason = exception.what();
@@ -447,6 +555,23 @@ void MotionRuntime::run() {
   bool just_picked = false;
   int64_t runtime_diag_next_steady = 0;
   std::optional<Work> active_work;
+  std::optional<WorkResult> ready_rolling;
+  uint64_t execution_serial = 0;
+  std::optional<uint64_t> rolled_generation;
+  MotionRollingStatus rolling_status;
+  const auto retire_rolling = [&] {
+    if (ready_rolling)
+      retire_input(ready_rolling->work.input);
+    ready_rolling.reset();
+  };
+  const auto answer_rolling = [&](const MotionRollingRequest &request, bool adopted,
+                                  std::string reason) {
+    rolling_status.result_id = request.id;
+    rolling_status.splice_ros_ns = 0;
+    rolling_status.accepted = adopted;
+    rolling_status.reason = std::move(reason);
+    rolling_status.goal = request.goal;
+  };
   std::shared_ptr<const MotionRuntimeInput> accepted_context;
   double accepted_position_sigma = inf, accepted_velocity_sigma = inf;
   Vec3 accepted_position_axes = Vec3::Constant(inf),
@@ -507,6 +632,7 @@ void MotionRuntime::run() {
         accepted_position_axes = externally_accepted_axes_;
         accepted_velocity_axes = externally_accepted_velocity_axes_;
         externally_accepted_generation_.reset();
+        ++execution_serial;
         just_picked = true;
         std::fprintf(stderr, "sync_pickup: gen=%llu\n",
                      (unsigned long long)accepted);
@@ -519,6 +645,7 @@ void MotionRuntime::run() {
       initialized = false;
       outstanding = 0;
       retire_work(active_work);
+      retire_rolling();
       retire_input(accepted_context);
       retire_input(completed_preparation_context);
       stopped_since = 0;
@@ -536,6 +663,7 @@ void MotionRuntime::run() {
           cancel_work();
           outstanding = 0;
           retire_work(active_work);
+          retire_rolling();
           retire_input(accepted_context);
           retire_input(completed_preparation_context);
           initialized = false;
@@ -567,6 +695,7 @@ void MotionRuntime::run() {
               reset_serial_ == observed_reset) {
             takeoff_report_ = update;
             report_ = {}; // A fixed position target is never a strict certificate.
+            rolling_report_ = {};
             if (update.request_land) {
               if (!takeoff_land_sent && land_) land_(now);
               takeoff_land_sent = true;
@@ -594,6 +723,9 @@ void MotionRuntime::run() {
         cancel_work();
         outstanding = 0;
         retire_work(active_work);
+        retire_rolling();
+        rolling_status = {};
+        rolled_generation.reset();
         retire_input(accepted_context);
         retire_input(completed_preparation_context);
         executor_.reset(checked_state, in->limits);
@@ -626,31 +758,41 @@ void MotionRuntime::run() {
         throw std::invalid_argument("INVALID_MOTION_SETTLE_DWELL");
       if (completed_preparation_context && !publication_context_matches(*completed_preparation_context, *in))
         retire_input(completed_preparation_context);
-      if (active_work &&
-          !publication_context_matches(*active_work->input, *in)) {
+      const auto work_matches = [&](const Work &work) {
+        return work.kind == WorkKind::Rolling
+            ? rolling_context_matches(*work.input, *in)
+            : publication_context_matches(*work.input, *in);
+      };
+      if (active_work && !work_matches(*active_work)) {
         cancel_work();
         outstanding = 0;
         retire_work(active_work);
       }
       auto result = take_work_result();
       if (result && (result->work.serial != outstanding ||
-                     !publication_context_matches(*result->work.input, *in))) {
+                     !work_matches(result->work))) {
         retire_input(result->work.input);
         result.reset();
       }
       if (result) {
         outstanding = 0;
         retire_work(active_work);
-        if (result->work.kind == WorkKind::Validate)
+        if (result->work.kind == WorkKind::Validate) {
           executor_.complete_validation(result->work.validation.serial,
                                         in->domain, result->authorized,
                                         result->reason);
+        } else if (result->work.kind == WorkKind::Rolling) {
+          retire_rolling();
+          ready_rolling = std::move(result);
+          result.reset();
+        }
       }
       // Same-cycle adoption of a caller-proved leg. It runs here, in the 50Hz
       // thread that owns the executor, so the accepted generation is set before
       // any route-transition or uncertainty stop sees the input.
       if (in->prepared && in->prepared->plan && in->permit &&
-          !in->admission_preflight && accepted != in->generation) {
+          !in->admission_preflight && accepted != in->generation &&
+          rolled_generation != in->generation) {
         MotionUpdate hold;
         {
           std::lock_guard<std::mutex> lock(mutex_);
@@ -677,6 +819,7 @@ void MotionRuntime::run() {
                                         in->prediction.get(),
                                         &in->prediction_config)) {
             accepted = in->generation;
+            ++execution_serial;
             latch_block_ = false;
             have_last_prepared_ = true;
             last_prepared_serial_ = in->reference_serial;
@@ -692,6 +835,10 @@ void MotionRuntime::run() {
               accepted_prediction_config_ = in->prediction_config;
               accepted_probe_plan_ =
                   std::make_shared<const MotionPlan>(*in->prepared->plan);
+              {
+                std::lock_guard<std::mutex> lock(mutex_);
+                probe_acceptance_ = MotionProbeAcceptance{execution_serial, in};
+              }
             } else {
               accepted_prediction_.reset();
               accepted_probe_plan_.reset();
@@ -730,6 +877,7 @@ void MotionRuntime::run() {
           (!same_admission_intent(*accepted_context, *in) ||
            !same_limits(accepted_context->limits, in->limits) ||
            !same_column(accepted_context->domain.column, in->domain.column) ||
+           !same_safe_region(accepted_context->domain.safe_region, in->domain.safe_region) ||
            !same_motion_authorization(accepted_context->domain,in->domain) ||
            accepted_context->state.epoch != in->state.epoch ||
            accepted_context->domain.epoch != in->domain.epoch)) {
@@ -737,6 +885,7 @@ void MotionRuntime::run() {
         timing_adjusted.minimum_leg_duration_s = in->limits.minimum_leg_duration_s;
         const bool timing_only = same_limits(timing_adjusted, in->limits) &&
             same_column(accepted_context->domain.column, in->domain.column) &&
+            same_safe_region(accepted_context->domain.safe_region, in->domain.safe_region) &&
             same_motion_authorization(accepted_context->domain,in->domain) &&
             accepted_context->state.epoch == in->state.epoch &&
             accepted_context->domain.epoch == in->domain.epoch;
@@ -830,7 +979,85 @@ void MotionRuntime::run() {
           accepted_probe_plan_.reset();
         }
       }
-      auto update = executor_.update(checked_state, in->domain, now, steady);
+      if (ready_rolling) {
+        const auto &proof = ready_rolling->work;
+        const auto &request = *proof.input->rolling;
+        const bool current = work_matches(proof) &&
+            request.parent_execution_serial == execution_serial &&
+            accepted == in->generation && !tracking_recovery.blocked() &&
+            !accepted_probe_plan_;
+        if (!current) {
+          answer_rolling(request, false, "MOTION_ROLLING_PARENT_CHANGED");
+          retire_rolling();
+        } else if (!ready_rolling->rolling_plan) {
+          answer_rolling(request, false, ready_rolling->reason);
+          retire_rolling();
+        } else if (now >= proof.rolling_anchor->splice_ros_ns) {
+          std::string reason;
+          const auto &next_plan = ready_rolling->rolling_plan;
+          const double spent_s = (now - proof.rolling_started_ros_ns) * 1e-9;
+          const auto &map = in->domain.map;
+          const bool return_current = map == proof.input->domain.map ||
+              (std::none_of(ready_rolling->rolling_return_cells.begin(),
+                            ready_rolling->rolling_return_cells.end(),
+                            [&](const Key &key) { return map->occupied.count(key); }) &&
+               std::all_of(ready_rolling->rolling_return_free.begin(),
+                           ready_rolling->rolling_return_free.end(),
+                           [&](const Key &key) {
+                             return inside(key, map->bounds) && map->free.count(key);
+                           }));
+          bool adopted = false;
+          if (!return_current) {
+            reason = "MOTION_ROLLING_RETURN_CHANGED";
+          } else if (spent_s < 0. ||
+                     spent_s + in->limits.max_control_gap_s +
+                         next_plan->duration_s +
+                         std::max(request.return_budget_s,
+                                  ready_rolling->rolling_return_duration_s) >
+                         request.remaining_s) {
+            reason = "MOTION_ROLLING_RETURN_RESERVE";
+          } else {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (input_ && reset_serial_ == observed_reset &&
+                publication_context_matches(*in, *input_) && work_matches(proof) &&
+                input_->rolling == proof.input->rolling) {
+              adopted = executor_.accept_rolling_plan(
+                  *proof.rolling_anchor, next_plan, proof.anchor, checked_state,
+                  proof.input->domain, in->domain, now, steady, &reason);
+            } else {
+              reason = "MOTION_ROLLING_INPUT_CHANGED";
+            }
+          }
+          if (adopted) {
+            ++execution_serial;
+            rolled_generation = in->generation;
+            accepted_start = proof.rolling_anchor->sample.position_enu;
+            accepted_goal = next_plan->route.back();
+            retire_input(accepted_context);
+            accepted_context = in;
+            accepted_position_sigma = proof.anchor.position_sigma_m;
+            accepted_velocity_sigma = proof.anchor.velocity_sigma_mps;
+            accepted_position_axes = motion_position_axis_sigma_m(proof.anchor);
+            accepted_velocity_axes = motion_velocity_axis_sigma_mps(proof.anchor);
+            // A validation result for the replaced reference must never
+            // authorize or brake the newly committed reference.
+            if (outstanding) {
+              cancel_work();
+              outstanding = 0;
+              retire_work(active_work);
+            }
+          }
+          answer_rolling(request, adopted, std::move(reason));
+          if (adopted) {
+            rolling_status.splice_ros_ns = proof.rolling_anchor->splice_ros_ns;
+            rolling_status.splice_position = proof.rolling_anchor->sample.position_enu;
+            rolling_status.measured_velocity = checked_state.velocity_enu;
+          }
+          retire_rolling();
+        }
+      }
+      auto update = executor_.update(checked_state, in->domain, now, steady,
+                                      in->swing ? &*in->swing : nullptr);
       if (steady - runtime_diag_next_steady >= 1000000000LL) {
         runtime_diag_next_steady = steady;
         std::fprintf(stderr,
@@ -860,6 +1087,7 @@ void MotionRuntime::run() {
         cancel_work();
         outstanding = 0;
         retire_work(active_work);
+        retire_rolling();
         retire_input(completed_preparation_context);
         if (result) { retire_input(result->work.input); result.reset(); }
         accepted = std::numeric_limits<uint64_t>::max();
@@ -884,6 +1112,7 @@ void MotionRuntime::run() {
         budget.limits = in->limits;
         budget.strict_limits = in->strict_limits;
         budget.column = in->domain.column;
+        budget.safe_region = in->domain.safe_region;
         budget.certificate_kind=in->domain.certificate_kind;
         budget.authorization_revision=in->domain.authorization_revision;
         budget.ground_support=in->domain.ground_support;
@@ -965,6 +1194,7 @@ void MotionRuntime::run() {
         retire_input(replaced);
         if (promoted) {
           cancel_work();outstanding=0;retire_work(active_work);
+          retire_rolling();
           retire_input(accepted_context);retire_input(completed_preparation_context);
           if (result) { retire_input(result->work.input);result.reset(); }
           accepted=std::numeric_limits<uint64_t>::max();
@@ -972,14 +1202,15 @@ void MotionRuntime::run() {
           accepted_position_axes.setConstant(inf);accepted_velocity_axes.setConstant(inf);
           observed_position_sigma=observed_velocity_sigma=0;
           observed_position_axes.setZero();observed_velocity_axes.setZero();observed_context.reset();
-          update=executor_.update(checked_state,in->domain,now,steady);
+          update=executor_.update(checked_state,in->domain,now,steady,
+                                  in->swing ? &*in->swing : nullptr);
           update.strict_promotion_reason="STRICT_PROMOTION_ACK";
         }
       }
       if (!tracking_recovery.blocked() && result &&
           result->work.kind == WorkKind::Prepare && in->permit &&
           update.valid && update.stopped && settled &&
-          accepted != in->generation) {
+          accepted != in->generation && rolled_generation != in->generation) {
         std::string reason;
         bool current = false, adopted = false, preflight_ready = false;
         {
@@ -1025,6 +1256,9 @@ void MotionRuntime::run() {
           failed_blockage.reset();
         } else if (adopted) {
           accepted = in->generation;
+          ++execution_serial;
+          accepted_probe_plan_.reset();
+          accepted_prediction_.reset();
           accepted_start = result->work.anchor.position_enu;
           accepted_goal = result->prepared.plan->route.back();
           retire_input(accepted_context);
@@ -1033,12 +1267,14 @@ void MotionRuntime::run() {
           accepted_velocity_sigma = result->work.anchor.velocity_sigma_mps;
           accepted_position_axes = motion_position_axis_sigma_m(result->work.anchor);
           accepted_velocity_axes = motion_velocity_axis_sigma_mps(result->work.anchor);
-          update = executor_.update(checked_state, in->domain, now, steady);
+          update = executor_.update(checked_state, in->domain, now, steady,
+                                    in->swing ? &*in->swing : nullptr);
           stopped_since = 0;
         } else {
           if (!result->prepared.plan && result->prepared.reason == "REFERENCE_GOVERNOR_NO_CANDIDATE") {
             executor_.request_tracking_hold();
-            update = executor_.update(checked_state, in->domain, now, steady);
+            update = executor_.update(checked_state, in->domain, now, steady,
+                                    in->swing ? &*in->swing : nullptr);
           }
           update.reason = "MOTION_PLAN_UNAVAILABLE: " +
               (result->prepared.plan ? reason : result->prepared.reason);
@@ -1060,11 +1296,24 @@ void MotionRuntime::run() {
           completed_preparation_context = in;
         }
       }
-      if (active_work && active_work->kind == WorkKind::Validate &&
+      if (active_work && active_work->kind != WorkKind::Prepare &&
           update.mode != MotionMode::Tracking) {
+        if (active_work->kind == WorkKind::Rolling)
+          answer_rolling(*active_work->input->rolling, false,
+                         "MOTION_ROLLING_PARENT_STOPPED");
         cancel_work();
         outstanding = 0;
         retire_work(active_work);
+      }
+      const bool strict_tracking = accepted == in->generation && accepted_context &&
+          update.valid && update.mode == MotionMode::Tracking &&
+          in->domain.certificate_kind == MotionCertificateKind::AirborneStrict &&
+          in->limits.robust_airborne_admission && !accepted_probe_plan_ &&
+          in->permit && !tracking_recovery.blocked();
+      if (!strict_tracking && ready_rolling) {
+        answer_rolling(*ready_rolling->work.input->rolling, false,
+                       "MOTION_ROLLING_PARENT_STOPPED");
+        retire_rolling();
       }
       if (!outstanding) {
         if (auto validation = executor_.pending_validation(in->domain)) {
@@ -1074,9 +1323,41 @@ void MotionRuntime::run() {
           work.validation = std::move(*validation);
           outstanding = submit_work(work);
           active_work = std::move(work);
+        } else if (strict_tracking && !ready_rolling && in->rolling &&
+                   in->rolling->id != 0 && in->rolling->id != rolling_status.result_id &&
+                   in->domain.map_fresh && in->domain.map) {
+          const auto &request = *in->rolling;
+          if (request.parent_execution_serial != execution_serial) {
+            answer_rolling(request, false, "MOTION_ROLLING_PARENT_CHANGED");
+          } else if (auto anchor = executor_.rolling_anchor(now, .25)) {
+            Work work;
+            work.kind = WorkKind::Rolling;
+            work.input = in;
+            work.rolling_anchor = *anchor;
+            work.rolling_limits = update.effective_limits;
+            work.rolling_started_ros_ns =
+                request.submitted_ros_ns > 0 ? request.submitted_ros_ns : now;
+            work.anchor = checked_state;
+            work.anchor.position_sigma_m = std::max(
+                {work.anchor.position_sigma_m, observed_position_sigma,
+                 accepted_position_sigma});
+            work.anchor.velocity_sigma_mps = std::max(
+                {work.anchor.velocity_sigma_mps, observed_velocity_sigma,
+                 accepted_velocity_sigma});
+            work.anchor.position_axis_sigma_bound_m =
+                motion_position_axis_sigma_m(checked_state)
+                    .cwiseMax(observed_position_axes).cwiseMax(accepted_position_axes);
+            work.anchor.velocity_axis_sigma_bound_mps =
+                motion_velocity_axis_sigma_mps(checked_state)
+                    .cwiseMax(observed_velocity_axes).cwiseMax(accepted_velocity_axes);
+            outstanding = submit_work(work);
+            active_work = std::move(work);
+          } else {
+            answer_rolling(request, false, "MOTION_ROLLING_NO_SPLICE");
+          }
         } else if (!tracking_recovery.blocked() && in->permit &&
                    update.valid && update.stopped && settled &&
-                   accepted != in->generation) {
+                   accepted != in->generation && rolled_generation != in->generation) {
           if (completed_preparation_context) {
             if (!prepared_for_admission)
               update.reason = prepare_failure;
@@ -1162,6 +1443,8 @@ void MotionRuntime::run() {
         if (input_ && publication_context_matches(*in, *input_) &&
             reset_serial_ == observed_reset) {
           report_ = update;
+          rolling_status.execution_serial = strict_tracking ? execution_serial : 0;
+          rolling_report_ = rolling_status;
           if (update.valid && input_->state.healthy && observed_context &&
               same_planning_context(*observed_context, *input_))
             planning_budget_ = observed_context;
@@ -1180,11 +1463,13 @@ void MotionRuntime::run() {
       cancel_work();
       outstanding = 0;
       retire_work(active_work);
+      retire_rolling();
       executor_.invalidate(exception.what());
       std::lock_guard<std::mutex> lock(mutex_);
       if (input_ && publication_context_matches(*in, *input_) &&
           reset_serial_ == observed_reset) {
         planning_budget_.reset();
+        rolling_report_ = {};
         report_.valid = false;
         report_.mode = MotionMode::Fault;
         report_.reason = exception.what();

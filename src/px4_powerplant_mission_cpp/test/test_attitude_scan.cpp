@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "px4_powerplant_mission_cpp/attitude_scan.hpp"
+#include "px4_powerplant_mission_cpp/swing_scan.hpp"
 
 namespace powerplant {
 namespace {
@@ -126,6 +127,111 @@ TEST(AttitudeScan, UnionCoversEverySample) {
     EXPECT_LE(b.maximum.y(), plan->footprint->maximum.y());
     EXPECT_LE(b.maximum.z(), plan->footprint->maximum.z());
   }
+}
+
+// Fore-aft swing scan (GLOSSARY): the tilt comes from tracking a bounded
+// position oscillation; one certified envelope covers the whole swing.
+namespace {
+SwingScanSpec swing(double tilt_rad = 10. * pi / 180.) {
+  const Vec3 anchor(1., 2., 3.);
+  const auto spec = swing_scan_spec_for_tilt(anchor, Vec3::UnitX(), .4, tilt_rad,
+                                             2.0, 3.0, .35);
+  EXPECT_TRUE(spec.has_value());
+  return spec.value_or(SwingScanSpec{});
+}
+MotionState swing_state(const Vec3 &position) {
+  MotionState state;
+  state.position_enu = position;
+  state.healthy = true;
+  state.position_sigma_m = state.velocity_sigma_mps = 0.;
+  return state;
+}
+}  // namespace
+
+TEST(SwingScan, ReferenceStartsAndStopsOnTheAnchor) {
+  const auto spec = swing();
+  ASSERT_TRUE(valid_swing_scan_spec(spec));
+  for (double t : {0., spec.duration_s}) {
+    const auto ref = swing_scan_reference(spec, t);
+    EXPECT_LT((ref.position_enu - spec.anchor_enu).norm(), 1e-9);
+    EXPECT_LT(ref.velocity_enu.norm(), 1e-9);
+    EXPECT_LT(ref.acceleration_enu.norm(), 1e-9);
+  }
+  // Before the start and after the end the reference is the anchor.
+  for (double t : {-1., spec.duration_s + 5.}) {
+    const auto ref = swing_scan_reference(spec, t);
+    EXPECT_LT((ref.position_enu - spec.anchor_enu).norm(), 1e-9);
+  }
+  // The reference never leaves anchor +/- amplitude on the swing axis, and the
+  // lateral axes stay exactly on the anchor.
+  for (int i = 0; i <= 300; ++i) {
+    const double t = spec.duration_s * i / 300.;
+    const auto ref = swing_scan_reference(spec, t);
+    const Vec3 offset = ref.position_enu - spec.anchor_enu;
+    EXPECT_LE(offset.x(), spec.amplitude_m + 1e-9);
+    EXPECT_GE(offset.x(), -spec.amplitude_m - 1e-9);
+    EXPECT_LT(std::abs(offset.y()), 1e-12);
+    EXPECT_LT(std::abs(offset.z()), 1e-12);
+  }
+}
+
+TEST(SwingScan, DesignTiltIsReachedByTheAcceleration) {
+  const auto spec = swing();
+  ASSERT_TRUE(valid_swing_scan_spec(spec));
+  double peak = 0.;
+  for (int i = 0; i <= 400; ++i)
+    peak = std::max(peak, std::abs(swing_scan_reference(
+                              spec, spec.duration_s * i / 400.).acceleration_enu.x()));
+  const double expected = 9.80665 * std::tan(swing_scan_design_tilt_rad(spec));
+  EXPECT_NEAR(peak, expected, .05 * expected);
+}
+
+TEST(SwingScan, OneEnvelopeCoversTheWholeSwing) {
+  const auto spec = swing();
+  const auto state = swing_state(spec.anchor_enu);
+  const MotionLimits limits;
+  const auto envelope = swing_scan_envelope(spec, limits, state);
+  ASSERT_TRUE(envelope);
+  ASSERT_TRUE(envelope->reference_minimum.allFinite());
+  // Every reference sample is inside the reference box the envelope proved.
+  for (int i = 0; i <= 300; ++i) {
+    const auto ref = swing_scan_reference(spec, spec.duration_s * i / 300.);
+    for (int axis = 0; axis < 3; ++axis) {
+      EXPECT_GE(ref.position_enu[axis], envelope->reference_minimum[axis] - 1e-9);
+      EXPECT_LE(ref.position_enu[axis], envelope->reference_maximum[axis] + 1e-9);
+    }
+  }
+  // The envelope includes the body and map margins, not just the reference.
+  const double margin = limits.body_radius_m + limits.map_margin_m;
+  EXPECT_LE(envelope->minimum.x(), envelope->reference_minimum.x() - margin + 1e-9);
+  EXPECT_GE(envelope->maximum.x(), envelope->reference_maximum.x() + margin - 1e-9);
+  // It must reach well beyond the anchor because the swing has to be stopped.
+  EXPECT_GT(envelope->maximum.x() - spec.anchor_enu.x(), spec.amplitude_m);
+}
+
+TEST(SwingScan, SpecForTiltRespectsTheAmplitudeBound) {
+  EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 10. * pi / 180.,
+                                       2.0, 3.0, .35));
+  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 45. * pi / 180.,
+                                        2.0, 3.0, .35));
+  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 0.,
+                                        2.0, 3.0, .35));
+}
+
+TEST(SwingScan, RejectsMalformedSpecs) {
+  std::string reason;
+  auto spec = swing();
+  spec.amplitude_m = 0.;
+  EXPECT_FALSE(valid_swing_scan_spec(spec, &reason));
+  spec = swing();
+  spec.axis_enu = Vec3(1., 0., 1.);
+  EXPECT_FALSE(valid_swing_scan_spec(spec, &reason));
+  spec = swing();
+  spec.duration_s = 2.5; // 1.25 periods: not a whole number of half periods.
+  EXPECT_FALSE(valid_swing_scan_spec(spec, &reason));
+  spec = swing();
+  spec.duration_s = 1.0; // Shorter than one period.
+  EXPECT_FALSE(valid_swing_scan_spec(spec, &reason));
 }
 
 }  // namespace powerplant

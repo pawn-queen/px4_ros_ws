@@ -10,11 +10,17 @@ void OffboardMissionNode::cancel_jobs() {
   airborne_observation_.reset();
   initial_scan_handoff_.reset();
   admission_approach_ = false;
+  rolling_explore_route_.reset();
   admission_stay_ = {};
+  admission_budget_goal_.reset();
   last_admission_scan_pose_.reset();
   admission_retry_.reset();
   recorder_.cancel();
   photo_pending_ = false;
+  // A fault, landing or phase change must not leave the control thread
+  // commanding a stale attitude offset.
+  clear_attitude_scan();
+  return_decision_.reset();
 }
 void OffboardMissionNode::start(Trigger::Response &response) {
   if (active_ || !vehicle_fresh() ||
@@ -41,6 +47,9 @@ void OffboardMissionNode::start(Trigger::Response &response) {
     return;
   }
   cancel_jobs();
+  // The attitude-scan abort latch lasts one mission; a new mission may scan.
+  attitude_scan_aborted_ = false;
+  attitude_scan_abort_pending_ = false;
   reset_roi_task();
   explore_task_started_ = explore_task_steady_ = 0;
   active_ = true;
@@ -81,6 +90,18 @@ void OffboardMissionNode::start(Trigger::Response &response) {
   landed_since_ = 0;
   fault_reason_.clear();
   return_reason_.clear();
+  return_decision_resumed_.clear();
+  // Per-mission return bounds: the global deadline is set by enter_return()
+  // and the recovery budget is spent by retreats, both at most once a mission.
+  return_deadline_ns_ = 0;
+  return_deadline_handled_ = false;
+  return_retreat_attempts_ = 0;
+  return_retreat_active_ = false;
+  return_retreat_target_.reset();
+  return_retreat_proven_stop_.reset();
+  return_retreat_rejected_stops_.clear();
+  column_landing_attempted_ = false;
+  return_retreat_to_column_ = false;
   command_wait_.clear();
   reset_setpoint();
   offboard_request_ = arm_request_ = target_plan_stamp_ = 0;
@@ -162,6 +183,8 @@ void OffboardMissionNode::tick() {
   observe_clock();
   update_roi_access_budget();
   consume_map_commit();
+  record_probe_acceptance();
+  consume_attitude_scan_abort();
   if (phase_ == Phase::Landing) {
     update_landing();
     publish_status();
@@ -191,7 +214,12 @@ void OffboardMissionNode::tick() {
       motion_->report().reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0 &&
       rejected_target_is_current) {
     explore_wait_ = motion_->report().reason;
-    note_airborne_blockage();
+    // Inside Return a stale-navigation rejection is transient: the stop below
+    // holds and prepare_return retries once healthy. It must not start the
+    // station deadline that would fault a return that can still proceed.
+    if (!(phase_ == Phase::Return &&
+          explore_wait_.find("MOTION_ADMISSION_NAVIGATION_AGE") != std::string::npos))
+      note_airborne_blockage();
     const auto rejection_report = motion_->report();
     const auto blockage = rejection_report.admission_blockage;
     const Vec3 rejected_goal = waypoints_[std::min(waypoint_, waypoints_.size() - 1)];
@@ -277,6 +305,21 @@ void OffboardMissionNode::tick() {
       fields["unknown_cells_enu_m"] = cells;
     }
     event("motion_plan_rejected", fields);
+    // Phase::Return executor-rejection escape (stage4-r6, 368 safety_stops).
+    // plan_known_free_path certifies the path at clearance_radius_m; the
+    // executor checks the broader body_radius_m + map_margin_m + braking
+    // envelope and may reject it.  Without this call, try_return_retreat() is
+    // only reached on plan-level failure (empty path in prepare_return line
+    // 1841) — never on executor rejection — causing an infinite retry loop.
+    // Retreat now to the last proven stop to break the loop.
+    // A rejected retreat leg (stage4-r7, 563 s) left return_retreat_active_
+    // set with no route, so prepare_return waited for a target it could never
+    // reach. Release it; the next attempt (at most two per mission) follows,
+    // and the admission deadline owns the fallback after that.
+    if (phase_ == Phase::Return && return_retreat_active_)
+      abandon_return_retreat("executor rejected retreat leg: " + explore_wait_);
+    if (phase_ == Phase::Return)
+      try_return_retreat();
   }
   if (b("px4_takeoff_enabled") && phase_ == Phase::Takeoff) {
     update_px4_takeoff();
@@ -346,8 +389,12 @@ void OffboardMissionNode::tick() {
     else
       enter_return("global return reserve reached");
   }
-  if (phase_ == Phase::Explore && exploration_task_budget_exhausted())
-    enter_return("local exploration task budget reached; ROI coverage incomplete");
+  if (phase_ == Phase::Explore && !return_decision_ && exploration_task_budget_exhausted())
+    request_return("local exploration task budget reached; ROI coverage incomplete", false);
+  if (update_return_decision()) {
+    publish_status();
+    return;
+  }
   if (airborne_observation_ && update_airborne_observation(motion_->report())) {
     publish_status();
     return;
@@ -361,11 +408,11 @@ void OffboardMissionNode::tick() {
       // probe first leg once (design Q2-C): a predicted-free short leg from the
       // stopped hover, re-proved by the runtime probe authorizer.
       if (b("prediction_probe_enabled") && position_ && map_fresh() &&
-          !initial_scan_probe_fallback_used_) {
+          !initial_scan_probe_fallback_used_ &&
+          prediction_config().model == PredictionModel::LegacyDistance) {
         initial_scan_probe_fallback_used_ = true;
-        PredictionConfig pc;
-        pc.cell_threshold = d("prediction_probe_cell_threshold");
-        auto map = planning_domain_map();
+        const auto pc = prediction_config();
+        const auto &map = planning_domain_map();
         auto snapshot = build_prediction_snapshot(map, *position_, pc,
                                                  maps_.observation_revision);
         auto domain = motion_domain();
@@ -412,7 +459,8 @@ void OffboardMissionNode::tick() {
     publish_status();
     return;
   }
-  if (handle_initial_scan_handoff() || update_admission_deadline()) {
+  if (handle_initial_scan_handoff() || update_return_deadline() ||
+      update_admission_deadline()) {
     publish_status();
     return;
   }
@@ -424,7 +472,8 @@ void OffboardMissionNode::tick() {
     prepare_explore();
   else if (phase_ == Phase::Return)
     prepare_return();
-  if (phase_ == Phase::Landing || !active_) {
+  // A trigger that just started the return decision hold owns this tick.
+  if (phase_ == Phase::Landing || !active_ || return_decision_) {
     publish_status();
     return;
   }
@@ -477,6 +526,9 @@ std::optional<Vec3> OffboardMissionNode::home_air() const {
   return p;
 }
 void OffboardMissionNode::reset_scan() {
+  reset_scan_ray_prediction();
+  scan_ray_attempts_.clear();
+  scan_ray_attempt_origin_.reset();
   scan_anchor_.reset();
   initial_scan_attempted_.clear();
   initial_scan_probe_used_ = false;
@@ -501,6 +553,9 @@ void OffboardMissionNode::enter_scan(const Vec3 &target) {
     return;
   }
   phase_ = Phase::Scan;
+  reset_scan_ray_prediction();
+  scan_ray_attempts_.clear();
+  scan_ray_attempt_origin_.reset();
   scan_anchor_ = target;
   scan_original_anchor_ = target;
   initial_scan_attempted_.clear();
@@ -589,7 +644,7 @@ bool OffboardMissionNode::scan_first_segment_ready() const {
   const double length = d("initial_scan_min_free_path_m");
   if (!std::isfinite(length) || length <= 0)
     return false;
-  const auto map = planning_domain_map();
+  const auto &map = planning_domain_map();
   const auto cfg = config();
   for (int direction = 0; direction < 8; ++direction) {
     const double heading = yaw_ + direction * pi / 4;
@@ -672,6 +727,8 @@ bool OffboardMissionNode::update_scan() {
   if (!scan_)
     return false;
   const bool targeted = targeted_initial_scan_enabled();
+  if (targeted)
+    update_scan_ray_prediction();
   const double timeout = d("initial_scan_timeout_s");
   if (!targeted && timeout > 0 && age(scan_entered_) > timeout) {
     enter_landing("initial scan timeout: " + scan_wait_);
@@ -773,6 +830,14 @@ bool OffboardMissionNode::update_scan() {
     return false;
   }
   if (!rotating_) {
+    // Step C: after an attitude-scan abort or finish (or any targeted HOLD),
+    // the next rotation waits for the strict stop; the hover dwell then starts
+    // from the stop. r4/r5 restarted 0.04-0.08 s after an abort.
+    if (targeted && !motion_stopped()) {
+      hover_since_ = 0;
+      scan_wait_ = "waiting for motion to stop before next rotation step";
+      return false;
+    }
     if (!hover_since_)
       hover_since_ = ns();
     if (age(hover_since_) < d("initial_scan_hover_s")) {
@@ -914,7 +979,16 @@ void OffboardMissionNode::enter_return(const std::string &reason) {
   }
   cancel_jobs();
   stop_motion("return takeover: " + reason);
+  // Return global deadline (GLOSSARY): set once when the return starts and
+  // never extended. Re-entering RETURN from RETURN must not move it; a new
+  // mission clears it in start().
+  const bool first_return_entry = phase_ != Phase::Return || !return_deadline_ns_;
   phase_ = Phase::Return;
+  if (first_return_entry) {
+    return_deadline_ns_ =
+        ns() + int64_t(std::llround(d("return_deadline_s") * 1e9));
+    return_deadline_handled_ = false;
+  }
   update_roi_access_budget();
   return_reason_ = reason;
   if (!home_ && position_)
@@ -928,7 +1002,108 @@ void OffboardMissionNode::enter_return(const std::string &reason) {
   auto p = object();
   p["reason"] = reason;
   p["home_enu"] = return_goal_ ? vector_json(*return_goal_) : JsonValue();
+  if (first_return_entry)
+    p["deadline_s"] = number(d("return_deadline_s"), 3);
   event("return_home", p);
+}
+void OffboardMissionNode::request_return(const std::string &reason, bool problem) {
+  if (return_decision_)
+    return; // Already holding for an earlier trigger.
+  const double hold_s = d("return_decision_hold_s");
+  const bool ground_landing = b("takeoff_ground_support_enabled") &&
+      takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict;
+  // Emergencies never come here. A hold that does not fit before the reserve,
+  // or one outside strict airborne exploration, returns at once.
+  if (!(hold_s > 0) || ground_landing || !active_ || phase_ != Phase::Explore ||
+      !home_ || !position_ || battery_low() ||
+      remaining_flight() - hold_s <= config().reserve_s) {
+    enter_return(reason);
+    return;
+  }
+  ReturnDecision decision;
+  decision.reason = reason;
+  decision.key = reason.substr(0, reason.find(':'));
+  decision.problem = problem;
+  decision.resume_allowed = problem && !return_decision_resumed_.count(decision.key);
+  decision.started_ns = ns();
+  decision.map_revision = maps_.observation_revision;
+  cancel_jobs();
+  waypoints_.clear();
+  waypoint_ = 0;
+  inspection_view_.reset();
+  explore_plan_stamp_ = 0;
+  stop_motion("return decision hold: " + reason);
+  return_decision_ = decision;
+  explore_wait_ = "return decision hold: " + reason;
+  auto fields = object();
+  fields["reason"] = reason;
+  fields["trigger"] = problem ? "problem" : "budget";
+  fields["hold_s"] = number(hold_s, 3);
+  fields["resume_allowed"] = decision.resume_allowed;
+  fields["map_revision"] = integer(decision.map_revision);
+  event("return_decision_hold", fields);
+}
+bool OffboardMissionNode::update_return_decision() {
+  if (!return_decision_)
+    return false;
+  if (!active_ || phase_ != Phase::Explore) {
+    return_decision_.reset();
+    return false;
+  }
+  auto &decision = *return_decision_;
+  const bool stopped = motion_stopped();
+  // Keep the stop input fresh every tick; an already braking stop keeps its
+  // reference, so this does not drag the HOLD target.
+  stop_motion("return decision hold: " + decision.reason);
+  const bool healthy = stopped && motion_health_reason().empty() &&
+      localization_ready() && xy_variance_ <= d("explore_max_position_variance_m2");
+  if (healthy) {
+    if (!decision.healthy_since_ns)
+      decision.healthy_since_ns = ns();
+    // Distinct navigation samples, not ticks, like MotionTrackingRecovery.
+    if (odom_sample_ != decision.last_sample_ns) {
+      decision.last_sample_ns = odom_sample_;
+      ++decision.healthy_samples;
+    }
+  } else {
+    decision.healthy_since_ns = 0;
+    decision.healthy_samples = 0;
+  }
+  const double elapsed = age(decision.started_ns);
+  const double hold_s = d("return_decision_hold_s");
+  if (elapsed < hold_s)
+    return true;
+  // A brake that outlasts the hold may finish first, bounded by twice the hold;
+  // the reserve check earlier in the tick still pre-empts it.
+  if (!stopped && elapsed < 2. * hold_s)
+    return true;
+  // Same dwell and sample floor as MotionTrackingRecovery.
+  const bool confirmed = decision.healthy_since_ns &&
+      age(decision.healthy_since_ns) >= d("motion_tracking_recovery_dwell_s") &&
+      decision.healthy_samples >= i("motion_tracking_recovery_min_samples");
+  const bool map_changed = maps_.observation_revision > decision.map_revision;
+  auto fields = object();
+  fields["reason"] = decision.reason;
+  fields["trigger"] = decision.problem ? "problem" : "budget";
+  fields["hold_elapsed_s"] = number(elapsed, 3);
+  fields["health_confirmed"] = confirmed;
+  fields["map_revision_before"] = integer(decision.map_revision);
+  fields["map_revision_after"] = integer(maps_.observation_revision);
+  if (decision.resume_allowed && confirmed && map_changed) {
+    return_decision_resumed_.insert(decision.key);
+    return_decision_.reset();
+    explore_plan_stamp_ = 0;
+    explore_global_search_ = false;
+    explore_failure_ = PlanningFailure::None;
+    explore_wait_ = "return decision: map changed; resuming exploration";
+    event("return_decision_resume", fields);
+    return true;
+  }
+  const std::string reason = decision.reason;
+  event("return_decision_return", fields);
+  return_decision_.reset();
+  enter_return(reason);
+  return true;
 }
 void OffboardMissionNode::enter_landing(const std::string &reason) {
   if (b("px4_takeoff_enabled") && phase_ == Phase::Takeoff &&
@@ -1264,6 +1439,9 @@ void OffboardMissionNode::update_phase(const Vec3 &target, double heading) {
     return;
   }
   if (phase_ == Phase::Explore) {
+    // Offline false-free calibration samples (async, logged only).
+    if (b("prediction_calibration_log_enabled"))
+      update_scan_ray_prediction();
     if (waypoints_.empty() || !reached(target))
       return;
     if (waypoint_ < waypoints_.size() - 1) {

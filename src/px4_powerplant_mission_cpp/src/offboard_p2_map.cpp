@@ -24,6 +24,8 @@ void OffboardMissionNode::schedule_map_commit() {
 }
 
 void OffboardMissionNode::consume_map_commit() {
+  if (auto rays = map_committer_.take_rays())
+    maps_.adopt_ray_evidence(std::move(*rays));
   auto result = map_committer_.take();
   if (!result) return;
   maps_.index_clearance_radius_m = d("explore_clearance_radius_m");
@@ -47,5 +49,21 @@ void OffboardMissionNode::consume_map_commit() {
   // After adoption this object contains the previous geometry and delta log;
   // after rejection it contains the unused result. Both retire off-thread.
   map_committer_.retire(std::move(result->decoded));
+  schedule_ray_commit();
+}
+
+void OffboardMissionNode::schedule_ray_commit() {
+  for (auto it = ray_clouds_.rbegin(); it != ray_clouds_.rend(); ++it) {
+    auto request = maps_.make_ray_request(*it, s("map_frame"));
+    if (!request)
+      continue;
+    if (ray_job_ && ray_job_->match.epoch == request->match.epoch &&
+        ray_job_->match.sequence == request->match.sequence &&
+        ray_job_->cloud == request->cloud)
+      return;
+    ray_job_ = *request;
+    map_committer_.submit_rays(std::move(*request));
+    return;
+  }
 }
 } // namespace powerplant

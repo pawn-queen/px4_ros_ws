@@ -217,6 +217,7 @@ struct ExplorationConfig {
   double max_search_radius_m = 10, sensor_range_m = 8, max_local_path_m = 2,
          min_goal_distance_m = .75, candidate_spacing_m = .75;
   int max_candidates = 96, max_frontier_targets = 400;
+  bool rolling_continuation = false;
   double cruise_speed_mps = 1, return_speed_mps = 1, reserve_s = 30,
          max_position_variance_m2 = 4;
   double camera_horizontal_fov_rad = 75 * pi / 180,
@@ -250,6 +251,11 @@ struct ExplorationConfig {
   // faces each path leg; false maintains goal_yaw after the initial turn.
   std::function<std::optional<double>(const Path &, double initial_yaw,
                                      double goal_yaw, bool face_path)> path_time_s;
+  // Candidate pruning (GLOSSARY): once a plan is held, skip candidates and
+  // views that provably cannot replace it. The selected plan is unchanged;
+  // only path_time_s side effects on rejected candidates are skipped, so the
+  // caller must leave this off when it consumes those side effects.
+  bool prune_candidates = false;
   double information_weight = 3, surface_weight = 2, travel_time_weight = .12,
          clearance_weight = .5, localization_weight = .5, reserve_weight = .5;
 };
@@ -267,6 +273,8 @@ struct ExplorationPlan {
          clearance_m = 0, localization_variance_m2 = 0, reserve_margin_s = 0;
   double rotation_time_s = 0, observation_time_s = 0;
   Path full_path_xyz, return_path_xyz;
+  // Waypoints beyond the first certified local step are route guidance.
+  Path continuation_path_xyz;
   uint64_t selected_region_id = 0;
   int64_t topology_revision = 0;
   double region_score = 0;

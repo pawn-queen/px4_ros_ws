@@ -17,6 +17,24 @@ struct Px4TakeoffRuntimeInput {
   double max_vehicle_age_s = 1., max_land_age_s = 1.;
   bool control_requested = false;
 };
+struct MotionRollingRequest {
+  uint64_t id = 0, parent_execution_serial = 0;
+  Vec3 goal = Vec3::Zero();
+  double goal_yaw = 0;
+  Path return_path;
+  double remaining_s = 0;
+  double return_budget_s = 0;
+  int64_t submitted_ros_ns = 0;
+};
+struct MotionRollingStatus {
+  uint64_t execution_serial = 0, result_id = 0;
+  int64_t splice_ros_ns = 0;
+  bool accepted = false;
+  std::string reason;
+  Vec3 goal = Vec3::Zero();
+  Vec3 splice_position = Vec3::Zero();
+  Vec3 measured_velocity = Vec3::Zero();
+};
 struct MotionRuntimeInput {
   MotionState state;
   MotionSafetyDomain domain;
@@ -47,10 +65,22 @@ struct MotionRuntimeInput {
   // against the current map on every cycle.
   std::shared_ptr<const PredictionSnapshot> prediction;
   PredictionConfig prediction_config;
+  // The existing target and generation stay committed while this request is
+  // being proved. Only the execution loop may consume it.
+  std::shared_ptr<const MotionRollingRequest> rolling;
   // Zero means no count limit; each individual recovery still has a deadline.
   uint32_t max_tracking_recovery_attempts = 0;
   std::string reason;
   std::optional<Px4TakeoffRuntimeInput> px4_takeoff;
+  // Fore-aft swing scan (GLOSSARY): while set, the HOLD reference follows this
+  // certified swing so the tracking certificate and the per-cycle stop box
+  // apply to the swing instead of the static hover. Absent keeps the static
+  // hold reference.
+  std::optional<SwingScanRun> swing;
+};
+struct MotionProbeAcceptance {
+  uint64_t serial = 0;
+  std::shared_ptr<const MotionRuntimeInput> input;
 };
 // The mission owns decisions; this module alone owns the 50Hz execution loop.
 // Immutable inputs avoid sharing the mission's mutable map/camera state.
@@ -72,6 +102,8 @@ public:
   bool input_prepared(MotionRuntimeInput);
   void disable();
   MotionUpdate report() const;
+  std::optional<MotionProbeAcceptance> take_probe_acceptance();
+  MotionRollingStatus rolling_report() const;
   std::optional<Px4TakeoffUpdate> takeoff_report() const;
   // Read-only uncertainty budget for a NEW complete geometry proof. Original
   // pose, velocity and covariance matrices are preserved; this never grants
@@ -90,6 +122,7 @@ private:
   std::shared_ptr<const PredictionSnapshot> accepted_prediction_;
   PredictionConfig accepted_prediction_config_;
   std::shared_ptr<const MotionPlan> accepted_probe_plan_;
+  std::optional<MotionProbeAcceptance> probe_acceptance_;
   uint64_t externally_accepted_session_ = 0;
   Vec3 externally_accepted_start_ = Vec3::Zero();
   Vec3 externally_accepted_goal_ = Vec3::Zero();
@@ -99,6 +132,7 @@ private:
   double externally_accepted_velocity_sigma_ = 0;
   uint64_t reset_serial_ = 0;
   MotionUpdate report_;
+  MotionRollingStatus rolling_report_;
   std::optional<Px4TakeoffUpdate> takeoff_report_;
   struct PlanningBudget {
     uint64_t session = 0;
@@ -106,6 +140,7 @@ private:
     MotionLimits limits;
     std::optional<MotionLimits> strict_limits;
     std::optional<ConfirmedColumn> column;
+    std::optional<DeclaredSafeRegion> safe_region;
     MotionCertificateKind certificate_kind = MotionCertificateKind::AirborneStrict;
     uint64_t authorization_revision = 0;
     std::optional<GroundSupportAuthorization> ground_support;
@@ -126,7 +161,7 @@ private:
   MotionExecutor executor_;
   std::atomic_bool running_{true};
   std::atomic<uint64_t> publications_{0};
-  enum class WorkKind { Prepare, Validate };
+  enum class WorkKind { Prepare, Validate, Rolling };
   struct Work {
     uint64_t serial = 0;
     WorkKind kind = WorkKind::Prepare;
@@ -134,6 +169,9 @@ private:
     MotionState anchor;
     MotionState preview_state;
     MotionValidationRequest validation;
+    std::optional<MotionRollingAnchor> rolling_anchor;
+    MotionLimits rolling_limits;
+    int64_t rolling_started_ros_ns = 0;
     // The plan was handed over already proved; its future geometry may need a
     // current-map revalidation if the map advanced while it was queued.
     bool handed_over = false;
@@ -141,6 +179,9 @@ private:
   struct WorkResult {
     Work work;
     MotionPlanResult prepared;
+    std::shared_ptr<const MotionPlan> rolling_plan;
+    Keys rolling_return_cells, rolling_return_free;
+    double rolling_return_duration_s = 0;
     bool authorized = false;
     std::string reason;
   };

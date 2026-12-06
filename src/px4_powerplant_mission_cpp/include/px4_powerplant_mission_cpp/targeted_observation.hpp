@@ -9,6 +9,7 @@ struct TargetedObservationPose {
   double yaw_rad = 0;
   size_t visible_count = 0;
   size_t potential_count = 0;
+  double ray_gain = 0.;
 };
 
 // Predict where to look. A predicted sightline supplies no occupancy evidence
@@ -16,7 +17,8 @@ struct TargetedObservationPose {
 inline std::vector<TargetedObservationPose> targeted_observation_poses(
     const PlanningMap &map, const ExplorationConfig &config,
     const Vec3 &station, double yaw, const Keys &missing,
-    const Cancel &cancel = {}, std::optional<Vec3> anchor = {}) {
+    const Cancel &cancel = {}, std::optional<Vec3> anchor = {},
+    const std::function<double(const Key &, const Vec3 &)> &ray_gain = {}) {
   const double resolution = map.resolution;
   const double range = config.sensor_range_m;
   const Vec3 anchor_position = anchor.value_or(station);
@@ -110,6 +112,8 @@ inline std::vector<TargetedObservationPose> targeted_observation_poses(
             ++pose.potential_count;
           else
             ++pose.visible_count;
+          if (ray_gain)
+            pose.ray_gain += (unknown ? .25 : 1.) * ray_gain(target, origin);
         }
       }
       if (pose.visible_count || pose.potential_count)
@@ -117,7 +121,7 @@ inline std::vector<TargetedObservationPose> targeted_observation_poses(
     }
   }
   const auto preference = [&](const TargetedObservationPose &pose) {
-    return std::tuple{max_targets - pose.visible_count, max_targets - pose.potential_count,
+    return std::tuple{-(pose.visible_count + pose.ray_gain), max_targets - pose.potential_count,
                       (pose.position - station).squaredNorm(),
                       std::abs(wrap_pi(pose.yaw_rad - yaw)), pose.position.x(),
                       pose.position.y(), pose.position.z(), pose.yaw_rad};

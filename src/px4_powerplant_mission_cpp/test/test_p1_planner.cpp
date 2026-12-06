@@ -243,6 +243,45 @@ TEST(TaskRoiPlanner, AccessRankingUsesExecutableTimeAndRevisitPenalty) {
   EXPECT_TRUE(path_is_known_free(corridor(), next.plan->return_path_xyz, c));
 }
 
+TEST(TaskRoiPlanner, CandidatePruningKeepsAccessAndWorkSelections) {
+  size_t total_full = 0, total_pruned = 0;
+  for (const auto mode : {TaskRoiMode::Access, TaskRoiMode::Work}) {
+    for (const bool revisit : {false, true}) {
+      SCOPED_TRACE(std::string(task_roi_mode_name(mode)) + (revisit ? " revisit" : ""));
+      auto c = config();
+      c.task_roi = mode == TaskRoiMode::Access ? TaskRoi{Vec3(20, 1, 1), Vec3(23, 4, 4)}
+                                               : TaskRoi{Vec3(6, 1, 1), Vec3(9, 4, 4)};
+      c.roi_mode = mode;
+      if (revisit) c.roi_recent_observations[{4, 2, 2}] = 2;
+      size_t calls = 0;
+      c.path_time_s = [&](const Path &path, double, double, bool face) {
+        ++calls;
+        return std::optional<double>((face ? 2.5 : 3.) + 2 * length(path));
+      };
+      c.prune_candidates = false;
+      const auto full = plan_frontier_detailed(corridor(), start, start, 200, 0, c);
+      const size_t full_calls = calls;
+      calls = 0;
+      c.prune_candidates = true;
+      const auto pruned = plan_frontier_detailed(corridor(), start, start, 200, 0, c);
+      EXPECT_EQ(full.failure, pruned.failure);
+      ASSERT_EQ(bool(full.plan), bool(pruned.plan));
+      ASSERT_TRUE(full.plan) << full.detail;
+      EXPECT_EQ(full.plan->goal_xyz, pruned.plan->goal_xyz);
+      EXPECT_EQ(full.plan->step_xyz, pruned.plan->step_xyz);
+      EXPECT_EQ(full.plan->goal_yaw_rad, pruned.plan->goal_yaw_rad);
+      EXPECT_EQ(full.plan->score, pruned.plan->score);
+      EXPECT_EQ(full.plan->roi_access_cost_s, pruned.plan->roi_access_cost_s);
+      EXPECT_EQ(full.plan->outbound_time_s, pruned.plan->outbound_time_s);
+      EXPECT_EQ(full.plan->return_time_s, pruned.plan->return_time_s);
+      EXPECT_LE(calls, full_calls);
+      total_full += full_calls;
+      total_pruned += calls;
+    }
+  }
+  EXPECT_LT(total_pruned, total_full);
+}
+
 TEST(TaskRoiPlanner, RemainingUnknownUsesSparseCountsForLargeTaskVolume) {
   auto c = config();
   c.task_roi = TaskRoi{Vec3::Constant(-10000), Vec3::Constant(10000)};

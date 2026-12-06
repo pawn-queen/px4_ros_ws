@@ -18,8 +18,114 @@ std::optional<Key> checked_add(const Key &k, const Key &offset) {
   return result;
 }
 
-bool known_free(const Key &k, const Keys &free, const Keys &occupied) {
-  return free.count(k) && !occupied.count(k);
+// Read-only classification lookup for one update. Inside the dense box a cell
+// is one byte (0 unknown, 1 known free, 2 occupied, occupied wins); outside it
+// falls back to the hash sets, so the box only affects cost, never results.
+class ClassLookup {
+public:
+  static constexpr uint8_t unknown = 0, known = 1, blocked = 2;
+  static constexpr int64_t max_cells = int64_t(1) << 24; // 16 MiB
+
+  ClassLookup(const Keys &free, const Keys &occupied,
+              const std::optional<Bounds> &region,
+              const std::array<int64_t, 3> &margin)
+      : free_(free), occupied_(occupied) {
+    if (!region)
+      return;
+    int64_t volume = 1;
+    for (int axis = 0; axis < 3; ++axis) {
+      lo_[axis] = int64_t((*region)[0][axis]) - margin[axis];
+      size_[axis] = int64_t((*region)[1][axis]) + margin[axis] - lo_[axis] + 1;
+      if (size_[axis] <= 0 || size_[axis] > max_cells / volume)
+        return;
+      volume *= size_[axis];
+    }
+    cells_.assign(size_t(volume), unknown);
+    dense_ = true;
+    for (const auto &k : free)
+      if (auto i = linear(k))
+        cells_[*i] = known;
+    for (const auto &k : occupied)
+      if (auto i = linear(k))
+        cells_[*i] = blocked;
+  }
+
+  uint8_t at(const Key &k) const {
+    if (auto i = linear(k))
+      return cells_[*i];
+    return occupied_.count(k) ? blocked : free_.count(k) ? known : unknown;
+  }
+
+  // Linear deltas valid for any center whose whole footprint lies in the box.
+  std::vector<int64_t> deltas(const std::vector<Key> &offsets) const {
+    std::vector<int64_t> result;
+    if (!dense_)
+      return result;
+    result.reserve(offsets.size());
+    for (const auto &o : offsets)
+      result.push_back(o[0] + size_[0] * (o[1] + size_[1] * int64_t(o[2])));
+    return result;
+  }
+
+  // Same result as checking known_free at k + every offset with checked_add.
+  bool footprint_known_free(const Key &k, const std::vector<Key> &offsets,
+                            const std::vector<int64_t> &deltas,
+                            const Key &extent) const {
+    if (dense_ && footprint_in_box(k, extent)) {
+      const int64_t base = *linear(k);
+      for (const auto d : deltas)
+        if (cells_[size_t(base + d)] != known)
+          return false;
+      return true;
+    }
+    for (const auto &offset : offsets) {
+      const auto neighbor = checked_add(k, offset);
+      if (!neighbor || at(*neighbor) != known)
+        return false;
+    }
+    return true;
+  }
+
+private:
+  const Keys &free_, &occupied_;
+  bool dense_ = false;
+  std::array<int64_t, 3> lo_{}, size_{};
+  std::vector<uint8_t> cells_;
+
+  std::optional<int64_t> linear(const Key &k) const {
+    if (!dense_)
+      return {};
+    int64_t r[3];
+    for (int axis = 0; axis < 3; ++axis) {
+      r[axis] = int64_t(k[axis]) - lo_[axis];
+      if (r[axis] < 0 || r[axis] >= size_[axis])
+        return {};
+    }
+    return r[0] + size_[0] * (r[1] + size_[1] * r[2]);
+  }
+
+  bool footprint_in_box(const Key &k, const Key &extent) const {
+    for (int axis = 0; axis < 3; ++axis)
+      if (int64_t(k[axis]) - extent[axis] < lo_[axis] ||
+          int64_t(k[axis]) + extent[axis] >= lo_[axis] + size_[axis])
+        return false;
+    return true;
+  }
+};
+
+std::optional<Bounds> key_bounds(const Keys &keys) {
+  std::optional<Bounds> result;
+  for (const auto &k : keys) {
+    if (!result) {
+      result = Bounds{k, k};
+      continue;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      (*result)[0][axis] = std::min((*result)[0][axis], k[axis]);
+      (*result)[1][axis] = std::max((*result)[1][axis], k[axis]);
+    }
+  }
+  return result;
 }
 } // namespace
 
@@ -82,6 +188,8 @@ PlanningIndex::update(const std::shared_ptr<const PlanningIndex> &previous,
     safety_dirty = free;
   } else {
     frontier_dirty.reserve(changed.size() * 7);
+    safety_dirty.reserve(
+        std::min<size_t>(changed.size() * next->offsets_.size(), 1u << 22));
     for (const auto &k : changed) {
       frontier_dirty.insert(k);
       for (const auto &offset : neighbors)
@@ -97,6 +205,23 @@ PlanningIndex::update(const std::shared_ptr<const PlanningIndex> &previous,
   next->stats_.frontier_recomputed = frontier_dirty.size();
   next->stats_.safety_recomputed = safety_dirty.size();
 
+  // Dirty centers lie within the seed bounds plus one footprint (or one face
+  // step); their lookups reach one footprint further. Lookups outside the box
+  // still use the hash sets.
+  std::array<int64_t, 3> margin{};
+  for (int axis = 0; axis < 3; ++axis) {
+    const int64_t reach = std::max(next->offset_extent_[axis], 1);
+    margin[axis] = rebuild ? reach : 2 * reach;
+  }
+  // Filling the box walks every classified cell, so use it only when the
+  // footprint checks would cost more hash lookups than that walk.
+  const bool dense = rebuild || safety_dirty.size() * next->offsets_.size() >=
+                                    free.size() + occupied.size();
+  const ClassLookup cells(
+      free, occupied,
+      dense ? key_bounds(rebuild ? free : changed) : std::nullopt, margin);
+  const auto deltas = cells.deltas(next->offsets_);
+
   std::array<std::shared_ptr<Shard>, shard_count> writable{};
   auto write_shard = [&](const Key &k) -> Shard & {
     const size_t bucket = KeyHash{}(k) % shard_count;
@@ -110,10 +235,10 @@ PlanningIndex::update(const std::shared_ptr<const PlanningIndex> &previous,
 
   for (const auto &k : frontier_dirty) {
     Keys unknown;
-    if (known_free(k, free, occupied))
+    if (cells.at(k) == ClassLookup::known)
       for (const auto &offset : neighbors)
         if (auto neighbor = checked_add(k, offset))
-          if (!free.count(*neighbor) && !occupied.count(*neighbor))
+          if (cells.at(*neighbor) == ClassLookup::unknown)
             unknown.insert(*neighbor);
     const size_t bucket = KeyHash{}(k) % shard_count;
     const auto &old = next->shards_[bucket]->frontiers;
@@ -132,15 +257,10 @@ PlanningIndex::update(const std::shared_ptr<const PlanningIndex> &previous,
     }
   }
   for (const auto &k : safety_dirty) {
-    bool safe = known_free(k, free, occupied);
-    if (safe)
-      for (const auto &offset : next->offsets_) {
-        const auto neighbor = checked_add(k, offset);
-        if (!neighbor || !known_free(*neighbor, free, occupied)) {
-          safe = false;
-          break;
-        }
-      }
+    const bool safe =
+        cells.at(k) == ClassLookup::known &&
+        cells.footprint_known_free(k, next->offsets_, deltas,
+                                   next->offset_extent_);
     const size_t bucket = KeyHash{}(k) % shard_count;
     const bool was_safe = next->shards_[bucket]->safe.count(k);
     if (safe == was_safe)

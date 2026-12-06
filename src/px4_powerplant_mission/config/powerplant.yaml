@@ -389,7 +389,7 @@ powerplant_offboard_mission:
     # Separate task deadline starts at first EXPLORE; zero uses global flight budget only.
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
-    explore_max_map_age_s: 3.0
+    explore_max_map_age_s: 6.0
     explore_clearance_radius_m: 0.35
     explore_max_search_radius_m: 10.0
     explore_sensor_range_m: 8.0
@@ -436,3 +436,5 @@ powerplant_offboard_mission:
     land_complete_height_m: 0.25
     land_complete_timeout_s: 20.0
     landing_confirm_dwell_s: 1.0
+    # Return global deadline (GLOSSARY): set once at RETURN entry, never extended.
+    return_deadline_s: 240.0

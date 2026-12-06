@@ -317,3 +317,92 @@ TEST(P2Topology, CancellationAndInvalidGeometryAreExplicit) {
   c.switch_margin = NAN;
   EXPECT_THROW(build_topology(m, 1, 1, 1, c), std::invalid_argument);
 }
+
+namespace {
+double route_length(const Path &path) {
+  double sum = 0;
+  for (size_t i = 1; i < path.size(); ++i) sum += (path[i] - path[i - 1]).norm();
+  return sum;
+}
+void expect_same_decision(const FrontierDecision &a, const FrontierDecision &b) {
+  EXPECT_EQ(a.failure, b.failure);
+  EXPECT_EQ(a.frontier_count, b.frontier_count);
+  EXPECT_EQ(a.candidate_count, b.candidate_count);
+  ASSERT_EQ(bool(a.plan), bool(b.plan)) << a.detail << " / " << b.detail;
+  if (!a.plan) return;
+  EXPECT_EQ(a.plan->goal_xyz, b.plan->goal_xyz);
+  EXPECT_EQ(a.plan->step_xyz, b.plan->step_xyz);
+  EXPECT_EQ(a.plan->goal_yaw_rad, b.plan->goal_yaw_rad);
+  EXPECT_EQ(a.plan->frontier_key, b.plan->frontier_key);
+  EXPECT_EQ(a.plan->score, b.plan->score);
+  EXPECT_EQ(a.plan->selected_region_id, b.plan->selected_region_id);
+  EXPECT_EQ(a.plan->outbound_time_s, b.plan->outbound_time_s);
+  EXPECT_EQ(a.plan->return_time_s, b.plan->return_time_s);
+  EXPECT_EQ(a.plan->roi_access_cost_s, b.plan->roi_access_cost_s);
+  EXPECT_EQ(a.plan->local_path_xyz, b.plan->local_path_xyz);
+  EXPECT_EQ(a.plan->return_path_xyz, b.plan->return_path_xyz);
+}
+} // namespace
+
+TEST(P2Topology, CandidatePruningSelectsTheSamePlanWithFewerProofs) {
+  auto m = rooms();
+  TopologyConfig tc;
+  tc.core_extra_clearance_m = 1.1;
+  tc.switch_margin = 1;
+  auto topology = build_topology(m, 1, 5, 42, tc);
+  auto guide = std::make_shared<TopologyGuide>();
+  guide->snapshot = topology;
+  guide->configuration = tc;
+  guide->retained_region_id = topology->region_at({16, 4, 4});
+  const Vec3 start(4.5, 4.5, 4.5);
+  size_t total_full = 0, total_pruned = 0;
+  for (int variant = 0; variant < 4; ++variant) {
+    SCOPED_TRACE(variant);
+    ExplorationConfig c;
+    c.clearance_radius_m = 1;
+    c.max_search_radius_m = 5;
+    c.max_frontier_targets = 40;
+    c.max_candidates = 24;
+    c.min_goal_distance_m = 1;
+    c.candidate_spacing_m = 1;
+    c.sensor_range_m = 5;
+    if (variant != 1) c.topology_guide = guide;
+    if (variant == 2) {
+      c.progress_target = Vec3(18, 4, 4);
+      c.progress_weight = 1.5;
+    }
+    if (variant == 3) c.reserve_s = 60;  // tight budget rejects some candidates
+    size_t calls = 0;
+    c.path_time_s = [&](const Path &route, double, double, bool face) {
+      ++calls;
+      return std::optional<double>((face ? 1.2 : .8) * route_length(route) + .3);
+    };
+    const KeyMap<double> surfaces{{{6, 8, 4}, 2.}, {{14, 4, 8}, 3.}};
+    c.prune_candidates = false;
+    const auto full = plan_frontier_detailed(m, start, start, 90, 0, c, surfaces);
+    const size_t full_calls = calls;
+    calls = 0;
+    c.prune_candidates = true;
+    const auto pruned = plan_frontier_detailed(m, start, start, 90, 0, c, surfaces);
+    expect_same_decision(full, pruned);
+    EXPECT_LE(calls, full_calls);
+    total_full += full_calls;
+    total_pruned += calls;
+  }
+  // Pruning must actually skip proofs somewhere, or the identity is vacuous.
+  EXPECT_LT(total_pruned, total_full);
+}
+
+TEST(P2Topology, FailedOutboundProofSkipsTheReturnProof) {
+  auto m = corridor();
+  auto c = corridor_config();
+  size_t returns = 0;
+  c.path_time_s = [&](const Path &, double, double, bool face) -> std::optional<double> {
+    if (face) ++returns;
+    return std::nullopt;
+  };
+  const auto result = plan_frontier_detailed(m, {.5, .5, .5}, {.5, .5, .5}, 100, 0, c);
+  EXPECT_FALSE(result.plan);
+  EXPECT_EQ(returns, 0u);
+  EXPECT_NE(result.detail.find("timing_rejections="), std::string::npos);
+}

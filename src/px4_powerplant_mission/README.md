@@ -389,6 +389,7 @@ ros2 launch px4_powerplant_mission gz_sensor_bridge.launch.py \
 - `/powerplant/control/inspection_events`：目标发现、目标坐标、拍照、返航、降落等事件 JSON
 - `/powerplant/perception/yolo_source_image`：与检测同一曝光的未标注源图，用于注册、质量与保存
 - `/fmu/in/trajectory_setpoint`：给 PX4 的 Offboard 位置、速度、加速度及偏航参考
+- `/fmu/in/vehicle_attitude_setpoint`（参数 `attitude_setpoint_topic`）：仅姿态扫描期间发布的姿态设定值；全系统 launch 按 `MESSAGE_VERSION` 映射到 `_v1` 等后缀
 
 ## YOLO 说明
 
@@ -423,7 +424,7 @@ P2 仿真安装与运动参数由 `config/p2_simulation.yaml` 覆盖；`hardware
 
 仿真 P2 起飞先从已解锁后的当前连续、有效 HOLD 参考执行 `motion_takeoff_bootstrap_height_m=0.02` m 微上升，其一致的五次 P/V/A 至少持续 `motion_takeoff_bootstrap_duration_s=4.5` 秒，再经当前停止证书和实测停稳进入正常上升。该时长覆盖当前 PX4 的 spool 和 takeoff ramp，避免正常轨迹先跑完而飞控尚未响应；它不改变跟踪误差门控，也不以位置阶跃触发起飞。SITL 入口只读 `COM_SPOOLUP_TIME`、`MPC_TKO_RAMP_T`，核对微上升时长至少为两者之和加反应预算、微上升高度不超过位置跟踪容差，并记录实测飞行表现。共享与硬件缺省两值均为零，表示未启用或未标定；零不是已验证的零启动时延，硬件应根据实际飞控参数、载荷与响应重新标定，不能复制仿真值。
 
-全系统 launch 根据已安装 `px4_msgs.MESSAGE_VERSION` 将默认 PX4 输入话题映射到对应版本后缀；例如当前 `vehicle_status_v4`、`vehicle_command_ack_v1`。直接运行节点或使用自定义话题时，须在参数中与实际固件一致。RGB 与深度都要求校正后的 pinhole 图像及匹配 CameraInfo；未校正畸变、未处理的立体参考/裁剪/binning 会被拒绝。
+全系统 launch 根据已安装 `px4_msgs.MESSAGE_VERSION` 将默认 PX4 输入/输出话题映射到对应版本后缀；例如当前 `vehicle_status_v4`、`vehicle_command_ack_v1`、`vehicle_attitude_setpoint_v1`。直接运行节点或使用自定义话题时，须在参数中与实际固件一致。RGB 与深度都要求校正后的 pinhole 图像及匹配 CameraInfo；未校正畸变、未处理的立体参考/裁剪/binning 会被拒绝。
 
 实际 P2 验收入口、检测重放与真实 YOLO 的区别、原始与 CPU 降采样渲染档的范围见 [P2 验证说明](../../docs/validation/sitl-acceptance.md)。任务规格与验证缺口跟踪在 [Issue #2](https://github.com/pawn-queen/px4_ros_ws/issues/2)。
 

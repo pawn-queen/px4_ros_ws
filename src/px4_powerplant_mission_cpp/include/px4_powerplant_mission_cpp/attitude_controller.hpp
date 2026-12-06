@@ -86,4 +86,50 @@ inline AttitudeControlOutput attitude_control(
   return {attitude, thrust, tilt, saturated};
 }
 
+// A held multirotor cannot keep a static roll/pitch offset without
+// accelerating sideways (about g*tan(offset)), so the scan must hand control
+// back to the position loop before the motion certificate's tracking bound is
+// reached. Returns an empty string while the attitude scan may continue.
+inline const char *attitude_scan_abort_reason(
+    const Vec3 &position_enu, const Vec3 &velocity_enu,
+    const Vec3 &reference_position_enu, const Vec3 &reference_velocity_enu,
+    double navigation_age_s, double position_limit_m, double velocity_limit_mps,
+    double max_navigation_age_s) {
+  if (!position_enu.allFinite() || !velocity_enu.allFinite() ||
+      !std::isfinite(navigation_age_s) || navigation_age_s < 0. ||
+      navigation_age_s > max_navigation_age_s)
+    return "ATTITUDE_SCAN_NAVIGATION_STALE";
+  if ((position_enu - reference_position_enu).norm() > position_limit_m)
+    return "ATTITUDE_SCAN_POSITION_ERROR";
+  if ((velocity_enu - reference_velocity_enu).norm() > velocity_limit_mps)
+    return "ATTITUDE_SCAN_VELOCITY_ERROR";
+  return "";
+}
+
+// Start precondition (stage4 step C): the scan may only start when the
+// measured error to the HOLD reference is already inside the abort limits with
+// margin. r5 started at 0.067-0.072 m against a 0.05 m abort limit and aborted
+// in the first control cycle, before any tilt. A margin fraction of 0.5 leaves
+// half of each abort limit for the tilt transient. Returns an empty string
+// when the scan may start.
+inline constexpr double kAttitudeScanStartMarginFraction = .5;
+inline const char *attitude_scan_start_block_reason(
+    const Vec3 &position_enu, const Vec3 &velocity_enu,
+    const Vec3 &reference_position_enu, const Vec3 &reference_velocity_enu,
+    double position_limit_m, double velocity_limit_mps,
+    double margin_fraction = kAttitudeScanStartMarginFraction) {
+  if (!position_enu.allFinite() || !velocity_enu.allFinite() ||
+      !reference_position_enu.allFinite() || !reference_velocity_enu.allFinite())
+    return "ATTITUDE_SCAN_START_NAVIGATION_INVALID";
+  if (!std::isfinite(position_limit_m) || !std::isfinite(velocity_limit_mps) ||
+      !std::isfinite(margin_fraction) || position_limit_m <= 0. ||
+      velocity_limit_mps <= 0. || margin_fraction <= 0. || margin_fraction > 1.)
+    return "ATTITUDE_SCAN_START_LIMIT_INVALID";
+  if ((position_enu - reference_position_enu).norm() >= margin_fraction * position_limit_m)
+    return "ATTITUDE_SCAN_START_POSITION_MARGIN";
+  if ((velocity_enu - reference_velocity_enu).norm() >= margin_fraction * velocity_limit_mps)
+    return "ATTITUDE_SCAN_START_VELOCITY_MARGIN";
+  return "";
+}
+
 }  // namespace powerplant

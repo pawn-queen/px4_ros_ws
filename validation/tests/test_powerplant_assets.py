@@ -230,6 +230,23 @@ def test_sensor_profile_acceptance_rejects_native_load_labeled_cpu():
     assert not runner.sensor_profile_evidence(configured,{})['passed']
 
 
+def test_sensor_rate_advisory_reports_rate_without_gating():
+    configured={'configured_sensors':{'rgb':{'width':640,'height':360,'configured_update_rate_hz':30},
+        'depth':{'width':320,'height':240,'configured_update_rate_hz':30},
+        'lidar':{'horizontal':{'samples':'360'},'configured_update_rate_hz':15}}}
+    actual={name:{**dict(size),'unique_exposures':20,'observed_unique_exposure_rate_sim_hz':rate}
+        for name,size,rate in [('rgb',{'width':640,'height':360},30),
+            ('depth',{'width':320,'height':240},11.3),('lidar',{'range_samples':360},15)]}
+    strict=runner.sensor_profile_evidence(configured,actual)
+    assert not strict['passed'] and strict['advisory_checks']==[]
+    advisory=runner.sensor_profile_evidence(configured,actual,rate_advisory=True)
+    assert advisory['passed'] and not advisory['all_checks_passed']
+    assert not advisory['checks']['depth_exposure_rate_matches']
+    assert 'depth_exposure_rate_matches' in advisory['advisory_checks']
+    actual['depth'].update(width=640)
+    assert not runner.sensor_profile_evidence(configured,actual,rate_advisory=True)['passed']
+
+
 @pytest.mark.parametrize('renderer,confirmed',[
     ('D3D12 (NVIDIA GeForce RTX 5060 Laptop GPU)',True),
     ('llvmpipe (LLVM 20.1.2, 256 bits)',False)])

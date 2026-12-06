@@ -189,6 +189,12 @@ struct MapperTestAccess {
     EXPECT_EQ(ground.occupied, 0u);
     for (const auto &point : ground.points)
       EXPECT_GE(point[2], .125f);
+    const auto ground_rays = n.ray_snapshot(n.ns());
+    ASSERT_EQ(ground_rays.rays.size(), 1u);
+    EXPECT_TRUE(ground_rays.rays[0].has_free);
+    EXPECT_FALSE(ground_rays.rays[0].has_hit);
+    EXPECT_LT(ground_rays.rays[0].endpoint.z(), .1);
+    EXPECT_DOUBLE_EQ(ground_rays.rays[0].free_end.z(), .1);
 
     n.clear();
     EXPECT_EQ(n.insert_depth(image, {stamp, {0, 0, 2}, Quat::Identity()}), 0u);
@@ -197,6 +203,11 @@ struct MapperTestAccess {
     EXPECT_EQ(n.grid_.snapshot(1024).occupied, 0u);
     EXPECT_TRUE(n.depth_last_observation_["valid_yaw_sectors"].empty());
     EXPECT_GT(n.grid_.snapshot(1024).uncertain, 0u);
+    const auto weak_rays = n.ray_snapshot(n.ns());
+    ASSERT_EQ(weak_rays.rays.size(), 1u);
+    EXPECT_TRUE(weak_rays.rays[0].has_hit);
+    EXPECT_FALSE(weak_rays.rays[0].has_free);
+    EXPECT_EQ(weak_rays.rays[0].surface, SurfaceClass::isolated);
   }
 
   static void ground_filter_applies_to_lidar_and_cloud() {
@@ -222,6 +233,132 @@ struct MapperTestAccess {
     EXPECT_EQ(n.cloud_fusion_["ground_returns"].asInt(), 1);
     EXPECT_EQ(n.grid_.snapshot(1024).occupied, 1u);
   }
+
+  static void depth_evidence_keeps_hit_and_truncates_near_silhouette() {
+    VoxelMapperNode n;
+    n.set_parameter(rclcpp::Parameter("depth_stride_px", 1));
+    const int64_t stamp = n.ns() - 1000000;
+    cv::Mat depth(16, 16, CV_32FC1, cv::Scalar(4.));
+    depth.colRange(0, 4).setTo(1.);
+    std_msgs::msg::Header header;
+    header.stamp = rclcpp::Time(stamp);
+    header.frame_id = "camera_optical";
+    const auto image = cv_bridge::CvImage(header, "32FC1", depth).toImageMsg();
+    auto info = std::make_shared<Info>();
+    info->header = header;
+    info->width = info->height = 16;
+    info->k = {20., 0., 8., 0., 20., 8., 0., 0., 1.};
+    n.infos_.push_back(info);
+    const StampedPose pose{stamp, Vec3(0, 0, 2), Quat::Identity()};
+    ASSERT_GT(n.insert_depth(*image, pose), 0u);
+    const auto strict_cells = n.grid_.cells;
+    const auto snapshot = n.ray_snapshot(n.ns());
+    ASSERT_EQ(snapshot.rays.size(), 256u);
+    auto boundary = std::find_if(snapshot.rays.begin(), snapshot.rays.end(),
+        [](const SensorRay &ray) {
+          return ray.depth_edge && ray.endpoint.x() - ray.origin.x() > 3. &&
+                 ray.depth_jump_m > 2.;
+        });
+    ASSERT_NE(boundary, snapshot.rays.end());
+    EXPECT_TRUE(boundary->has_hit);
+    EXPECT_TRUE(boundary->has_free);
+    EXPECT_DOUBLE_EQ(boundary->free_support_slope, 0.);
+    EXPECT_NEAR(boundary->free_begin.x() - boundary->origin.x(), .25, 1e-10);
+    EXPECT_NEAR(boundary->free_end.x() - boundary->origin.x(), 1., 1e-10);
+    EXPECT_NEAR(boundary->endpoint.x() - boundary->origin.x(), 4., 1e-10);
+    EXPECT_TRUE(std::any_of(snapshot.rays.begin(), snapshot.rays.end(),
+        [](const SensorRay &ray) { return ray.free_support_slope > 0. && !ray.depth_edge; }));
+
+    n.clear();
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("ray_evidence_enabled", false)).successful);
+    ASSERT_GT(n.insert_depth(*image, pose), 0u);
+    EXPECT_EQ(n.grid_.cells, strict_cells);
+    EXPECT_TRUE(n.ray_snapshot(n.ns()).rays.empty());
+  }
+
+  static void lidar_rays_keep_their_own_pose_and_wire_metadata() {
+    VoxelMapperNode n;
+    const int64_t stamp = n.ns() - 100000000;
+    EXPECT_FALSE(n.history_.add({stamp, Vec3(0, 0, 2),
+                                 Quat(Eigen::AngleAxisd(.3, Vec3::UnitY()))}));
+    EXPECT_FALSE(n.history_.add({stamp + 40000000, Vec3(.4, 0, 2.4),
+                                 Quat(Eigen::AngleAxisd(.5, Vec3::UnitY()))}));
+    Scan scan;
+    scan.angle_min = 0.;
+    scan.angle_increment = .1;
+    scan.time_increment = .01;
+    scan.range_min = .25;
+    scan.range_max = 10.;
+    scan.ranges = {2.f, std::numeric_limits<float>::infinity(), 2.f};
+    ASSERT_GT(n.insert_scan(scan, stamp), 0u);
+    const auto snapshot = n.ray_snapshot(n.ns());
+    ASSERT_EQ(snapshot.rays.size(), 2u);
+    EXPECT_EQ(snapshot.rays.front().stamp_ns, stamp);
+    EXPECT_EQ(snapshot.rays.back().stamp_ns, stamp + 20000000);
+    EXPECT_NEAR(snapshot.rays.front().origin.z(), 2., 1e-10);
+    EXPECT_NEAR(snapshot.rays.back().origin.z(), 2.2, 1e-10);
+    for (const auto &ray : snapshot.rays) {
+      EXPECT_EQ(ray.source, MappingSource::lidar);
+      EXPECT_TRUE(ray.has_hit);
+      EXPECT_TRUE(ray.has_free);
+      EXPECT_NEAR((ray.free_begin - ray.origin).norm(), .25, 1e-10);
+      EXPECT_GT(std::abs(ray.endpoint.z() - ray.origin.z()), .5);
+      EXPECT_NEAR(ray.plane_normal.dot(ray.endpoint - ray.origin), 0., 1e-10);
+    }
+    std_msgs::msg::Header header;
+    header.stamp = rclcpp::Time(snapshot.stamp_ns);
+    header.frame_id = "map";
+    constexpr int64_t sequence = 36;
+    auto wire = encode_ray_evidence(header, snapshot, sequence);
+    EXPECT_TRUE(ray_wire_matches_identity(wire, snapshot.epoch, sequence));
+    EXPECT_FALSE(ray_wire_matches_identity(wire, snapshot.epoch + 1, sequence));
+    EXPECT_FALSE(ray_wire_matches_identity(wire, snapshot.epoch, sequence + 1));
+    const auto decoded = decode_ray_evidence(wire, snapshot.epoch, snapshot.revision, sequence);
+    ASSERT_EQ(decoded->rays.size(), 2u);
+    EXPECT_EQ(decoded->stamp_ns, snapshot.stamp_ns);
+    EXPECT_EQ(decoded->epoch, snapshot.epoch);
+    EXPECT_EQ(decoded->revision, snapshot.revision);
+    EXPECT_EQ(decoded->status_sequence, sequence);
+    EXPECT_EQ(decoded->rays.back().stamp_ns, snapshot.rays.back().stamp_ns);
+    EXPECT_TRUE(decoded->rays.back().endpoint.isApprox(snapshot.rays.back().endpoint, 1e-6));
+    EXPECT_TRUE(decoded->rays.back().plane_normal.isApprox(snapshot.rays.back().plane_normal, 1e-6));
+    EXPECT_THROW(decode_ray_evidence(wire, snapshot.epoch + 1, snapshot.revision, sequence),
+                 std::invalid_argument);
+    EXPECT_THROW(decode_ray_evidence(wire, snapshot.epoch, snapshot.revision, sequence + 1),
+                 std::invalid_argument);
+    ++wire.fields.front().offset;
+    EXPECT_THROW(decode_ray_evidence(wire, snapshot.epoch, snapshot.revision, sequence),
+                 std::invalid_argument);
+
+    const auto expired = n.ray_snapshot(snapshot.stamp_ns + n.ray_age_limit_ns_);
+    EXPECT_TRUE(expired.rays.empty());
+    EXPECT_GT(expired.revision, snapshot.revision);
+    ASSERT_GT(n.insert_scan(scan, stamp), 0u);
+    ASSERT_FALSE(n.ray_snapshot(n.ns()).rays.empty());
+    n.reset_epoch("test relocalization");
+    const auto reset = n.ray_snapshot(n.ns());
+    EXPECT_NE(reset.epoch, snapshot.epoch);
+    EXPECT_TRUE(reset.rays.empty());
+  }
+
+  static void slow_rotation_preserves_distinct_ray_coverage() {
+    VoxelMapperNode n;
+    const Vec3 origin(0, 0, 2.);
+    const int64_t first = n.ns() - 1000000000;
+    for (int i = 0; i < 12; ++i) {
+      const double yaw = std::min(i, 4) * .12;
+      const Quat rotation(Eigen::AngleAxisd(yaw, Vec3::UnitZ()));
+      const Vec3 endpoint = origin + rotation * Vec3(2., 0., 0.);
+      auto ray = n.make_sensor_ray(origin, endpoint, first + i * 10000000,
+                                   MappingSource::depth, SurfaceClass::strong, true, .1, 1.);
+      n.remember_rays({ray}, MappingSource::depth, origin, rotation);
+    }
+    const auto snapshot = n.ray_snapshot(n.ns());
+    ASSERT_EQ(snapshot.rays.size(), 3u);
+    EXPECT_EQ(snapshot.rays[0].stamp_ns, first + 10000000);
+    EXPECT_EQ(snapshot.rays[1].stamp_ns, first + 30000000);
+    EXPECT_EQ(snapshot.rays[2].stamp_ns, first + 110000000);
+  }
 };
 TEST(MapperHealth, DuplicateAndDelayedPoseDoNotResetOrRefreshMap) {
   MapperTestAccess::duplicate_and_old_pose();
@@ -246,5 +383,14 @@ TEST(MapperHealth, GroundDepthRetainsFreePrefixAndIsolatedDepthDoesNotCountForCo
 }
 TEST(MapperHealth, GroundCutoffAppliesToLaserAndCloudInMapCoordinates) {
   MapperTestAccess::ground_filter_applies_to_lidar_and_cloud();
+}
+TEST(MapperHealth, DepthEdgeTruncatesOnlySupplementalRayFreeEvidence) {
+  MapperTestAccess::depth_evidence_keeps_hit_and_truncates_near_silhouette();
+}
+TEST(MapperHealth, RayPayloadKeepsPerBeamLidarHeightDirectionAndTime) {
+  MapperTestAccess::lidar_rays_keep_their_own_pose_and_wire_metadata();
+}
+TEST(MapperHealth, SlowRotationAndRepeatedViewRetainDistinctRayCoverage) {
+  MapperTestAccess::slow_rotation_preserves_distinct_ray_coverage();
 }
 } // namespace powerplant

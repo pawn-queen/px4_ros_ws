@@ -754,6 +754,11 @@ def parse_args():
     p.add_argument("--ros-domain", type=int, default=25)
     p.add_argument("--agent-port", type=int, default=8889)
     p.add_argument("--inject-obstacle", action="store_true")
+    p.add_argument("--sensor-rate-advisory", action="store_true",
+                   help="report measured sensor exposure rates without gating acceptance on them; "
+                        "the performance scope is then marked unverified_sensor_load when rates differ")
+    p.add_argument("--prediction-probe-calibration", action="store_true",
+                   help="pin a static flight layout and resolved settings for offline prediction scoring")
     p.add_argument("--motion-envelope-admission", action="store_true",
                    help="require distinct certified column crossings and measured stops in an actual powerplant mission")
     p.add_argument("--legacy-initial-scan", action="store_true",
@@ -817,6 +822,9 @@ def parse_args():
         p.error('governor ablation requires a frozen profile and scan scope')
     if args.image_chain_only and args.inject_obstacle:
         p.error("--image-chain-only does not execute a flight or inject obstacles")
+    if args.prediction_probe_calibration and (args.inject_obstacle or args.image_chain_only or
+                                               args.stop_after != "mission"):
+        p.error("--prediction-probe-calibration requires a full static mission run without obstacle injection")
     if args.motion_envelope_admission and (args.scenario != "powerplant"
             or args.stop_after != "mission" or args.image_chain_only):
         p.error("--motion-envelope-admission requires --scenario powerplant --stop-after mission")
@@ -925,12 +933,14 @@ def configure_resource_paths(env, local_models, models, world_directory):
     env["SDF_PATH"]=os.pathsep.join(x for x in (*paths,env.get("SDF_PATH","")) if x)
 
 
-def sensor_profile_evidence(metadata, observed):
+def sensor_profile_evidence(metadata, observed, rate_advisory=False):
     """Bind reported load to actual image geometry and received exposure rates.
 
     This checks the observed ROS stream; it does not prove renderer adapter or
     distinguish every dropped intermediate Gazebo exposure. At least five
     distinct exposures and a rate within 20% are required for each sensor.
+    With ``rate_advisory`` the rate checks are still computed and reported but
+    no longer gate ``passed``; dimensions and exposure counts always gate.
     """
     configured=metadata.get("configured_sensors",{})
     checks={};rates={}
@@ -954,7 +964,11 @@ def sensor_profile_evidence(metadata, observed):
             and target>0 and abs(rate-target)<=.20*target)
         rates[name]={"expected_sim_hz":target,"observed_sim_hz":rate,
                      "configured_sim_hz":expected.get("configured_update_rate_hz")}
-    return {"passed":all(checks.values()),"checks":checks,"rates":rates,
+    advisory=sorted(key for key in checks
+                    if rate_advisory and key.endswith("_exposure_rate_matches"))
+    return {"passed":all(value for key,value in checks.items() if key not in advisory),
+        "all_checks_passed":all(checks.values()),"advisory_checks":advisory,
+        "checks":checks,"rates":rates,
         "scope":"observed ROS dimensions and unique-exposure rates; no renderer or real-time claim",
         "rate_relative_tolerance":.20,"minimum_unique_exposures":5}
 
@@ -1263,6 +1277,20 @@ def prepare(args):
     if getattr(args, "motion_envelope_admission", False):
         manifest["motion_envelope_admission_acceptance"] = True
         manifest["initial_scan_workflow"] = "legacy_yaw" if getattr(args, "legacy_initial_scan", False) else "targeted"
+    if getattr(args, "prediction_probe_calibration", False):
+        manifest["prediction_probe_calibration"] = {
+            "world_models": str(args.px4_root / "Tools/simulation/gz/models"),
+            "resolved_settings": {
+                "mission": {key: value for key, value in {**mission, **profile}.items()
+                            if key.startswith("prediction_")},
+                "mapper": {key: value for key, value in mapper.items()
+                           if key.startswith(("ray_evidence_", "depth_prediction_",
+                                              "prediction_")) or key == "voxel_resolution_m"},
+                "sensor_profile": args.sensor_profile,
+                "camera_hz": args.cpu_camera_rate_hz if args.sensor_profile == "cpu" else None,
+                "lidar_hz": args.cpu_lidar_rate_hz if args.sensor_profile == "cpu" else None,
+            },
+        }
     (output / "manifest.json").write_text(json_dumps(manifest, ensure_ascii=False, indent=2))
     return env, commands, manifest
 
@@ -1462,6 +1490,25 @@ def monitor(args, processes):
             self.position_tolerance = float(self.motion_parameters["motion_tracking_position_tolerance_m"])
             self.velocity_tolerance = float(self.motion_parameters["motion_tracking_velocity_tolerance_mps"])
             self.sigma_multiplier = float(self.motion_parameters["motion_sigma_multiplier"])
+            # Fore-aft swing scan (GLOSSARY): the swing intervals are exempt
+            # from the strict hover profile and use their own certified bounds.
+            # The acceptance bound covers a scan of +/-45 deg per axis (90 deg
+            # total); the runtime certifies each actual swing with its own
+            # envelope, so a weaker actual motion simply stays inside it.
+            self.swing_position_tolerance = float(self.motion_parameters.get(
+                "motion_swing_scan_position_tolerance_m", .3))
+            self.swing_velocity_tolerance = float(self.motion_parameters.get(
+                "motion_swing_scan_velocity_tolerance_mps", .7))
+            self.swing_period_s = float(self.motion_parameters.get("motion_swing_scan_period_s", 2.))
+            self.swing_duration_s = float(self.motion_parameters.get("motion_swing_scan_duration_s", 3.))
+            self.swing_max_tilt_rad = math.radians(45.)
+            self.swing_max_horizontal_acceleration_mps2 = 9.80665 * math.tan(self.swing_max_tilt_rad)
+            swing_omega = 2. * math.pi / self.swing_period_s
+            swing_amplitude_45 = self.swing_max_horizontal_acceleration_mps2 / (
+                swing_omega * swing_omega + 2. * math.pi * math.pi / (self.swing_duration_s ** 2))
+            self.swing_max_horizontal_velocity_mps = (
+                swing_amplitude_45 * (math.pi / self.swing_duration_s + swing_omega)
+                + self.swing_velocity_tolerance)
             self.reaction_budget = float(self.motion_parameters["motion_reaction_time_s"])
             self.depth_mount = np.asarray(profile["camera_translation_flu"],dtype=float)
             self.rgb_mount = np.asarray(profile["rgb_camera_translation_flu"],dtype=float)
@@ -1850,8 +1897,10 @@ def monitor(args, processes):
         def event(self, msg):
             try: event = json.loads(msg.data)
             except ValueError: return
+            wall = time.monotonic()
+            event["wall"] = wall
             self.events.append(event)
-            self.event_file.write(json_dumps({"wall": time.monotonic(), **event}) + "\n")
+            self.event_file.write(json_dumps({"wall": wall, **event}) + "\n")
             self.event_file.flush()
             if (event.get("event") == "inspection_photo" and event.get("saved")
                     and event.get("quality_accepted") and event.get("coverage_committed")):
@@ -1961,6 +2010,34 @@ def monitor(args, processes):
             self.setpoints.append(row)
             self.pva_file.write(json_dumps(clean_json(row),allow_nan=False) + "\n")
 
+        def swing_intervals(self):
+            """Wall-time intervals of the certified fore-aft swing scans
+            (GLOSSARY). Each swing_scan_started event carries its duration; the
+            published reference ends there and the hand-back to the static HOLD
+            follows, so a small settle margin is included."""
+            events = getattr(self, "events", [])
+            duration = getattr(self, "swing_duration_s", 3.)
+            duration = duration if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0 else 3.
+            intervals = []
+            for event in events:
+                if event.get("event") != "swing_scan_started":
+                    continue
+                wall = event.get("wall")
+                if not isinstance(wall, (int, float)) or not math.isfinite(wall):
+                    continue
+                length = event.get("duration_s", duration)
+                if not isinstance(length, (int, float)) or not math.isfinite(length) or length <= 0:
+                    length = duration
+                intervals.append((wall - .1, wall + float(length) + .2))
+            intervals.sort()
+            merged = []
+            for lo, hi in intervals:
+                if merged and lo <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+                else:
+                    merged.append((lo, hi))
+            return merged
+
         def execution_evidence(self):
             # Compare at the navigation *sampling* time using two enclosing
             # references. Callback arrival order and a nearest-future sample do
@@ -1970,6 +2047,9 @@ def monitor(args, processes):
             all_active=[r for r in self.navigation_rows if r["execution_active"]]
             active=[r for r in all_active if not (getattr(args,"px4_position_takeoff",False) and r["phase"]=="SAFE_TAKEOFF")]
             policy_schedule=controller_support.tracking_policy_schedule(self.status_history,self.motion_parameters)
+            swings=self.swing_intervals() if hasattr(self, "swing_intervals") else []
+            def sample_in_swing(wall):
+                return any(lo <= wall <= hi for lo,hi in swings) if isinstance(wall,(int,float)) else False
             certificates=[]
             unmatched=excluded=0
             for row in active:
@@ -1997,13 +2077,21 @@ def monitor(args, processes):
                 ve=float(np.linalg.norm(velocity_error))
                 position_tolerance,policy_identity=controller_support.tracking_policy_at(
                     policy_schedule,sample,row['task_identity'][0],self.motion_parameters)
+                swing=sample_in_swing(row["wall"])
+                if swing:
+                    # Fore-aft swing scan (GLOSSARY): the swing intervals use
+                    # their own certified tracking bounds, not the hover profile.
+                    position_tolerance=getattr(self, "swing_position_tolerance", position_tolerance)
+                    policy_identity=f"{policy_identity}+swing_scan"
+                velocity_tolerance=(getattr(self, "swing_velocity_tolerance", self.velocity_tolerance) if swing else self.velocity_tolerance)
                 pb=(position_tolerance+self.sigma_multiplier*row["position_sigma_certificate_m"]) if row["covariance_valid"] else None
-                vb=(self.velocity_tolerance+self.sigma_multiplier*row["velocity_sigma_certificate_mps"]) if row["covariance_valid"] else None
+                vb=(velocity_tolerance+self.sigma_multiplier*row["velocity_sigma_certificate_mps"]) if row["covariance_valid"] else None
                 position_axis_bound=(position_tolerance+self.sigma_multiplier*np.asarray(row["position_axis_sigma_certificate_m"])) if row["covariance_valid"] else None
-                velocity_axis_bound=(self.velocity_tolerance+self.sigma_multiplier*np.asarray(row["velocity_axis_sigma_certificate_mps"])) if row["covariance_valid"] else None
+                velocity_axis_bound=(velocity_tolerance+self.sigma_multiplier*np.asarray(row["velocity_axis_sigma_certificate_mps"])) if row["covariance_valid"] else None
                 position_axes_accepted=(position_axis_bound is not None and bool(np.all(np.abs(position_error)<=position_axis_bound)))
                 velocity_axes_accepted=(velocity_axis_bound is not None and bool(np.all(np.abs(velocity_error)<=velocity_axis_bound)))
                 certificate={"sample_ns":sample,"wall":row["wall"],"phase":row["phase"],
+                    "swing_scan":swing,
                     "position_tolerance_m":position_tolerance,"tracking_policy_id":policy_identity,
                     "position_error_m":pe,"velocity_error_mps":ve,"position_bound_m":pb,
                     "velocity_bound_mps":vb,"position_margin_m":pb-pe if pb is not None else None,
@@ -2580,10 +2668,24 @@ def monitor(args, processes):
             gaps = np.diff([r["wall"] for r in pva]) if len(pva) > 1 else np.array([])
             rate = ((len(pva)-1)/(pva[-1]["wall"]-pva[0]["wall"])) if len(pva)>1 else 0
             finite = [r for r in pva if all(math.isfinite(x) for x in r["velocity"]+r["acceleration"])]
-            max_vxy = max((math.hypot(*r["velocity"][:2]) for r in finite), default=0. if getattr(args,"px4_position_takeoff",False) else math.inf)
-            max_vz = max((abs(r["velocity"][2]) for r in finite), default=0. if getattr(args,"px4_position_takeoff",False) else math.inf)
-            max_axy = max((math.hypot(*r["acceleration"][:2]) for r in finite), default=0. if getattr(args,"px4_position_takeoff",False) else math.inf)
-            max_az = max((abs(r["acceleration"][2]) for r in finite), default=0. if getattr(args,"px4_position_takeoff",False) else math.inf)
+            # Fore-aft swing scan (GLOSSARY): the swing intervals use their own
+            # acceptance bounds (a scan of up to +/-45 deg per axis) instead of
+            # the strict hover profile; the runtime certifies each actual swing.
+            swing_intervals = self.swing_intervals() if hasattr(self, "swing_intervals") else []
+            def setpoint_in_swing(row):
+                wall = row.get("wall")
+                return isinstance(wall, (int, float)) and any(lo <= wall <= hi for lo, hi in swing_intervals)
+            hover_finite = [r for r in finite if not setpoint_in_swing(r)]
+            swing_finite = [r for r in finite if setpoint_in_swing(r)]
+            hover_default = 0. if getattr(args,"px4_position_takeoff",False) else math.inf
+            max_vxy = max((math.hypot(*r["velocity"][:2]) for r in hover_finite), default=hover_default)
+            max_vz = max((abs(r["velocity"][2]) for r in hover_finite), default=hover_default)
+            max_axy = max((math.hypot(*r["acceleration"][:2]) for r in hover_finite), default=hover_default)
+            max_az = max((abs(r["acceleration"][2]) for r in hover_finite), default=hover_default)
+            swing_max_vxy = max((math.hypot(*r["velocity"][:2]) for r in swing_finite), default=0.)
+            swing_max_vz = max((abs(r["velocity"][2]) for r in swing_finite), default=0.)
+            swing_max_axy = max((math.hypot(*r["acceleration"][:2]) for r in swing_finite), default=0.)
+            swing_max_az = max((abs(r["acceleration"][2]) for r in swing_finite), default=0.)
             ordered = [p for p in self.phases if p in EXPECTED_PHASES]
             required = EXPECTED_PHASES if args.detection_mode != "none" else [p for p in EXPECTED_PHASES if p != "TARGETING_CYCLE"]
             limited = args.scenario == "powerplant" and args.stop_after != "mission"
@@ -2617,8 +2719,10 @@ def monitor(args, processes):
                 "phase_order": len(positions)==len(required) and positions==sorted(positions),
                 "landed_and_disarmed_completion": landing["passed"],
                 "finite_position_velocity_acceleration_yaw": len(pva)>=(10 if getattr(args,"takeoff_fault",None) else 250) and self.bad_pva==0,
-                "command_velocity_limits": max_vxy<=.61 and max_vz<=.31,
-                "command_acceleration_limits": max_axy<=.51 and max_az<=.31,
+                "command_velocity_limits": max_vxy<=.61 and max_vz<=.31
+                    and swing_max_vxy<=getattr(self, "swing_max_horizontal_velocity_mps", math.inf)+.01 and swing_max_vz<=.31,
+                "command_acceleration_limits": max_axy<=.51 and max_az<=.31
+                    and swing_max_axy<=getattr(self, "swing_max_horizontal_acceleration_mps2", math.inf)+.01 and swing_max_az<=.31,
                 "publication_rate_at_least_40_hz": rate>=40,
                 "p95_publication_gap_at_most_0_1_s": bool(len(gaps) and np.percentile(gaps,95)<=.1),
                 "p99_publication_gap_at_most_0_1_s": bool(len(gaps) and np.percentile(gaps,99)<=.1),
@@ -2726,10 +2830,18 @@ def monitor(args, processes):
                     "synthetic_detection_replay": args.detection_mode=="replay",
                     "replayed_frames": self.replay_count, "saved_photos": self.photo_count,
                     "publication_rate_hz": rate, "setpoint_count": len(pva),
-                    "maximum_command_horizontal_velocity_mps": max_vxy,
-                    "maximum_command_vertical_velocity_mps": max_vz,
-                    "maximum_command_horizontal_acceleration_mps2": max_axy,
-                    "maximum_command_vertical_acceleration_mps2": max_az,
+                    "maximum_command_horizontal_velocity_mps": max(max_vxy, swing_max_vxy),
+                    "maximum_command_vertical_velocity_mps": max(max_vz, swing_max_vz),
+                    "maximum_command_horizontal_acceleration_mps2": max(max_axy, swing_max_axy),
+                    "maximum_command_vertical_acceleration_mps2": max(max_az, swing_max_az),
+                    "maximum_command_horizontal_velocity_in_swing_mps": swing_max_vxy,
+                    "maximum_command_horizontal_acceleration_in_swing_mps2": swing_max_axy,
+                    "swing_scan_acceptance": {"intervals": len(swing_intervals),
+                        "max_tilt_deg": 45.0,
+                        "max_horizontal_acceleration_mps2": getattr(self, "swing_max_horizontal_acceleration_mps2", None),
+                        "max_horizontal_velocity_mps": getattr(self, "swing_max_horizontal_velocity_mps", None),
+                        "position_tolerance_m": getattr(self, "swing_position_tolerance", None),
+                        "velocity_tolerance_mps": getattr(self, "swing_velocity_tolerance", None)},
                     "p95_publication_gap_s": float(np.percentile(gaps,95)) if len(gaps) else None,
                     "p99_publication_gap_s": float(np.percentile(gaps,99)) if len(gaps) else None,
                     "maximum_publication_gap_s":float(gaps.max()) if len(gaps) else None,
@@ -2951,7 +3063,8 @@ def main():
         report["acceptance_scope"]=acceptance_scope(args)
         report["px4_instance"]=args.px4_instance
         report["render_context"]=manifest["render_context"]
-        profile_evidence=sensor_profile_evidence(manifest["sensor_profile"],report.get("observed_sensors",{}))
+        profile_evidence=sensor_profile_evidence(manifest["sensor_profile"],report.get("observed_sensors",{}),
+                                                 rate_advisory=args.sensor_rate_advisory)
         report["sensor_profile_validation"]=profile_evidence
         report.setdefault("checks",{})["actual_sensor_profile_matches_requested"]=profile_evidence["passed"]
         report["passed"]=bool(report["passed"] and profile_evidence["passed"])
@@ -2969,7 +3082,7 @@ def main():
         if "full_mission_acceptance" in report:
             report["full_mission_acceptance"]=bool(report["full_mission_acceptance"] and controller["passed"])
         report["performance_scope"]=(report["requested_performance_scope"]
-            if profile_evidence["passed"] else "unverified_sensor_load")
+            if profile_evidence["all_checks_passed"] else "unverified_sensor_load")
         manifest["sensor_profile"]["observed_sensors"]=report.get("observed_sensors",{})
         manifest["sensor_profile"]["validation"]=profile_evidence
         manifest["takeoff_startup_validation"]=report.get("takeoff_startup_validation")

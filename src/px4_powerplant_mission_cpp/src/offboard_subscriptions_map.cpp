@@ -17,6 +17,12 @@ void OffboardMissionNode::subscribe_map() {
       RCLCPP_WARN(get_logger(), "invalid voxel snapshot: %s", e.what());
     }
   });
+  SUB(sensor_msgs::msg::PointCloud2, "ray_evidence_topic", reliable_qos(), {
+    ray_clouds_.push_back(std::move(m));
+    if (ray_clouds_.size() > 3)
+      ray_clouds_.pop_front();
+    schedule_ray_commit();
+  });
   SUB(px4_msgs::msg::BatteryStatus, "battery_status_topic", px4_qos(), {
     battery_connected_ = m->connected;
     battery_fraction_ = m->remaining;

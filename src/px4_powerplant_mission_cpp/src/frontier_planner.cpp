@@ -812,6 +812,14 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
     for (size_t i = 0; i < decision.candidate_count; ++i) {
       check_cancel(cancel);
       const Key k = candidates[i].second;
+      const uint64_t region_id = region_for(k, false);
+      const size_t rank = !roi_access && use_topology && region_ranks.count(region_id)
+                              ? region_ranks.at(region_id) : 0;
+      // Candidate pruning (GLOSSARY). selected_region_rank never increases,
+      // so a candidate ranked below the held plan loses every view comparison.
+      if (c.prune_candidates && !roi_access && decision.plan &&
+          rank > selected_region_rank)
+        continue;
       auto outward_route = route(outward, *sk, k),
            home_route = route(homeward, *hk, k);
       if (outward_route.empty() || home_route.empty())
@@ -841,9 +849,43 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         ++poor_quality;
         continue;
       }
+      double progress_gain = 0;
+      if (c.progress_target && c.progress_weight > 0 &&
+          c.progress_max_step_m > 0) {
+        const double d_now = (c.progress_target->head<2>() - current.head<2>()).norm();
+        const double d_view = (c.progress_target->head<2>() - p.head<2>()).norm();
+        progress_gain = c.progress_weight *
+                        std::clamp(d_now - d_view, 0., c.progress_max_step_m);
+      }
       for (const auto &view : views(p, targets, task_surfaces, unknown, free,
                                     m.resolution, c, k, cancel)) {
         ++observable_views;
+        // Candidate pruning (GLOSSARY): every accepted view spends at least
+        // the dwell outbound and nothing negative on the return, and every
+        // weight is nonnegative, so this bounds the score (and the ROI access
+        // cost) the view could reach. A view that cannot beat the held plan
+        // in its own region is skipped before any motion proof.
+        if (c.prune_candidates && decision.plan && rank >= selected_region_rank) {
+          const double least = c.viewpoint_dwell_s;
+          const auto &held = *decision.plan;
+          if (roi_access) {
+            const double least_cost = least + c.task_roi->distance_m(p) / c.cruise_speed_mps +
+                                      revisit_cost(k);
+            if (least_cost > held.roi_access_cost_s + 1e-9 + 1e-9 * std::abs(least_cost))
+              continue;
+          } else {
+            const double best =
+                c.information_weight * std::log1p(view.count) +
+                c.surface_weight * std::log1p(view.surface) -
+                c.travel_time_weight * least + c.clearance_weight * clear -
+                c.localization_weight * quality * (1 + least) +
+                c.reserve_weight * (remaining - least - c.reserve_s) /
+                    std::max(remaining, 1.0) +
+                progress_gain;
+            if (best < held.score - 1e-9 * (1 + std::abs(held.score)))
+              continue;
+          }
+        }
         const double turn_out =
             std::abs(wrap_pi(view.yaw - c.current_yaw_rad)) / c.yaw_rate_radps;
         // The frontier goal sits on the known-free boundary, so a certificate
@@ -882,12 +924,15 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
           double candidate_back = path_length(candidate_return) / c.return_speed_mps +
                                   candidate_turn_home;
           if (c.path_time_s && strict_step) {
+            // A failed outbound proof rejects this step whatever the return
+            // proof says, so the return is only proved after the outbound.
             const auto go =
                 c.path_time_s(candidate_step, c.current_yaw_rad, view.yaw, false);
+            if (!go || !std::isfinite(*go) || *go < 0)
+              continue;
             const auto home_time =
                 c.path_time_s(candidate_return, view.yaw, view.yaw, true);
-            if (!go || !home_time || !std::isfinite(*go) ||
-                !std::isfinite(*home_time) || *go < 0 || *home_time < 0)
+            if (!home_time || !std::isfinite(*home_time) || *home_time < 0)
               continue;
             candidate_out = *go + c.viewpoint_dwell_s;
             candidate_back = *home_time;
@@ -913,20 +958,11 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
             c.travel_time_weight * (out + back) + c.clearance_weight * clear -
             c.localization_weight * quality * (1 + out + back) +
             c.reserve_weight * margin / std::max(remaining, 1.0);
-        if (c.progress_target && c.progress_weight > 0 &&
-            c.progress_max_step_m > 0) {
-          const double d_now = (c.progress_target->head<2>() - current.head<2>()).norm();
-          const double d_view = (c.progress_target->head<2>() - p.head<2>()).norm();
-          score += c.progress_weight *
-                   std::clamp(d_now - d_view, 0., c.progress_max_step_m);
-        }
+        score += progress_gain;
         const double access_cost = roi_access
             ? out + c.task_roi->distance_m(p) / c.cruise_speed_mps + revisit_cost(k)
             : 0.0;
         if (roi_access) score = -access_cost;
-        const uint64_t region_id = region_for(k, false);
-        const size_t rank = !roi_access && use_topology && region_ranks.count(region_id)
-                                ? region_ranks.at(region_id) : 0;
         if (decision.plan) {
           if (roi_access) {
             const auto &selected = *decision.plan;
@@ -965,6 +1001,8 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         plan.observation_time_s = c.viewpoint_dwell_s;
         plan.full_path_xyz = step;
         plan.return_path_xyz = step_return;
+        if (c.rolling_continuation)
+          plan.continuation_path_xyz = std::move(full);
         plan.selected_region_id = region_id;
         plan.topology_revision = use_topology
             ? c.topology_guide->snapshot->observation_revision : 0;

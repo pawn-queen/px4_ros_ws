@@ -1,9 +1,11 @@
 #include "px4_powerplant_mission_cpp/parameters.hpp"
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/depth_sampling.hpp"
+#include "px4_powerplant_mission_cpp/ray_evidence_wire.hpp"
 #include "px4_powerplant_mission_cpp/ros_support.hpp"
 #include "px4_powerplant_mission_cpp/surface_filter.hpp"
 #include <deque>
+#include <iterator>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/create_timer.hpp>
@@ -43,6 +45,20 @@ public:
         !std::isfinite(d("depth_min_valid_fraction")) ||
         d("depth_min_valid_fraction") < 0 || d("depth_min_valid_fraction") > 1)
       throw std::invalid_argument("invalid adaptive depth sampling limits");
+    const int64_t frames = get_parameter("ray_evidence_max_frames_per_sensor").as_int();
+    const int64_t rays = get_parameter("ray_evidence_max_rays_per_frame").as_int();
+    const double ray_age = d("ray_evidence_max_age_s");
+    if (frames < 1 || rays < 1 || frames > int64_t(maximum_sensor_rays) / 2 / rays ||
+        !std::isfinite(ray_age) || ray_age < 1e-9 ||
+        ray_age >= double(std::numeric_limits<int64_t>::max()) / 1e9)
+      throw std::invalid_argument("invalid ray evidence history limits");
+    ray_frame_limit_ = size_t(frames);
+    ray_count_limit_ = size_t(rays);
+    ray_age_limit_ns_ = int64_t(std::llround(ray_age * 1e9));
+    depth_view_angle_rad_ = d("ray_evidence_depth_view_angle_deg") * pi / 180.;
+    if (!std::isfinite(depth_view_angle_rad_) || depth_view_angle_rad_ <= 0. ||
+        depth_view_angle_rad_ > pi)
+      throw std::invalid_argument("invalid depth ray keyframe view angle");
     if (b("ground_filter_enabled"))
       grid_.ground_filter = GroundFilter(d("ground_plane_z_m"),
                                          d("ground_clearance_m"), grid_.resolution);
@@ -79,6 +95,9 @@ public:
         create_publisher<Cloud>(s("occupied_voxels_topic"), reliable_qos());
     observed_pub_ =
         create_publisher<Cloud>(s("observed_voxels_topic"), reliable_qos());
+    if (b("ray_evidence_enabled"))
+      rays_pub_ = create_publisher<Cloud>(s("ray_evidence_topic"),
+                                         rclcpp::QoS(2).reliable());
     grid_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         s("occupancy_grid_topic"), reliable_qos());
     marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -135,7 +154,17 @@ private:
     Measurement msg;
     int64_t first, last, received, received_steady;
   };
+  struct RayFrame {
+    int64_t stamp_ns;
+    Vec3 anchor_origin;
+    Quat anchor_rotation;
+    std::vector<SensorRay> rays;
+  };
   VoxelGrid grid_;
+  std::array<std::deque<RayFrame>, 2> ray_history_;
+  size_t ray_frame_limit_ = 0, ray_count_limit_ = 0;
+  double depth_view_angle_rad_ = 10. * pi / 180.;
+  int64_t ray_age_limit_ns_ = 0, ray_revision_ = 0;
   SurfaceFilterConfig surface_;
   std::optional<Vec3> cloud_origin_flu_;
   JsonValue depth_fusion_, lidar_fusion_, cloud_fusion_;
@@ -167,7 +196,7 @@ private:
   std::deque<JsonValue> depth_observations_;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions_;
   rclcpp::TimerBase::SharedPtr timer_;
-  rclcpp::Publisher<Cloud>::SharedPtr occupied_pub_, observed_pub_;
+  rclcpp::Publisher<Cloud>::SharedPtr occupied_pub_, observed_pub_, rays_pub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
       marker_pub_;
@@ -178,6 +207,9 @@ private:
     camera_intrinsics_ = depth_last_observation_ = JsonValue();
     depth_fusion_ = lidar_fusion_ = cloud_fusion_ = JsonValue();
     depth_observations_.clear();
+    for (auto &history : ray_history_)
+      history.clear();
+    ++ray_revision_;
     fusion_samples_.clear();
     queue_overflow_count_ = 0;
     last_publish_ms_ = 0.;
@@ -503,6 +535,138 @@ private:
       fusion_samples_.pop_front();
     return result;
   }
+  SensorRay make_sensor_ray(const Vec3 &origin, const Vec3 &endpoint,
+                            int64_t stamp, MappingSource source, SurfaceClass surface,
+                            bool ray_clear, double start, double limit) const {
+    SensorRay ray;
+    ray.origin = ray.free_begin = ray.free_end = origin;
+    ray.endpoint = endpoint;
+    ray.stamp_ns = stamp;
+    ray.source = source;
+    ray.surface = surface;
+    const Vec3 direction = endpoint - origin;
+    const double length = direction.norm();
+    if (!direction.allFinite() || !std::isfinite(length) || length <= 0.)
+      return ray;
+    ray.has_hit = grid_.ground_filter.accepts_endpoint(endpoint.z());
+    const bool trusted_prefix = !grid_.evidence.enabled || !ray.has_hit ||
+                                surface == SurfaceClass::strong;
+    // Preserve the open endpoint after float32 wire quantization.
+    const double wire_margin = 4 * std::numeric_limits<float>::epsilon() *
+                               std::max({1., origin.norm(), endpoint.norm()});
+    const double stop = std::min(limit, 1. - wire_margin / length);
+    if (ray_clear && trusted_prefix && stop > start) {
+      ray.free_begin = origin + direction * start;
+      ray.free_end = origin + direction * stop;
+      ray.has_free = grid_.ground_filter.clip_ray(ray.free_begin, ray.free_end) &&
+                     (ray.free_end - ray.free_begin).norm() > wire_margin;
+    }
+    return ray;
+  }
+
+  void remember_rays(std::vector<SensorRay> rays, MappingSource source,
+                     const Vec3 &origin, const Quat &rotation) {
+    if (rays.empty())
+      return;
+    const int64_t stamp = rays.back().stamp_ns;
+    // The strict map accepts the sensor-clock skew configured by the operator.
+    // A positive age is required for prediction, so never export future rows.
+    if (stamp > ns())
+      return;
+    if (rays.size() > ray_count_limit_) {
+      std::vector<SensorRay> sampled;
+      sampled.reserve(ray_count_limit_);
+      for (size_t j = 0; j < ray_count_limit_; ++j) {
+        const size_t index = ray_count_limit_ == 1
+                                 ? rays.size() / 2
+                                 : j * (rays.size() - 1) / (ray_count_limit_ - 1);
+        sampled.push_back(std::move(rays[index]));
+      }
+      rays = std::move(sampled);
+    }
+    auto &history = ray_history_[source == MappingSource::depth ? 0 : 1];
+    // Keep distinct camera coverage during a sweep. For the 360 degree scan,
+    // rotating in the same laser plane need not evict a different height.
+    // The depth keyframe angle is configurable (viewpoint keyframes, ADR-0005
+    // revision 4) so a full initial rotation fits the frame budget.
+    const double cos_half_view_angle = std::cos(.5 * depth_view_angle_rad_);
+    constexpr double cos_view_angle = .984807753012208;
+    const double view_baseline = .5 * grid_.resolution;
+    const auto same_view = [&](const RayFrame &frame) {
+      if ((frame.anchor_origin - origin).squaredNorm() > view_baseline * view_baseline)
+        return false;
+      if (source == MappingSource::depth)
+        return std::abs(rotation.dot(frame.anchor_rotation)) >= cos_half_view_angle;
+      return (rotation * Vec3::UnitZ()).dot(frame.anchor_rotation * Vec3::UnitZ()) >=
+             cos_view_angle;
+    };
+    // Keep the original view anchor when refreshing its samples. Otherwise a
+    // slow sweep can replace its whole history by meeting the angle threshold
+    // on each consecutive frame, even when total rotation is large.
+    const auto matching = std::find_if(history.rbegin(), history.rend(), same_view);
+    Vec3 anchor_origin = origin;
+    Quat anchor_rotation = rotation;
+    if (matching != history.rend()) {
+      anchor_origin = matching->anchor_origin;
+      anchor_rotation = matching->anchor_rotation;
+      history.erase(std::prev(matching.base()));
+    }
+    history.push_back({stamp, anchor_origin, anchor_rotation, std::move(rays)});
+    if (history.size() > ray_frame_limit_)
+      history.pop_front();
+    ++ray_revision_;
+  }
+
+  void remember_depth_rays(const cv::Mat &depth, const DepthSamplingConfig &sampling,
+                           const DepthSamplingResult &selected, const Path &points,
+                           const std::vector<SurfaceClass> &classes, const Vec3 &origin,
+                           const Quat &rotation, int64_t stamp, bool ray_clear,
+                           double fx, double fy, double cx, double cy) {
+    if (points.empty())
+      return;
+    const DepthRayEdges edges(depth, sampling);
+    const size_t count = std::min(points.size(), ray_count_limit_);
+    std::vector<SensorRay> rays;
+    rays.reserve(count);
+    for (size_t j = 0; j < count; ++j) {
+      const size_t index = count == 1 ? points.size() / 2
+                                      : j * (points.size() - 1) / (count - 1);
+      const auto &pixel = selected.pixels[index];
+      const auto support = edges.at(pixel, fx, fy, cx, cy);
+      auto ray = make_sensor_ray(origin, points[index], stamp, MappingSource::depth,
+                                 classes[index], ray_clear, sampling.min_range / pixel.depth,
+                                 support.depth_limit_m / pixel.depth);
+      ray.depth_edge = support.depth_edge;
+      ray.depth_jump_m = support.depth_jump_m;
+      ray.free_support_slope = support.free_support_slope;
+      // Project the selected leaf spacing to this return. The retention budget
+      // increases the approximate separation after spatial subsampling.
+      ray.lateral_gap_m = pixel.depth * pixel.spacing_px / std::min(fx, fy) *
+                          std::sqrt(double(points.size()) / count);
+      if (ray.has_hit || ray.has_free)
+        rays.push_back(std::move(ray));
+    }
+    remember_rays(std::move(rays), MappingSource::depth, origin, rotation);
+  }
+
+  SensorRaySnapshot ray_snapshot(int64_t stamp) {
+    size_t count = 0;
+    for (auto &history : ray_history_) {
+      while (!history.empty() && stamp - history.front().stamp_ns > ray_age_limit_ns_) {
+        history.pop_front();
+        ++ray_revision_;
+      }
+      for (const auto &frame : history)
+        count += frame.rays.size();
+    }
+    SensorRaySnapshot out{map_epoch_, ray_revision_, stamp, {}};
+    out.rays.reserve(count);
+    for (const auto &history : ray_history_)
+      for (const auto &frame : history)
+        out.rays.insert(out.rays.end(), frame.rays.begin(), frame.rays.end());
+    return out;
+  }
+
   size_t insert_depth(const Image &msg, const StampedPose &pose) {
     const int64_t started = steady_ns();
     auto depth = depth_image(msg);
@@ -571,6 +735,15 @@ private:
     const auto fusion = fuse(ray_clear ? Path{origin} : Path{}, points, classes,
                              stamp_ns(msg.header.stamp), MappingSource::depth, origin,
                              started, sampling_ms, geometry_ms, depth_fusion_);
+    if (rays_pub_ && b("ray_evidence_enabled")) {
+      try {
+        remember_depth_rays(depth, sampling, selected, points, classes, origin, rotation,
+                            stamp_ns(msg.header.stamp), ray_clear, fx, fy, cx, cy);
+      } catch (const std::exception &error) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "discarding depth ray evidence: %s", error.what());
+      }
+    }
     if (!fusion.usable())
       return 0;
     // Bounds use pixel edges and the measured principal point. Asymmetric
@@ -637,10 +810,14 @@ private:
         msg.range_min < 0 || msg.range_max <= msg.range_min)
       throw std::invalid_argument("invalid laser scan geometry");
     const bool ray_clear = b("ray_clear_enabled");
+    const bool retain_rays = rays_pub_ && b("ray_evidence_enabled");
     Path points, origins;
+    std::vector<SensorRay> rays;
     points.reserve(msg.ranges.size());
     if (ray_clear)
       origins.reserve(msg.ranges.size());
+    if (retain_rays)
+      rays.reserve(std::min(msg.ranges.size(), ray_count_limit_));
     std::vector<SurfaceClass> classes;
     classes.reserve(msg.ranges.size());
     const int64_t geometry_started = steady_ns();
@@ -656,17 +833,27 @@ private:
       double r = msg.ranges[j];
       if (!std::isfinite(r) || r < msg.range_min || r > msg.range_max)
         continue;
-      auto pose = history_.at(stamp + j * increment);
+      const int64_t ray_stamp = stamp + int64_t(j) * increment;
+      auto pose = history_.at(ray_stamp);
       if (!pose)
         return 0;
       double angle = msg.angle_min + j * double(msg.angle_increment);
+      const Vec3 origin = pose->position + pose->orientation * translation;
       if (ray_clear)
-        origins.push_back(pose->position + pose->orientation * translation);
+        origins.push_back(origin);
       points.push_back(pose->position +
                        pose->orientation *
                            (mounting * Vec3(r * std::cos(angle), r * std::sin(angle), 0) +
                             translation));
       classes.push_back(labels.empty() ? SurfaceClass::strong : labels[j]);
+      if (retain_rays && r > 0.) {
+        auto ray = make_sensor_ray(origin, points.back(), ray_stamp, MappingSource::lidar,
+                                   classes.back(), ray_clear, msg.range_min / r, 1.);
+        ray.plane_normal = pose->orientation * (mounting * Vec3::UnitZ());
+        ray.lateral_gap_m = r * std::abs(msg.angle_increment);
+        if (ray.has_hit || ray.has_free)
+          rays.push_back(std::move(ray));
+      }
     }
     const auto first_pose = history_.at(stamp);
     std::optional<Vec3> view_origin;
@@ -674,6 +861,9 @@ private:
       view_origin = first_pose->position + first_pose->orientation * translation;
     const auto fusion = fuse(origins, points, classes, stamp, MappingSource::lidar,
                              view_origin, started, 0., geometry_ms, lidar_fusion_);
+    if (retain_rays && view_origin)
+      remember_rays(std::move(rays), MappingSource::lidar, *view_origin,
+                    first_pose->orientation * mounting);
     return fusion.reliable_hits + fusion.reliable_free_cells;
   }
   void insert_cloud(const Cloud &msg, const StampedPose &pose) {
@@ -773,6 +963,20 @@ private:
     status["rejected_odom_count"] = integer(rejected_odom_);
     status["rejected_sensor_count"] = integer(rejected_sensor_);
     status["observed_cloud_fingerprint"] = cloud_fingerprint(observed);
+    if (active && snapshot.complete && rays_pub_ && b("ray_evidence_enabled")) {
+      try {
+        const auto evidence = ray_snapshot(stamp_ns(h.stamp));
+        auto ray_cloud = encode_ray_evidence(h, evidence, status_sequence_);
+        const auto fingerprint = cloud_fingerprint(ray_cloud);
+        rays_pub_->publish(ray_cloud);
+        status["ray_evidence_revision"] = integer(evidence.revision);
+        status["ray_evidence_count"] = integer(evidence.rays.size());
+        status["ray_evidence_fingerprint"] = fingerprint;
+      } catch (const std::exception &error) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "discarding ray evidence publication: %s", error.what());
+      }
+    }
     status["camera_intrinsics"] = camera_intrinsics_;
     status["depth_last_observation"] = depth_last_observation_;
     const double first_layer = grid_.ground_filter.first_layer_z();

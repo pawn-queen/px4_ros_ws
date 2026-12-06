@@ -5,6 +5,10 @@
 
 namespace powerplant {
 
+struct SensorRaySnapshot;
+class RayKernelIndex;
+enum class PredictionModel { LegacyDistance, RayKernel };
+
 // Audited prediction-probe parameters (ADR-0005). Defaults are the conservative
 // SITL v0; the real-flight cell threshold is a separate, stricter value and
 // enabling the probe still requires the ADR's validation gate.
@@ -17,12 +21,32 @@ struct PredictionConfig {
   double contact_m = .35;
   // Predicted cell probability threshold (SITL experiment value).
   double cell_threshold = .1;
-  // Observed evidence ages past this decay; the map snapshot does not carry
-  // per-cell age yet, so v0 treats all exported evidence as fresh.
+  // Maximum accepted measured ray age. The legacy model has no ray ages.
   double age_decay_s = 30.;
   double occupancy_weight = .6;
   double free_weight = .2;
   double probability_margin = .02;
+  PredictionModel model = PredictionModel::LegacyDistance;
+  double kernel_free_bandwidth_m = .25;
+  double kernel_occupied_bandwidth_m = .30;
+  double kernel_confidence = .95;
+  double kernel_min_parallax_rad = 10. * pi / 180.;
+  // Effective pseudo-count of a fully supported independent view.
+  double kernel_view_weight = 1.;
+  // ADR-0005 revision 4 (restricted sensors). Defaults keep the strict model.
+  // Lidar and depth from one origin form separate views.
+  bool kernel_cross_sensor_views = false;
+  // Extra pseudo-count fraction for each additional frame of one view whose
+  // stamp differs by at least kernel_frame_interval_s, at most frame_cap.
+  double kernel_frame_weight = 0.;
+  size_t kernel_frame_cap = 0;
+  double kernel_frame_interval_s = .2;
+  // Lidar free evidence may extend this many voxel layers off its scan plane
+  // with the given weight; truncated next to any observed occupied cell.
+  int lidar_vertical_voxels = 0;
+  double lidar_vertical_weight = .5;
+  // Declared safe region cells (not observed occupied) count as observed free.
+  std::optional<DeclaredSafeRegion> safe_region;
 };
 
 struct PredictionCell {
@@ -34,11 +58,36 @@ struct PredictionCell {
   // Manhattan distances to the nearest observed free / occupied cell (m).
   double nearest_free_m = std::numeric_limits<double>::infinity();
   double nearest_occupied_m = std::numeric_limits<double>::infinity();
+  double occupied_evidence = 0., free_evidence = 0.;
+  size_t independent_views = 0;
+  double nearest_ray_gap_m = inf, newest_observation_age_s = inf;
+  double sampling_gap_m = inf, lidar_height_gap_m = inf;
+  double depth_jump_m = 0.;
+  bool depth_edge = false;
+  // Diagnostics for ADR-0005 revision 4 aggregation.
+  size_t free_frames = 0;
+  bool lidar_vertical_extrapolated = false;
+  size_t source_ray_index = std::numeric_limits<size_t>::max();
+  Vec3 source_origin = Vec3::Zero(), source_endpoint = Vec3::Zero();
+  Vec3 lidar_source_origin = Vec3::Zero();
+  MappingSource source_sensor = MappingSource::depth;
+  int64_t source_stamp_ns = 0;
+  // Earliest expiry of the evidence used to compute this result, in ROS time.
+  int64_t valid_until_ns = 0;
 };
 
 struct PredictionSnapshot {
   int64_t map_revision = 0;
+  int64_t ray_revision = 0, ray_epoch = 0, evaluated_at_ns = 0;
+  PredictionModel model = PredictionModel::LegacyDistance;
   double resolution = .25;
+  // Threshold used when the snapshot was built; materialization needs it to
+  // re-derive predicted-free connectivity for the ray-kernel model.
+  double cell_threshold = 0.;
+  // Full-window connectivity for the ray-kernel model: cells reachable from
+  // observed free through observed/free or predicted-free cells. Empty for
+  // the legacy model (which marks cells during construction).
+  Keys connected_cells;
   Bounds bounds{};
   KeyMap<PredictionCell> cells;
   size_t observed_free = 0, observed_occupied = 0;
@@ -47,16 +96,27 @@ struct PredictionSnapshot {
   bool mature(size_t minimum_observed_free) const {
     return observed_free >= minimum_observed_free;
   }
+
+  const PredictionCell *find_cell(const Key &key) const {
+    const auto found = cells.find(key);
+    return found == cells.end() ? nullptr : &found->second;
+  }
+  std::optional<PredictionCell> query_cell(const Key &key) const;
+  PredictionSnapshot materialize(const Keys &keys, const Cancel &cancel = {}) const;
+  std::shared_ptr<const RayKernelIndex> ray_index;
 };
 
-// Build a local prediction snapshot around `station`. Only the local window is
-// exported; observed free/occupied cells keep their map meaning and unknown
-// cells receive a distance-based upper bound. This is the geometric v0 from
-// the design: it is meant to be calibrated against replay/ground truth before
-// any authorization is enabled.
-inline PredictionSnapshot build_prediction_snapshot(
+// The ray model evaluates only requested unknown cells. The legacy distance
+// model remains available for geometric baseline comparisons.
+PredictionSnapshot build_prediction_snapshot(
     const PlanningMap &map, const Vec3 &station, const PredictionConfig &c,
-    int64_t map_revision = 0, const Cancel &cancel = {}) {
+    int64_t map_revision = 0, const Cancel &cancel = {},
+    std::shared_ptr<const SensorRaySnapshot> rays = {},
+    int64_t evaluation_stamp_ns = 0);
+
+inline PredictionSnapshot build_legacy_prediction_snapshot(
+    const PlanningMap &map, const Vec3 &station, const PredictionConfig &c,
+    int64_t map_revision, const Cancel &cancel) {
   PredictionSnapshot out;
   out.map_revision = map_revision;
   out.resolution = c.resolution_m > 0 ? c.resolution_m : map.resolution;
@@ -237,15 +297,24 @@ struct ProbeAuthorization {
   size_t observed_free_cells = 0, predicted_cells = 0, checked_cells = 0;
   // First cell that caused a rejection, for diagnostics.
   Key failed_key{};
+  Keys predicted_keys;
+  std::optional<PredictionCell> failed_prediction;
 };
 
 inline ProbeAuthorization authorize_probe_box(
     const MotionSafetyDomain &domain, const PredictionSnapshot &snapshot,
     const MotionSafetyBox &box, const PredictionConfig &c,
-    size_t max_cells = 20000) {
+    size_t max_cells = 20000, bool collect_predicted_keys = false,
+    double evidence_horizon_s = 0.) {
   ProbeAuthorization out;
   if (!domain.map) {
     out.reason = "INVALID_PROBE_MAP";
+    return out;
+  }
+  if (!std::isfinite(c.cell_threshold) || c.cell_threshold < 0. ||
+      c.cell_threshold > 1. || !std::isfinite(evidence_horizon_s) ||
+      evidence_horizon_s < 0.) {
+    out.reason = "INVALID_PROBE_THRESHOLD_OR_HORIZON";
     return out;
   }
   if (!box.minimum.allFinite() || !box.maximum.allFinite() ||
@@ -304,23 +373,41 @@ inline ProbeAuthorization authorize_probe_box(
           ++out.observed_free_cells;
           continue;
         }
-        const auto found = snapshot.cells.find(k);
-        if (found == snapshot.cells.end()) {
+        if (snapshot.model == PredictionModel::RayKernel &&
+            (snapshot.ray_epoch != domain.epoch || snapshot.resolution != resolution)) {
           out.reason = "UNPREDICTED_PROBE_ENVELOPE";
           out.failed_key = k;
           return out;
         }
-        const auto &cell = found->second;
-        if (!cell.connected_to_observed_free) {
+        const auto cell = snapshot.query_cell(k);
+        if (!cell) {
+          out.reason = "UNPREDICTED_PROBE_ENVELOPE";
+          out.failed_key = k;
+          return out;
+        }
+        if (!cell->connected_to_observed_free) {
           out.reason = "DISCONNECTED_PROBE_ENVELOPE";
           out.failed_key = k;
+          out.failed_prediction = cell;
           return out;
         }
-        if (cell.obstacle_probability > c.cell_threshold) {
+        if (cell->obstacle_probability > c.cell_threshold) {
           out.reason = "PREDICTED_OBSTACLE_PROBE_ENVELOPE";
           out.failed_key = k;
+          out.failed_prediction = cell;
           return out;
         }
+        if (snapshot.model == PredictionModel::RayKernel &&
+            (cell->valid_until_ns <= snapshot.evaluated_at_ns ||
+             double(cell->valid_until_ns - snapshot.evaluated_at_ns) * 1e-9 <
+                 evidence_horizon_s)) {
+          out.reason = "RAY_PROBE_EVIDENCE_EXPIRES_BEFORE_STOP";
+          out.failed_key = k;
+          out.failed_prediction = cell;
+          return out;
+        }
+        if (collect_predicted_keys)
+          out.predicted_keys.insert(k);
         ++out.predicted_cells;
       }
   out.authorized = true;

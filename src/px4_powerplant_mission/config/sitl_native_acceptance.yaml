@@ -404,7 +404,7 @@ powerplant_offboard_mission:
     explore_max_duration_s: 1800.0
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
-    explore_max_map_age_s: 3.0
+    explore_max_map_age_s: 6.0
     # Align the geometric exploration corridor with the admitted airborne body:
     # body 0.489 + map margin 0.05 + tracking tolerance 0.10.
     explore_clearance_radius_m: 0.65
@@ -459,3 +459,5 @@ powerplant_offboard_mission:
     land_complete_timeout_s: 20.0
     landing_confirm_dwell_s: 1.0
     return_stop_dwell_s: 0.5
+    # Return global deadline (GLOSSARY): set once at RETURN entry, never extended.
+    return_deadline_s: 240.0

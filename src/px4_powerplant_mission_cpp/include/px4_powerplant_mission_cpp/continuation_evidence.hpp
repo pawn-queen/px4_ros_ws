@@ -41,10 +41,9 @@ inline bool path_is_probe_authorized(const Path &path,
         continue;
       if (domain.map->free.count(k))
         continue;
-      const auto found = snapshot.cells.find(k);
-      if (found == snapshot.cells.end() ||
-          !found->second.connected_to_observed_free ||
-          found->second.obstacle_probability > config.cell_threshold)
+      const auto cell = snapshot.query_cell(k);
+      if (!cell || !cell->connected_to_observed_free ||
+          cell->obstacle_probability > config.cell_threshold)
         return false;
     }
   }

@@ -23,6 +23,8 @@
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
+#include <atomic>
+#include <mutex>
 #include <set>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -62,6 +64,7 @@ struct PlanResult {
     double yaw_rad = 0.;
     Keys missing;
     std::vector<Candidate> candidates;
+    std::shared_ptr<const PredictionSnapshot> ray_prediction;
   };
   std::optional<Observation> observation;
   struct Approach {
@@ -74,6 +77,7 @@ struct PlanResult {
   };
   std::optional<Approach> approach;
   std::optional<Approach> initial_departure;
+  std::optional<Approach> rolling_departure;
   size_t predicted_scan_poses = 0, scan_motion_proofs = 0, scan_retreat_proofs = 0;
   struct RouteEvidence {
     double outbound_s, return_s;
@@ -82,6 +86,18 @@ struct PlanResult {
   std::optional<RouteEvidence> explore_route_evidence;
   std::map<int, RouteEvidence> inspection_route_evidence;
   std::map<std::string, size_t> admission_rejections;
+  // Plan profile (GLOSSARY), diagnostic only. Shared so the worker can finish
+  // the totals after `return out` has already copied the result.
+  struct Profile {
+    double queue_s = 0, total_s = 0, topology_s = 0, frontier_s = 0, access_s = 0,
+           route_evidence_s = 0, first_leg_s = 0, observation_s = 0,
+           certified_time_s = 0;
+    uint64_t certified_time_calls = 0, certified_time_cache_hits = 0,
+             unpruned_reselections = 0, authorize_box_calls = 0,
+             authorize_box_voxels = 0, reverse_backup_adopted = 0,
+             reverse_backup_rejected = 0;
+  };
+  std::shared_ptr<Profile> profile = std::make_shared<Profile>();
   Phase phase = Phase::Idle;
   int64_t revision = -1;
   std::optional<ExplorationPlan> frontier;
@@ -100,6 +116,9 @@ struct PlanResult {
   size_t roi_unknown_remaining = 0;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   std::string detail;
+  std::string probe_shadow_reason;
+  bool probe_shadow_candidate_passed = false;
+  size_t probe_shadow_predicted_cells = 0;
   std::shared_ptr<const TopologySnapshot> topology;
   // Motion-feasible geometry establishes the monotonically growing coverage
   // scope even when the remaining flight budget cannot fund another photo.
@@ -123,6 +142,7 @@ struct RegisteredFrame {
   InspectionCamera depth_camera, rgb_camera;
 };
 class MotionRuntime;
+struct MotionRollingRequest;
 // ROS callbacks and the mission state have a single writer. Workers receive
 // copied inputs only.
 class OffboardMissionNode : public ParameterNode {
@@ -248,10 +268,38 @@ private:
   std::optional<Vec3> return_retreat_target_;
   double return_retreat_yaw_ = 0.;
   int return_retreat_attempts_ = 0;
+  // The proven stop the active retreat targets, recorded so an executor
+  // rejection can blacklist that stop instead of spending the bounded
+  // recovery budget on the same uncertifiable leg again (stage4-r9).
+  std::optional<Vec3> return_retreat_proven_stop_;
+  std::vector<Vec3> return_retreat_rejected_stops_;
+  // Fallback landing leg (GLOSSARY: return column landing): a certified leg to
+  // the nearest point inside the confirmed takeoff column when no certified
+  // return or retreat exists. One attempt per return; the leg ends inside the
+  // only ground area whose descent has been surveyed.
+  bool column_landing_attempted_ = false;
+  bool return_retreat_to_column_ = false;
+  // Return recovery budget (GLOSSARY): at most this many retreats per mission.
+  static constexpr int kReturnRecoveryBudget = 2;
+  // Return global deadline (GLOSSARY): set once when RETURN starts. Braking,
+  // retreats, replanned legs and executor rejections must never extend it.
+  int64_t return_deadline_ns_ = 0;
+  bool return_deadline_handled_ = false;
   int64_t explore_plan_stamp_ = 0, return_plan_stamp_ = 0,
           target_plan_stamp_ = 0;
   bool planning_ = false;
   bool explore_global_search_ = false;
+  // Return decision hold (GLOSSARY): the pending non-emergency return trigger.
+  struct ReturnDecision {
+    std::string reason, key;
+    bool problem = false, resume_allowed = false;
+    int64_t started_ns = 0, healthy_since_ns = 0, map_revision = 0,
+            last_sample_ns = 0;
+    int64_t healthy_samples = 0;
+  };
+  std::optional<ReturnDecision> return_decision_;
+  // Trigger keys that already resumed exploration once in this mission.
+  std::set<std::string> return_decision_resumed_;
   TaskRoiMode roi_mode_ = TaskRoiMode::Work;
   double roi_access_elapsed_s_ = 0;
   int64_t roi_access_last_steady_ = 0;
@@ -269,6 +317,10 @@ private:
   mutable std::optional<Bounds> navigation_column_bounds_;
   mutable std::optional<Bounds> navigation_observed_bounds_;
   mutable std::vector<double> navigation_column_signature_;
+  // Surveyed column + declared safe region view derived from navigation_map_;
+  // rebuilt only when the base view or the domain parameters change.
+  mutable std::shared_ptr<const PlanningMap> domain_map_, domain_map_base_;
+  mutable std::vector<double> domain_map_signature_;
   PlanningFailure explore_failure_ = PlanningFailure::WaitingForMap;
   uint64_t reused_plan_results_ = 0, rejected_plan_results_ = 0;
   int64_t plan_submitted_ns_ = 0;
@@ -327,6 +379,21 @@ private:
     PredictionConfig config;
   };
   std::optional<CommittedLegEvidence> committed_leg_;
+  struct RollingExploreRoute {
+    Path onward;
+    Path return_path;
+    Path pending_onward;
+    Vec3 command_goal = Vec3::Zero();
+    double command_yaw = 0.;
+    double command_duration_scale = 1.;
+    uint64_t attempted_parent = 0;
+    size_t next_candidate = 0;
+    bool continued = false;
+    std::shared_ptr<const MotionRollingRequest> pending;
+  };
+  std::optional<RollingExploreRoute> rolling_explore_route_;
+  uint64_t rolling_request_sequence_ = 0;
+  bool update_rolling_explore();
   int64_t input_logged_generation_ = -1;
   std::shared_ptr<const PredictionSnapshot> prepared_leg_prediction_;
   PredictionConfig prepared_leg_prediction_config_;
@@ -360,6 +427,10 @@ private:
   };
   std::optional<ActiveAirborneObservation> airborne_observation_;
   ObservationStay admission_stay_;
+  // Target-level observation budget (GLOSSARY): the EXPLORE goal the current
+  // unknown-cell attempt budget belongs to. Changing legs to the same goal
+  // keeps the budget; selecting a different goal resets it.
+  std::optional<Vec3> admission_budget_goal_;
   std::optional<TargetedObservationPose> last_admission_scan_pose_;
   std::optional<PlanResult::Observation> admission_retry_;
   uint64_t stopped_admission_generation_ = 0;
@@ -389,12 +460,37 @@ private:
   bool begin_attitude_scan_sweep();
   bool begin_scan_action(PlanResult &);
   bool update_attitude_scan_sweep();
+  // Fore-aft swing scan (GLOSSARY): one certified swing segment. The start
+  // builds the swing from the requested tilt and refuses it unless its single
+  // envelope is authorized; the running check owns the segment dwell; the stop
+  // returns the HOLD reference to the static anchor.
+  bool start_swing_scan_segment(const Vec3 &axis_enu, double tilt_rad, double yaw_rad);
+  bool swing_scan_segment_running() const;
+  void stop_swing_scan_segment();
+  bool begin_next_attitude_scan_segment();
+  void finish_attitude_scan_sweep();
   bool begin_airborne_observation(PlanResult &);
   bool begin_airborne_approach(const PlanResult &);
   bool admission_evidence_still_valid(int64_t, const std::optional<MotionSafetyBox> &) const;
   bool update_airborne_observation(const MotionUpdate &);
   bool finish_airborne_leg(const MotionUpdate &, const Vec3 &);
+  // Admission window and budget (GLOSSARY): a new leg closes the window and
+  // the EXPLORE attempt budget is bound to the selected target.
+  void note_admission_leg_stopped();
   bool update_admission_deadline();
+  bool update_admission_deadline(const MotionUpdate &report);
+  // Return global deadline (GLOSSARY): the outer bound of a return. Unlike the
+  // admission window it is never reset by braking, retreats or new legs.
+  bool update_return_deadline();
+  // Deadline sufficiency for one retreat leg; false means the retreat would be
+  // stopped mid-leg by the return global deadline.
+  bool return_retreat_fits_deadline(double duration_s) const;
+  // An executor-rejected retreat leg blacklists its proven stop for the rest
+  // of the mission; the same proof would be rejected again.
+  bool return_retreat_stop_rejected(const Vec3 &proven_stop) const;
+  // Fallback landing leg (GLOSSARY): certify one leg to the nearest point
+  // inside the confirmed takeoff column. False keeps the existing fault.
+  bool try_column_landing_leg();
   MotionLimits motion_limits() const;
   MotionLimits strict_motion_limits() const;
   MotionState motion_state() const;
@@ -455,12 +551,59 @@ private:
   rclcpp::Publisher<px4_msgs::msg::VehicleAttitudeSetpoint>::SharedPtr
       attitude_setpoint_pub_;
   bool attitude_scan_active_ = false;
+  // The PX4 publisher runs on the MotionRuntime control thread; it reads only
+  // this snapshot, which the ROS executor refreshes on odometry and on every
+  // attitude-scan state change. The callback may clear `active` itself when
+  // the tracking error nears the certificate and reports it via the flag.
+  struct AttitudeCommand {
+    bool active = false;
+    AttitudeOffset offset;
+    AttitudeControllerConfig config;
+    Vec3 position_enu = Vec3::Constant(NAN), velocity_enu = Vec3::Zero();
+    int64_t navigation_steady_ns = 0;
+    double position_limit_m = 0., velocity_limit_mps = 0.;
+    double max_navigation_age_s = 0.;
+    std::string abort_reason;
+    double abort_position_error_m = 0., abort_velocity_error_mps = 0.;
+  };
+  std::mutex attitude_command_mutex_;
+  AttitudeCommand attitude_command_;
+  std::atomic<bool> attitude_scan_abort_pending_{false};
+  bool attitude_scan_aborted_ = false;
+  void sync_attitude_command();
+  bool clear_attitude_scan();
+  void consume_attitude_scan_abort();
   // Stage-1 timing/metrics: hover -> first-leg ready / stop, and the 1 Hz
   // in-scan prediction update.
   int64_t takeoff_hover_steady_ns_ = 0;
   int64_t scan_prediction_stamp_ns_ = 0;
+  int64_t scan_prediction_ray_revision_ = -1;
+  bool scan_prediction_running_ = false;
+  Keys scan_prediction_targets_;
+  Keys calibration_reported_;
+  // Calibration keys queried without a materialized prediction (blind cells).
+  // Excluded from the next shadow sample so the 512-key window advances; the
+  // set is cleared once the unreported pool is exhausted, giving them another
+  // turn after new ray evidence.
+  Keys calibration_deferred_;
+  // calibration_reported_ plus calibration_deferred_.
+  Keys calibration_excluded() const;
+  KeyMap<unsigned> scan_ray_attempts_;
+  std::optional<Vec3> scan_ray_attempt_origin_;
+  std::optional<PredictionSnapshot> scan_prediction_;
+  struct ScanRayResult {
+    PredictionSnapshot snapshot;
+    size_t queried_cells = 0;
+    double processing_ms = 0.;
+    bool rotating = false, attitude_scan_active = false;
+    double tilt_rad = 0.;
+    bool calibration_only = false;
+    bool calibration_exhausted = false;
+    Keys queried_keys;
+  };
   bool scan_action_active_ = false;
   int64_t scan_action_started_ = 0;
+  std::string scan_action_skip_reason_;
   int64_t short_leg_stamp_ = 0;
   uint64_t hover_reference_serial_ = 0;
   bool last_hold_valid_ = false;
@@ -473,6 +616,17 @@ private:
   int64_t attitude_scan_segment_started_ = 0;
   bool attitude_scan_sweep_ = false;
   bool attitude_scan_done_ = false;
+  // Fore-aft swing scan (GLOSSARY): the active swing, its steady-clock start
+  // and its one certified envelope. While active, the runtime's HOLD reference
+  // follows this swing and the static attitude command stays off.
+  bool swing_scan_active_ = false;
+  SwingScanSpec swing_scan_spec_;
+  int64_t swing_scan_started_steady_ns_ = 0;
+  // Attitude scan start margin (GLOSSARY): when the first start attempt finds
+  // the HOLD not stopped or outside the margin, the start is retried each tick
+  // from this time; after kAttitudeScanStartWaitS the scan is skipped.
+  int64_t attitude_scan_start_pending_since_ = 0;
+  static constexpr double kAttitudeScanStartWaitS = 3.0;
   AttitudeControllerConfig attitude_controller_config_;
   rclcpp::Publisher<Command>::SharedPtr command_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_, event_pub_;
@@ -483,7 +637,10 @@ private:
   int64_t map_job_epoch_ = 0, map_job_sequence_ = 0, map_job_stamp_ = 0;
   const sensor_msgs::msg::PointCloud2 *map_job_cloud_ = nullptr;
   double map_job_clearance_ = -1;
+  std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> ray_clouds_;
+  std::optional<MapRayEvidenceRequest> ray_job_;
   AsyncMapCommitter map_committer_;
+  LatestWorker<ScanRayResult> scan_predictor_;
   LatestWorker<PlanResult> planner_;
   LatestWorker<PhotoResult> recorder_;
   LatestWorker<RegisteredFrame> registration_;
@@ -498,7 +655,7 @@ private:
   void update_roi_access_budget();
   void set_roi_mode(TaskRoiMode);
   void reset_roi_task();
-  PlanningMap planning_domain_map() const;
+  const PlanningMap &planning_domain_map() const;
   void invalidate_inspection_calibration(const std::string &);
   void try_registered_observation();
   void consume_registered_observation();
@@ -512,6 +669,13 @@ private:
 
   void schedule_map_commit();
   void consume_map_commit();
+  void schedule_ray_commit();
+  PredictionConfig prediction_config() const;
+  std::optional<DeclaredSafeRegion> declared_safe_region() const;
+  void update_scan_ray_prediction();
+  void reset_scan_ray_prediction();
+  void record_probe_shadow(const PlanResult &);
+  void record_probe_acceptance();
   void reset_p2_epoch();
   void on_odom(const nav_msgs::msg::Odometry &);
   void on_localization_status(const std::string &);
@@ -560,6 +724,10 @@ private:
   bool exploration_task_budget_exhausted() const;
   void enter_target();
   void enter_return(const std::string &);
+  // Non-emergency return: hold and re-check before enter_return (GLOSSARY
+  // "return decision hold"). problem=false marks a budget trigger.
+  void request_return(const std::string &reason, bool problem);
+  bool update_return_decision();
   void enter_landing(const std::string &);
   void update_landing();
   void prepare_explore();
@@ -567,6 +735,18 @@ private:
   // Strict bounded retreat to an earlier proven HOLD when no certified return
   // path exists. Returns true when a retreat leg was dispatched.
   bool try_return_retreat();
+  // Distance at which a retreat counts as complete. Candidate stops inside it
+  // are skipped: in stage4-r8 a stop 0.4 m away (inside the 0.45 m target
+  // acceptance) "completed" on the dispatch tick and used up both attempts.
+  double return_retreat_tolerance() const;
+  // Releases an active retreat whose leg was rejected or has no route left,
+  // so the bounded retry and the deadline fallback can run (stage4-r7).
+  void abandon_return_retreat(const std::string &why);
+  // Return fallback after the last retreat: the measured pose, widened by the
+  // body radius, is inside the confirmed takeoff column, so PX4 descent there
+  // uses the same surveyed evidence as the normal landing at home.
+  bool inside_confirmed_column_for_landing() const;
+  bool inside_confirmed_column(const Vec3 &position) const;
   void prepare_target();
   void submit_plan(Phase phase, const Path &goals = {},
                    const std::vector<int> &ids = {});

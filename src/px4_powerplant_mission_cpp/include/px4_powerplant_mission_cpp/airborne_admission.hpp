@@ -81,6 +81,31 @@ inline std::optional<Vec3> first_leg_departure_goal(const Vec3 &start,
   return Vec3(goal - inbound * (backoff_m / length));
 }
 
+// First-leg reverse backup (GLOSSARY): when the first leg starts inside the
+// confirmed takeoff column, its return evidence retraces the outbound leg back
+// to the start and then joins home inside the same column. The reverse leg
+// sweeps the outbound cells again; only its braking tail beyond the start
+// (the end cap) is new, and it is proved by the same strict certificate.
+// An empty route means the shape does not apply and the caller keeps its
+// known-free return search.
+inline Path first_leg_reverse_backup(const std::optional<ConfirmedColumn> &column,
+                                     const Vec3 &start, const Vec3 &departure,
+                                     const Vec3 &home) {
+  if (!column || !column->confirmed || !start.allFinite() || !departure.allFinite() ||
+      !home.allFinite() || (departure - start).norm() <= 1e-6)
+    return {};
+  const auto inside = [&](const Vec3 &p) {
+    return (p.head<2>() - column->center_enu.head<2>()).norm() <= column->radius_m &&
+           p.z() >= column->z_min_m && p.z() <= column->z_max_m;
+  };
+  if (!inside(start) || !inside(home))
+    return {};
+  Path route{departure, start};
+  if ((home - start).norm() > 1e-6)
+    route.push_back(home);
+  return route;
+}
+
 inline Path compact_airborne_route(const Path &route, const Cancel &cancel = {}) {
   Path compact;
   for (const auto &point : route) {
@@ -178,5 +203,39 @@ inline AirborneRouteTime airborne_route_time(
   }
   return {duration, {}, first_leg, footprint, {}, first_leg_footprint};
 }
+
+// Certified-time memo (GLOSSARY): within one planning job every other input of
+// airborne_route_time is fixed, so an exactly equal route, yaw pair and face
+// flag give an equal proof. A key with a non-finite value has no strict
+// ordering and bypasses the memo; a proof that throws (cancel) is not stored.
+class CertifiedTimeMemo {
+public:
+  template <class Prove>
+  AirborneRouteTime get(const Path &route, double initial_yaw, double goal_yaw,
+                        bool face_path, Prove &&prove) {
+    std::vector<double> memo_key;
+    memo_key.reserve(3 * route.size() + 3);
+    for (const auto &point : route)
+      memo_key.insert(memo_key.end(), {point.x(), point.y(), point.z()});
+    memo_key.insert(memo_key.end(), {initial_yaw, goal_yaw, face_path ? 1. : 0.});
+    const bool memoizable = std::all_of(memo_key.begin(), memo_key.end(),
+                                        [](double v) { return std::isfinite(v); });
+    if (memoizable)
+      if (const auto hit = entries_.find(memo_key); hit != entries_.end()) {
+        ++hits_;
+        return hit->second;
+      }
+    auto proof = prove();
+    if (memoizable)
+      entries_.emplace(std::move(memo_key), proof);
+    return proof;
+  }
+  uint64_t hits() const { return hits_; }
+  size_t size() const { return entries_.size(); }
+
+private:
+  std::map<std::vector<double>, AirborneRouteTime> entries_;
+  uint64_t hits_ = 0;
+};
 
 }  // namespace powerplant

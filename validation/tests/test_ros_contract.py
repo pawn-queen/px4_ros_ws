@@ -99,6 +99,39 @@ def health(node, publisher, sample_ns, sequence, epoch=1, healthy=True):
     })))
 
 
+def cloud_stamp(cloud):
+    return cloud.header.stamp.sec * 10**9 + cloud.header.stamp.nanosec
+
+
+def cloud_fingerprint(cloud):
+    value = 14695981039346656037
+
+    def add(data):
+        nonlocal value
+        for byte in data:
+            value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+
+    def add_integer(number):
+        add(int(number).to_bytes(8, "little"))
+
+    def add_string(text):
+        data = text.encode()
+        add_integer(len(data))
+        add(data)
+
+    add_string(cloud.header.frame_id)
+    for number in (cloud.width, cloud.height, cloud.point_step, cloud.row_step,
+                   cloud.is_bigendian, len(cloud.fields)):
+        add_integer(number)
+    for field in cloud.fields:
+        add_string(field.name)
+        for number in (field.offset, field.datatype, field.count):
+            add_integer(number)
+    add_integer(len(cloud.data))
+    add(cloud.data)
+    return f"{value:x}"
+
+
 @pytest.mark.parametrize("executable,node_name", [
     ("voxel_mapper_node", "powerplant_voxel_mapper"),
     ("offboard_mission_node", "powerplant_offboard_mission"),
@@ -148,8 +181,11 @@ def test_ordinary_motion_profile_loads_idle_without_audited_ground_authority(tra
 
 def test_mapper_stamp_fields_counts_and_cells(transport):
     node, launch, wait = transport
-    clouds, statuses, grids = {}, {}, []
-    node.create_subscription(PointCloud2, "/powerplant/map/observed_voxels", lambda m: clouds.__setitem__((m.header.stamp.sec, m.header.stamp.nanosec), m), 10)
+    clouds, ray_clouds, statuses, grids = {}, {}, {}, []
+    node.create_subscription(PointCloud2, "/powerplant/map/observed_voxels",
+                             lambda m: clouds.__setitem__(cloud_stamp(m), m), 10)
+    node.create_subscription(PointCloud2, "/powerplant/map/ray_evidence",
+                             lambda m: ray_clouds.__setitem__(cloud_stamp(m), m), 10)
     node.create_subscription(String, "/powerplant/map/fusion_status", lambda m: statuses.__setitem__(json.loads(m.data)["map_stamp_ns"], json.loads(m.data)), 10)
     node.create_subscription(OccupancyGrid, "/powerplant/map/occupancy_grid", grids.append, 10)
     op = node.create_publisher(Odometry, "/powerplant/localization/odom", 10)
@@ -173,7 +209,7 @@ def test_mapper_stamp_fields_counts_and_cells(transport):
     scan.header.stamp = odometry(base + .1).header.stamp
     scan.header.frame_id = "base_link"
     scan.range_min, scan.range_max, scan.angle_increment = .1, 10.0, .5
-    scan.ranges = [2.0, 3.0]
+    scan.ranges = [2.0, 3.0, float("inf"), float("nan")]
     sp.publish(scan)
     info = CameraInfo()
     info.header = scan.header
@@ -191,20 +227,29 @@ def test_mapper_stamp_fields_counts_and_cells(transport):
 
     def paired():
         for stamp, cloud in clouds.items():
-            status = statuses.get(stamp[0]*10**9 + stamp[1])
-            if status and status["lidar_fused_count"] == 1 and status["depth_fused_count"] == 1:
-                return cloud, status
+            status = statuses.get(stamp)
+            if stamp in ray_clouds and status and status["lidar_fused_count"] == 1 and status["depth_fused_count"] == 1:
+                return cloud, ray_clouds[stamp], status
         return None
 
     sequence = 1
+    epoch = 1
+
     def refresh_pose():
         nonlocal sequence
         sequence += 1
         m = odometry()
-        health(node, hp, m.header.stamp.sec * 10**9 + m.header.stamp.nanosec, sequence)
+        health(node, hp, cloud_stamp(m), sequence, epoch=epoch)
         op.publish(m)
+        # Re-publish the same sample after health/pose are fresh; a first
+        # attempt can be refused while the mapper's startup gate/health is
+        # still settling, and the contract must not depend on that race.
+        sp.publish(scan)
+        cp.publish(info)
+        dp.publish(image)
+
     wait(lambda: paired() is not None and grids, pump=refresh_pose)
-    cloud, status = paired()
+    cloud, ray_cloud, status = paired()
     assert cloud.header.frame_id == "map"
     assert [(f.name, f.offset, f.datatype, f.count) for f in cloud.fields] == [
         (name, j*4, PointField.FLOAT32, 1) for j, name in enumerate(("x", "y", "z", "state"))]
@@ -226,6 +271,53 @@ def test_mapper_stamp_fields_counts_and_cells(transport):
     assert observation["sampled_pixel_count"] == 1
     assert observation["valid_yaw_sectors"] == [36]
     assert observation["coverage_qualified"]
+
+    geometry = tuple(f"{point}_{axis}" for point in
+                     ("origin", "endpoint", "free_begin", "free_end", "plane_normal") for axis in "xyz")
+    float_names = (*geometry, "depth_jump_m", "lateral_gap_m", "free_support_slope")
+    integer_names = ("stamp_low", "stamp_high", "source", "flags",
+                     "epoch_low", "epoch_high", "sequence_low", "sequence_high")
+    assert [(f.name, f.offset, f.datatype, f.count) for f in ray_cloud.fields] == [
+        (name, i*4, PointField.FLOAT32 if i < len(float_names) else PointField.UINT32, 1)
+        for i, name in enumerate((*float_names, *integer_names))]
+    assert ray_cloud.header.frame_id == "map"
+    assert cloud_stamp(ray_cloud) == status["map_stamp_ns"]
+    assert ray_cloud.height == 1 and ray_cloud.point_step == 104 and not ray_cloud.is_bigendian
+    assert ray_cloud.width == status["ray_evidence_count"]
+    assert ray_cloud.row_step == len(ray_cloud.data) == ray_cloud.point_step * ray_cloud.width
+    assert status["ray_evidence_revision"] > 0
+    assert status["ray_evidence_fingerprint"] == cloud_fingerprint(ray_cloud)
+    rows = point_cloud2.read_points(ray_cloud)
+    assert set(rows["source"]) == {0, 1}
+    for name, expected in (("stamp", sample), ("epoch", status["map_epoch"]),
+                           ("sequence", status["status_sequence"])):
+        values = rows[f"{name}_low"].astype(np.uint64) | (rows[f"{name}_high"].astype(np.uint64) << 32)
+        assert np.all(values == expected)
+    assert np.count_nonzero(rows["source"] == 0) == 1
+    lidar = rows[rows["source"] == 1]
+    assert len(lidar) == 2
+    assert np.all((lidar["flags"] & 3) == 3)
+    for ray in lidar:
+        origin, endpoint, free_begin, free_end, normal = [
+            np.array([ray[f"{point}_{axis}"] for axis in "xyz"])
+            for point in ("origin", "endpoint", "free_begin", "free_end", "plane_normal")]
+        direction = endpoint - origin
+        assert np.linalg.norm(normal) == pytest.approx(1.)
+        assert np.dot(normal, direction) == pytest.approx(0., abs=1e-6)
+        assert origin[2] == pytest.approx(5.)
+        assert np.linalg.norm(free_begin - origin) < np.linalg.norm(free_end - origin)
+        assert np.linalg.norm(free_end - origin) < np.linalg.norm(direction)
+
+    epoch += 1
+
+    def reset_published():
+        return any(row["map_epoch"] > status["map_epoch"] and row["localization_healthy"] and
+                   row.get("ray_evidence_count") == 0 and stamp in ray_clouds and
+                   ray_clouds[stamp].width == 0 and
+                   row["ray_evidence_fingerprint"] == cloud_fingerprint(ray_clouds[stamp])
+                   for stamp, row in statuses.items())
+
+    wait(reset_published, pump=refresh_pose)
 
 
 def test_offboard_services_qos_warmup_commands_and_ned_setpoint(transport):

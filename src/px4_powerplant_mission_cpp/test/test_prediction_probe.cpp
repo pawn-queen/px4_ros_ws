@@ -1,7 +1,9 @@
 #include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
+#include "px4_powerplant_mission_cpp/ray_evidence.hpp"
 #include "px4_powerplant_mission_cpp/switch_point.hpp"
+#include "px4_powerplant_mission_cpp/safe_region.hpp"
 #include <gtest/gtest.h>
 
 using namespace powerplant;
@@ -38,6 +40,222 @@ PredictionSnapshot snapshot_around(const PlanningMap &map, const Vec3 &station,
   return build_prediction_snapshot(map, station, c, 7);
 }
 } // namespace
+
+namespace {
+constexpr int64_t ray_time = 10000000000LL;
+
+SensorRay depth_ray(const Vec3 &origin = Vec3(.125, .125, .125),
+                    const Vec3 &endpoint = Vec3(2.125, .125, .125)) {
+  SensorRay ray;
+  ray.origin = ray.free_begin = origin;
+  ray.endpoint = ray.free_end = endpoint;
+  ray.stamp_ns = ray_time;
+  ray.has_free = ray.has_hit = true;
+  ray.free_support_slope = 1.;
+  return ray;
+}
+
+std::shared_ptr<SensorRaySnapshot> ray_packet(std::vector<SensorRay> rays) {
+  auto packet = std::make_shared<SensorRaySnapshot>();
+  packet->epoch = 11;
+  packet->revision = 3;
+  packet->stamp_ns = ray_time + 100000000LL;
+  packet->rays = std::move(rays);
+  return packet;
+}
+
+PredictionConfig kernel_config() {
+  PredictionConfig config;
+  config.model = PredictionModel::RayKernel;
+  config.window_m = 4.;
+  config.cell_threshold = .85;
+  return config;
+}
+
+PredictionSnapshot ray_prediction(
+    const PlanningMap &map, std::shared_ptr<const SensorRaySnapshot> packet,
+    const PredictionConfig &config = kernel_config(), int64_t evaluation_stamp_ns = 0) {
+  return build_prediction_snapshot(map, Vec3(1., 0., 0.), config, 7, {},
+                                   std::move(packet), evaluation_stamp_ns);
+}
+} // namespace
+
+TEST(RayKernel, SeparatesEndpointAndFreePrefixAndRetainsEvidence) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 0});
+  const auto prediction = ray_prediction(*map, ray_packet({depth_ray()}));
+  const Key prefix{4, 0, 0}, endpoint{8, 0, 0}, behind{10, 0, 0};
+  const auto free = prediction.query_cell(prefix);
+  const auto hit = prediction.query_cell(endpoint);
+  ASSERT_TRUE(free);
+  ASSERT_TRUE(hit);
+  EXPECT_DOUBLE_EQ(free->free_evidence, 1.);
+  EXPECT_DOUBLE_EQ(free->occupied_evidence, 0.);
+  EXPECT_TRUE(free->connected_to_observed_free);
+  EXPECT_EQ(free->independent_views, 1u);
+  EXPECT_EQ(free->source_ray_index, 0u);
+  EXPECT_EQ(free->source_stamp_ns, ray_time);
+  EXPECT_DOUBLE_EQ(free->newest_observation_age_s, .1);
+  EXPECT_EQ(free->valid_until_ns, ray_time + 30000000000LL);
+  EXPECT_DOUBLE_EQ(hit->free_evidence, 0.);
+  EXPECT_DOUBLE_EQ(hit->occupied_evidence, 1.);
+  EXPECT_GT(hit->obstacle_probability, free->obstacle_probability);
+  EXPECT_FALSE(prediction.query_cell(behind));
+  EXPECT_FALSE(prediction.query_cell(Key{0, 0, 0}));
+
+  const auto frozen = prediction.materialize(Keys{prefix});
+  EXPECT_EQ(frozen.ray_revision, 3);
+  ASSERT_TRUE(frozen.find_cell(prefix));
+  EXPECT_DOUBLE_EQ(frozen.find_cell(prefix)->obstacle_probability, free->obstacle_probability);
+  EXPECT_FALSE(frozen.query_cell(endpoint));
+  const MotionSafetyBox box{Vec3(1.01, .01, .01), Vec3(1.24, .24, .24)};
+  const auto authorization =
+      authorize_probe_box(probe_domain(map), frozen, box, kernel_config(), 100, true);
+  EXPECT_TRUE(authorization.authorized) << authorization.reason;
+  EXPECT_EQ(authorization.predicted_keys, Keys{prefix});
+  map->occupied.insert(prefix);
+  EXPECT_EQ(authorize_probe_box(probe_domain(map), frozen, box, kernel_config()).reason,
+            "OCCUPIED_PROBE_ENVELOPE");
+}
+
+TEST(RayKernel, EndpointCellRetainsItsVoteWithASmallKernel) {
+  auto map = grid_map();
+  auto config = kernel_config();
+  config.kernel_occupied_bandwidth_m = .02;
+  const auto ray = depth_ray(Vec3(.125, .125, .125), Vec3(2.01, .01, .01));
+  const auto prediction = ray_prediction(*map, ray_packet({ray}), config);
+  const auto hit = prediction.query_cell(key(ray.endpoint, map->resolution));
+  ASSERT_TRUE(hit);
+  EXPECT_DOUBLE_EQ(hit->occupied_evidence, 1.);
+  EXPECT_DOUBLE_EQ(hit->free_evidence, 0.);
+}
+
+TEST(RayKernel, RepeatedViewsHaveOneVoteAndIndependentParallaxAddsEvidence) {
+  auto map = grid_map();
+  const Key query{4, 0, 0};
+  map->free.insert({0, 0, 0});
+  map->free.insert({0, -3, 0});
+  std::vector<SensorRay> rays(8, depth_ray());
+  for (size_t i = 0; i < rays.size(); ++i)
+    rays[i].stamp_ns -= int64_t(i) * 100000000LL;
+  const auto repeated = ray_prediction(*map, ray_packet(rays)).query_cell(query);
+  ASSERT_TRUE(repeated);
+  EXPECT_EQ(repeated->independent_views, 1u);
+  EXPECT_DOUBLE_EQ(repeated->free_evidence, 1.);
+
+  rays.push_back(depth_ray(Vec3(.125, -.625, .125), Vec3(2.125, .875, .125)));
+  const auto independent = ray_prediction(*map, ray_packet(rays)).query_cell(query);
+  ASSERT_TRUE(independent);
+  EXPECT_EQ(independent->independent_views, 2u);
+  EXPECT_DOUBLE_EQ(independent->free_evidence, 2.);
+  EXPECT_LT(independent->obstacle_probability, repeated->obstacle_probability);
+}
+
+TEST(RayKernel, ProductionThresholdUsesIndependentViewsAndTheStopHorizon) {
+  auto map = grid_map();
+  const Key query{4, 0, 0};
+  const Vec3 point = center(query, map->resolution);
+  std::vector<SensorRay> rays;
+  for (double y : {-.875, -.375, .125, .625, 1.125}) {
+    const Vec3 origin(.125, y, .125);
+    rays.push_back(depth_ray(origin, 2. * point - origin));
+    map->free.insert(key(origin, map->resolution));
+  }
+  auto config = kernel_config();
+  config.kernel_free_bandwidth_m = .5 * map->resolution;
+  config.kernel_occupied_bandwidth_m = map->resolution;
+  config.kernel_view_weight = 8.;
+  config.cell_threshold = .10;
+  const MotionSafetyBox box{Vec3(1.01, .01, .01), Vec3(1.24, .24, .24)};
+  const auto domain = probe_domain(map);
+  const auto model = ray_prediction(*map, ray_packet(rays), config);
+  const auto proof = authorize_probe_box(domain, model, box, config, 100, true, 5.);
+  ASSERT_TRUE(proof.authorized) << proof.reason;
+  EXPECT_EQ(proof.predicted_keys, Keys{query});
+  EXPECT_EQ(model.query_cell(query)->independent_views, 5u);
+  const auto late = authorize_probe_box(domain, model, box, config, 100, true, 30.);
+  EXPECT_EQ(late.reason, "RAY_PROBE_EVIDENCE_EXPIRES_BEFORE_STOP");
+  const auto repeated = ray_prediction(*map, ray_packet(std::vector<SensorRay>(20, rays[2])),
+                                       config);
+  EXPECT_FALSE(authorize_probe_box(domain, repeated, box, config).authorized);
+}
+
+TEST(RayKernel, DepthEdgeCutsLateralAndFarSideFreeSupport) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 0});
+  auto ray = depth_ray(Vec3(.125, .24, .125), Vec3(2.125, .24, .125));
+  const Key lateral{2, 1, 0}, far_side{4, 0, 0}, direct{2, 0, 0};
+  const auto flat = ray_prediction(*map, ray_packet({ray}));
+  ASSERT_TRUE(flat.query_cell(lateral));
+  EXPECT_GT(flat.query_cell(lateral)->free_evidence, 0.);
+  ray.depth_edge = true;
+  ray.depth_jump_m = 1.125;
+  ray.free_support_slope = 0.;
+  ray.free_end.x() = 1.;
+  const auto edge = ray_prediction(*map, ray_packet({ray}));
+  const auto adjacent = edge.query_cell(lateral);
+  const auto behind = edge.query_cell(far_side);
+  const auto prefix = edge.query_cell(direct);
+  ASSERT_TRUE(adjacent);
+  ASSERT_TRUE(behind);
+  ASSERT_TRUE(prefix);
+  EXPECT_TRUE(adjacent->depth_edge);
+  EXPECT_DOUBLE_EQ(adjacent->depth_jump_m, 1.125);
+  EXPECT_DOUBLE_EQ(adjacent->free_evidence, 0.);
+  EXPECT_DOUBLE_EQ(behind->free_evidence, 0.);
+  EXPECT_GT(prefix->free_evidence, 0.);
+
+  ray.free_end.x() = .82;
+  const auto straddling = ray_prediction(*map, ray_packet({ray})).query_cell(Key{3, 0, 0});
+  ASSERT_TRUE(straddling);
+  EXPECT_DOUBLE_EQ(straddling->free_evidence, 0.);
+}
+
+TEST(RayKernel, LidarEvidenceIsLimitedToItsAcquisitionPlane) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 1});
+  auto ray = depth_ray(Vec3(.125, .125, .25), Vec3(2.125, .125, .25));
+  ray.source = MappingSource::lidar;
+  ray.plane_normal = Vec3::UnitZ();
+  const auto horizontal = ray_prediction(*map, ray_packet({ray}));
+  ASSERT_TRUE(horizontal.query_cell(Key{4, 0, 1}));
+  EXPECT_GT(horizontal.query_cell(Key{4, 0, 1})->free_evidence, 0.);
+  for (const int z : {0, 2}) {
+    const auto outside = horizontal.query_cell(Key{4, 0, z});
+    ASSERT_TRUE(outside);
+    EXPECT_DOUBLE_EQ(outside->free_evidence, 0.);
+    EXPECT_TRUE(std::isfinite(outside->lidar_height_gap_m));
+  }
+
+  ray.origin.z() = ray.free_begin.z() = .125;
+  ray.endpoint.z() = ray.free_end.z() = .625;
+  ray.plane_normal = Vec3(-.25, 0., 1.).normalized();
+  const auto tilted = ray_prediction(*map, ray_packet({ray}));
+  const auto along = tilted.query_cell(Key{4, 0, 1});
+  const auto above = tilted.query_cell(Key{4, 0, 2});
+  ASSERT_TRUE(along);
+  ASSERT_TRUE(above);
+  EXPECT_GT(along->free_evidence, 0.);
+  EXPECT_DOUBLE_EQ(above->free_evidence, 0.);
+}
+
+TEST(RayKernel, MissingStaleOccludedOrWrongEpochEvidenceCannotAuthorize) {
+  auto map = grid_map();
+  const Key query{4, 0, 0};
+  map->free.insert({0, 0, 0});
+  const auto packet = ray_packet({depth_ray()});
+  const MotionSafetyBox box{Vec3(1.01, .01, .01), Vec3(1.24, .24, .24)};
+  EXPECT_FALSE(ray_prediction(*map, {}).query_cell(query));
+  EXPECT_FALSE(ray_prediction(*map, packet, kernel_config(),
+                              ray_time + 30000000000LL).query_cell(query));
+  auto domain = probe_domain(map);
+  const auto prediction = ray_prediction(*map, packet);
+  domain.epoch++;
+  EXPECT_EQ(authorize_probe_box(domain, prediction, box, kernel_config()).reason,
+            "UNPREDICTED_PROBE_ENVELOPE");
+  map->occupied.insert({2, 0, 0});
+  EXPECT_FALSE(ray_prediction(*map, packet).query_cell(query));
+}
 
 TEST(PredictionSnapshot, NoEvidenceStaysBlockedAndImmature) {
   auto map = grid_map();
@@ -156,9 +374,8 @@ TEST(PredictionProbe, WallShadowOrUnpredictedCellIsRejected) {
 }
 
 namespace {
-// Synthetic plant-like layouts with a known ground truth. The predictor may
-// only authorize envelopes whose cells are truly free; this is the offline
-// false-free calibration harness required before enabling the probe.
+// Known-free baseline for the historical distance model. The authorized
+// envelopes below lie in already observed air.
 struct Scene {
   std::shared_ptr<PlanningMap> map;
   std::function<bool(const Key &)> solid;
@@ -360,4 +577,167 @@ TEST(SwitchPoint, InvalidInputsAreRejectedAndNoProgressRemainsWhenSlow) {
   const auto blocked = compute_switch_point(1.5, .5, .3, .4, .2);
   ASSERT_TRUE(blocked.valid);
   EXPECT_DOUBLE_EQ(blocked.progress_m, 0.);
+}
+
+// ADR-0005 revision 4: restricted-sensor evidence aggregation.
+TEST(RayKernelRevision4, CrossSensorViewsCountLidarAndDepthSeparately) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 0});
+  auto lidar = depth_ray();
+  lidar.source = MappingSource::lidar;
+  lidar.plane_normal = Vec3::UnitZ();
+  lidar.free_support_slope = 0.;
+  const Key query{4, 0, 0};
+  const auto packet = ray_packet({depth_ray(), lidar});
+  const auto merged = ray_prediction(*map, packet).query_cell(query);
+  ASSERT_TRUE(merged);
+  EXPECT_EQ(merged->independent_views, 1u);
+  EXPECT_DOUBLE_EQ(merged->free_evidence, 1.);
+  auto config = kernel_config();
+  config.kernel_cross_sensor_views = true;
+  const auto split = ray_prediction(*map, packet, config).query_cell(query);
+  ASSERT_TRUE(split);
+  EXPECT_EQ(split->independent_views, 2u);
+  EXPECT_DOUBLE_EQ(split->free_evidence, 2.);
+  EXPECT_LT(split->obstacle_probability, merged->obstacle_probability);
+}
+
+TEST(RayKernelRevision4, SameViewFramesAddBoundedEvidence) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 0});
+  std::vector<SensorRay> rays(8, depth_ray());
+  for (size_t i = 0; i < rays.size(); ++i)
+    rays[i].stamp_ns -= int64_t(i) * 100000000LL; // 0.1 s apart
+  auto config = kernel_config();
+  config.kernel_frame_weight = .5;
+  config.kernel_frame_cap = 4;
+  config.kernel_frame_interval_s = .2;
+  const auto cell = ray_prediction(*map, ray_packet(rays), config).query_cell(Key{4, 0, 0});
+  ASSERT_TRUE(cell);
+  EXPECT_EQ(cell->independent_views, 1u);
+  // 0.8 s span at 0.2 s spacing -> 4 distinct frames -> 3 extra * 0.5.
+  EXPECT_DOUBLE_EQ(cell->free_evidence, 2.5);
+  config.kernel_frame_cap = 1;
+  const auto capped = ray_prediction(*map, ray_packet(rays), config).query_cell(Key{4, 0, 0});
+  ASSERT_TRUE(capped);
+  EXPECT_DOUBLE_EQ(capped->free_evidence, 1.5);
+  // A single frame never gains extra evidence.
+  const auto single = ray_prediction(*map, ray_packet({depth_ray()}), config)
+                          .query_cell(Key{4, 0, 0});
+  ASSERT_TRUE(single);
+  EXPECT_DOUBLE_EQ(single->free_evidence, 1.);
+}
+
+TEST(RayKernelRevision4, LidarVerticalExtrapolationIsBoundedAndTruncated) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 1});
+  auto ray = depth_ray(Vec3(.125, .125, .25), Vec3(2.125, .125, .25));
+  ray.source = MappingSource::lidar;
+  ray.plane_normal = Vec3::UnitZ();
+  ray.free_support_slope = 0.;
+  auto config = kernel_config();
+  config.lidar_vertical_voxels = 1;
+  config.lidar_vertical_weight = .5;
+  const auto prediction = ray_prediction(*map, ray_packet({ray}), config);
+  for (const int z : {0, 2}) {
+    const auto cell = prediction.query_cell(Key{4, 0, z});
+    ASSERT_TRUE(cell);
+    EXPECT_DOUBLE_EQ(cell->free_evidence, .5);
+    EXPECT_TRUE(cell->lidar_vertical_extrapolated);
+  }
+  const auto in_plane = prediction.query_cell(Key{4, 0, 1});
+  ASSERT_TRUE(in_plane);
+  EXPECT_DOUBLE_EQ(in_plane->free_evidence, 1.);
+  EXPECT_FALSE(in_plane->lidar_vertical_extrapolated);
+  const auto two_layers = prediction.query_cell(Key{4, 0, 3});
+  ASSERT_TRUE(two_layers);
+  EXPECT_DOUBLE_EQ(two_layers->free_evidence, 0.);
+  // An observed occupied neighbour truncates the off-plane extension.
+  map->occupied.insert({5, 0, 2});
+  const auto truncated = ray_prediction(*map, ray_packet({ray}), config).query_cell(Key{4, 0, 2});
+  ASSERT_TRUE(truncated);
+  EXPECT_DOUBLE_EQ(truncated->free_evidence, 0.);
+  // Default configuration keeps the original plane-only rule.
+  const auto strict = ray_prediction(*map, ray_packet({ray})).query_cell(Key{4, 0, 0});
+  ASSERT_TRUE(strict);
+  EXPECT_DOUBLE_EQ(strict->free_evidence, 0.);
+}
+
+TEST(RayKernelRevision4, SafeRegionPriorAnchorsConnectivityButNotOccupied) {
+  auto map = grid_map();
+  const Key query{4, 0, 0};
+  const auto packet = ray_packet({depth_ray()});
+  auto config = kernel_config();
+  const auto without = ray_prediction(*map, packet, config).materialize(Keys{query});
+  ASSERT_TRUE(without.find_cell(query));
+  EXPECT_FALSE(without.find_cell(query)->connected_to_observed_free);
+
+  DeclaredSafeRegion region;
+  region.minimum = Vec3(0., 0., 0.);
+  region.maximum = Vec3(.5, .25, .25);
+  config.safe_region = region;
+  const auto prediction = ray_prediction(*map, packet, config);
+  EXPECT_FALSE(prediction.query_cell(Key{1, 0, 0})); // declared free: not predicted
+  const auto with = prediction.materialize(Keys{query});
+  ASSERT_TRUE(with.find_cell(query));
+  EXPECT_TRUE(with.find_cell(query)->connected_to_observed_free);
+
+  // Observed occupied inside the region is never declared free.
+  map->occupied.insert({1, 0, 0});
+  const auto vetoed = ray_prediction(*map, packet, config);
+  EXPECT_FALSE(vetoed.query_cell(query)); // the ray stops at the occupied cell
+}
+
+TEST(RayKernelRevision4, MaterializeConnectsThroughPredictedCellsOnly) {
+  auto map = grid_map();
+  map->free.insert({0, 0, 0});
+  auto config = kernel_config();
+  config.cell_threshold = .85;
+  // A long ray: the far target is beyond evidence_range of the free anchor
+  // and must connect through kernel-evaluated cells, never through gaps.
+  const auto ray = depth_ray(Vec3(.125, .125, .125), Vec3(4.125, .125, .125));
+  const Key target{14, 0, 0};
+  const auto prediction = ray_prediction(*map, ray_packet({ray}), config);
+  const auto direct = prediction.query_cell(target);
+  ASSERT_TRUE(direct);
+  EXPECT_FALSE(direct->connected_to_observed_free);
+  const auto frozen = prediction.materialize(Keys{target});
+  ASSERT_TRUE(frozen.find_cell(target));
+  EXPECT_TRUE(frozen.find_cell(target)->connected_to_observed_free);
+  for (const auto &k : frozen.connected_cells)
+    EXPECT_FALSE(map->occupied.count(k));
+
+  // An occupied cell across the corridor removes the connection.
+  map->occupied.insert({10, 0, 0});
+  const auto blocked = ray_prediction(*map, ray_packet({ray}), config);
+  if (const auto cell = blocked.query_cell(target)) {
+    const auto frozen_blocked = blocked.materialize(Keys{target});
+    EXPECT_FALSE(frozen_blocked.find_cell(target)->connected_to_observed_free);
+  }
+}
+
+TEST(CalibrationSampling, UnknownCellsOutsideDeclaredRegionNearestFirst) {
+  PlanningMap map;
+  map.resolution = .5;
+  map.bounds = {key(Vec3(-5, -5, -5), .5), key(Vec3(5, 5, 5), .5)};
+  const Vec3 station(.1, .1, .1);
+  DeclaredSafeRegion region{Vec3(-1, -1, -1), Vec3(1, 1, 1)};
+  map.free.insert(key(Vec3(1.2, .1, .1), .5));
+  map.occupied.insert(key(Vec3(-1.2, .1, .1), .5));
+  const auto keys = calibration_unknown_keys(map, station, 2., region, {}, 100000);
+  ASSERT_FALSE(keys.empty());
+  for (const auto &k : keys) {
+    EXPECT_FALSE(map.free.count(k) || map.occupied.count(k));
+    const Vec3 p = center(k, .5);
+    EXPECT_LE((p - station).norm(), 2. + 1e-9);
+    EXPECT_FALSE(region.contains(p - Vec3::Constant(.25), p + Vec3::Constant(.25)));
+  }
+  // A cap keeps the nearest cells and prefers ones not yet reported.
+  const auto nearest = calibration_unknown_keys(map, station, 2., region, {}, 4);
+  ASSERT_EQ(nearest.size(), 4u);
+  const auto next = calibration_unknown_keys(map, station, 2., region, nearest, 4);
+  ASSERT_EQ(next.size(), 4u);
+  for (const auto &k : next)
+    EXPECT_FALSE(nearest.count(k));
+  EXPECT_TRUE(calibration_unknown_keys(map, station, 0., region, {}, 4).empty());
 }

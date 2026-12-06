@@ -155,6 +155,7 @@ flowchart LR
 | controller | `/powerplant/control/inspection_events` | `String` JSON | 操作者/诊断 | reliable | `:68-69` |
 | controller | `/fmu/in/offboard_control_mode` | `px4_msgs/OffboardControlMode` | PX4 | PX4 QoS | `:60-61` |
 | controller | `/fmu/in/trajectory_setpoint` | `px4_msgs/TrajectorySetpoint` | PX4 | PX4 QoS | `:62-63` |
+| controller | `/fmu/in/vehicle_attitude_setpoint_v1`（参数 `attitude_setpoint_topic`，launch 重映射） | `px4_msgs/VehicleAttitudeSetpoint` | PX4（仅姿态扫描期间） | PX4 QoS | `offboard_node.cpp`；`powerplant_system.launch.py` 的 `PX4_VERSIONED_TOPICS` |
 | controller | `/fmu/in/vehicle_command` | `px4_msgs/VehicleCommand` | PX4 | PX4 QoS | `:64-65` |
 | PX4 | `/fmu/out/vehicle_status_v4` | `VehicleStatus` | controller | launch 重映射 | `src/px4_powerplant_mission/launch/powerplant_system.launch.py:16-24`；`offboard_subscriptions_vehicle.cpp:9` |
 | PX4 | `/fmu/out/vehicle_land_detected` | `VehicleLandDetected` | controller | PX4 QoS | `offboard_subscriptions_vehicle.cpp:10-11` |

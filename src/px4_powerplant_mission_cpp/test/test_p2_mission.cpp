@@ -447,6 +447,329 @@ struct P2MissionTestAccess {
     EXPECT_DOUBLE_EQ(node.inspection_.coverage_report().covered_area_m2, 0);
     EXPECT_EQ(node.inspection_result_, "UNCONFIRMED");
   }
+  static void return_decision_node(OffboardMissionNode &node) {
+    prepare(node);
+    node.motion_.reset(); // The stop check then uses measured speed only.
+    node.active_ = true;
+    node.phase_ = Phase::Explore;
+    node.home_ = Vec3(0, 0, .1);
+    node.mission_started_ = node.ns();
+    node.mission_steady_ = steady_ns();
+    node.maps_.observation_revision = 4;
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("return_decision_hold_s", .4)).successful);
+  }
+  // Ticks the hold with fresh navigation until it decides.
+  static void run_return_decision(OffboardMissionNode &node, int64_t revision) {
+    for (int k = 0; k < 200 && node.return_decision_; ++k) {
+      node.odom_stamp_ = node.odom_sample_ = node.localization_stamp_ =
+          node.vehicle_stamp_ = node.ns();
+      node.odom_steady_ = node.localization_steady_ = node.vehicle_steady_ = steady_ns();
+      node.maps_.observation_revision = revision;
+      node.update_return_decision();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(node.return_decision_.has_value());
+  }
+  static void problem_trigger_resumes_once_after_map_change() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    const std::string reason = "NO_LOCAL_CANDIDATE: no executable observation";
+    node.request_return(reason, true);
+    ASSERT_TRUE(node.return_decision_.has_value());
+    EXPECT_EQ(node.phase_, Phase::Explore); // Held, not yet returning.
+    node.update_return_decision();
+    EXPECT_EQ(node.phase_, Phase::Explore);
+    run_return_decision(node, 5);
+    EXPECT_EQ(node.phase_, Phase::Explore);
+    EXPECT_EQ(node.return_decision_resumed_.count("NO_LOCAL_CANDIDATE"), 1u);
+    // The same trigger again holds, but may not resume a second time.
+    node.request_return(reason, true);
+    ASSERT_TRUE(node.return_decision_.has_value());
+    EXPECT_FALSE(node.return_decision_->resume_allowed);
+    run_return_decision(node, 6);
+    EXPECT_EQ(node.phase_, Phase::Return);
+    EXPECT_EQ(node.return_reason_, reason);
+  }
+  static void problem_trigger_returns_without_map_change() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    const std::string reason = "motion admission station deadline exhausted";
+    node.request_return(reason, true);
+    ASSERT_TRUE(node.return_decision_.has_value());
+    run_return_decision(node, 4);
+    EXPECT_EQ(node.phase_, Phase::Return);
+    EXPECT_EQ(node.return_reason_, reason);
+  }
+  static void budget_trigger_returns_after_hold() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    const std::string reason = "local exploration task budget reached; ROI coverage incomplete";
+    node.request_return(reason, false);
+    ASSERT_TRUE(node.return_decision_.has_value());
+    EXPECT_FALSE(node.return_decision_->resume_allowed);
+    run_return_decision(node, 9); // A new map does not extend a budget.
+    EXPECT_EQ(node.phase_, Phase::Return);
+    EXPECT_EQ(node.return_reason_, reason);
+  }
+  static void hold_that_cannot_fit_returns_immediately() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    // The hold must fit inside remaining flight minus the return reserve.
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("return_decision_hold_s", 1000.0)).successful);
+    node.request_return("NO_LOCAL_CANDIDATE: no executable observation", true);
+    EXPECT_FALSE(node.return_decision_.has_value());
+    EXPECT_EQ(node.phase_, Phase::Return);
+    OffboardMissionNode disabled;
+    return_decision_node(disabled);
+    ASSERT_TRUE(disabled.set_parameter(rclcpp::Parameter("return_decision_hold_s", 0.0)).successful);
+    disabled.request_return("ROI_ACCESS_BUDGET_EXHAUSTED: next safe local leg cannot fit", false);
+    EXPECT_FALSE(disabled.return_decision_.has_value());
+    EXPECT_EQ(disabled.phase_, Phase::Return);
+    EXPECT_FALSE(disabled.set_parameter(rclcpp::Parameter("return_decision_hold_s", -1.0)).successful);
+  }
+  // stage4-r7: a retreat whose leg was rejected left return_retreat_active_
+  // set with no route, and prepare_return returned early forever (772 s HOLD).
+  static void dead_return_retreat_is_released() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    node.phase_ = Phase::Return;
+    node.return_goal_ = Vec3(0, 0, 3);
+    // Still queued route: the retreat keeps ownership.
+    node.return_retreat_active_ = true;
+    node.return_retreat_target_ = Vec3(1, 1, 1.2);
+    node.waypoints_ = {Vec3(1, 1, 1.2)};
+    node.waypoint_ = 0;
+    node.prepare_return();
+    EXPECT_TRUE(node.return_retreat_active_);
+    // Stopped, route consumed, but away from the target: released.
+    node.waypoints_.clear();
+    node.prepare_return();
+    EXPECT_FALSE(node.return_retreat_active_);
+    EXPECT_FALSE(node.return_retreat_target_.has_value());
+    EXPECT_TRUE(node.waypoints_.empty());
+    // Releasing an inactive retreat is a no-op.
+    node.abandon_return_retreat("again");
+    EXPECT_FALSE(node.return_retreat_active_);
+    // stage4-r8: a proven stop inside the completion tolerance is not a
+    // retreat; dispatching it completed on the same tick and used an attempt.
+    EXPECT_DOUBLE_EQ(node.return_retreat_tolerance(),
+                     std::max(.15, node.d("target_acceptance_m")));
+    node.position_ = Vec3(-1.151, 5.272, 4.876);
+    node.proven_stops_ = {{Vec3(-1.157, 5.660, 4.877), 0.}};
+    EXPECT_FALSE(node.try_return_retreat());
+    EXPECT_EQ(node.return_retreat_attempts_, 0);
+    EXPECT_FALSE(node.return_retreat_active_);
+  }
+  // Column-landing fallback: only with the whole body inside the confirmed
+  // takeoff column (r7 hovered 0.8 m from home at z 4.6 m).
+  static void column_landing_requires_body_inside_confirmed_column() {
+    OffboardMissionNode unconfirmed;
+    return_decision_node(unconfirmed);
+    unconfirmed.position_ = Vec3(0.8, 0, 4.6);
+    EXPECT_FALSE(unconfirmed.inside_confirmed_column_for_landing());
+    OffboardMissionNode node;
+    // Region parameters are fixed before the mission becomes active.
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_confirmed", true)).successful);
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_radius_m", 3.0)).successful);
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_height_m", 6.2)).successful);
+    return_decision_node(node);
+    node.phase_ = Phase::Return;
+    node.position_ = Vec3(0.8, 0, 4.6);
+    const double body = node.d("motion_body_radius_m");
+    EXPECT_TRUE(node.inside_confirmed_column_for_landing());
+    node.position_ = Vec3(3.0 - body + .05, 0, 4.6); // Body edge outside.
+    EXPECT_FALSE(node.inside_confirmed_column_for_landing());
+    node.position_ = Vec3(0.8, 0, 6.5); // Above z_max = 0.1 + 6.2.
+    EXPECT_FALSE(node.inside_confirmed_column_for_landing());
+  }
+  // stage4-r8: every small leg reset the station window, so 441 s of
+  // brake-replan churn never reached a fallback. The return global deadline is
+  // set once and no brake, retreat or leg may extend it.
+  static void return_global_deadline_is_monotonic() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("return_deadline_s", 120.0)).successful);
+    node.home_ = Vec3(0, 0, .1);
+    node.position_ = Vec3(4, 0, 4.5);
+    node.enter_return("global deadline test");
+    ASSERT_EQ(node.phase_, Phase::Return);
+    ASSERT_GT(node.return_deadline_ns_, 0);
+    EXPECT_NEAR((node.return_deadline_ns_ - node.ns()) * 1e-9, 120.0, 1.0);
+    const int64_t deadline = node.return_deadline_ns_;
+    node.stop_motion("brake");
+    node.return_retreat_attempts_ = 1;
+    node.admission_stay_.started_ns = node.ns();
+    node.note_admission_leg_stopped();
+    EXPECT_EQ(node.return_deadline_ns_, deadline);
+    // Re-entering RETURN is the same return, not a new deadline.
+    node.enter_return("same return again");
+    EXPECT_EQ(node.return_deadline_ns_, deadline);
+  }
+  static void return_global_deadline_stops_before_fallback() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    node.home_ = Vec3(0, 0, .1);
+    node.enter_return("global deadline test");
+    node.position_ = Vec3(5, 0, 4.5);
+    node.return_deadline_ns_ = node.ns() - 1;
+    node.speed_ = 2.0;
+    EXPECT_TRUE(node.update_return_deadline());
+    EXPECT_EQ(node.phase_, Phase::Return);
+    EXPECT_FALSE(node.return_deadline_handled_);
+    node.speed_ = 0.;
+    EXPECT_TRUE(node.update_return_deadline());
+    EXPECT_TRUE(node.return_deadline_handled_);
+    EXPECT_EQ(node.phase_, Phase::Fault);
+    EXPECT_NE(node.fault_reason_.find("return global deadline"), std::string::npos);
+    EXPECT_FALSE(node.update_return_deadline());
+  }
+  static void return_global_deadline_lands_inside_confirmed_column() {
+    OffboardMissionNode node;
+    // Region parameters are fixed before the mission becomes active.
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_confirmed", true)).successful);
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_radius_m", 3.0)).successful);
+    ASSERT_TRUE(node.set_parameter(rclcpp::Parameter("takeoff_region_height_m", 6.2)).successful);
+    return_decision_node(node);
+    node.home_ = Vec3(0, 0, .1);
+    node.enter_return("global deadline test");
+    node.position_ = Vec3(0.8, 0, 4.6);
+    ASSERT_TRUE(node.inside_confirmed_column_for_landing());
+    node.return_deadline_ns_ = node.ns() - 1;
+    node.speed_ = 0.;
+    EXPECT_TRUE(node.update_return_deadline());
+    EXPECT_EQ(node.phase_, Phase::Landing);
+  }
+  static void return_recovery_budget_is_bounded_and_return_only() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    node.position_ = Vec3(5, 0, 4.5);
+    node.proven_stops_ = {{Vec3(2, 0, 4.5), 0.}};
+    node.phase_ = Phase::Return;
+    node.return_retreat_attempts_ = OffboardMissionNode::kReturnRecoveryBudget;
+    EXPECT_FALSE(node.try_return_retreat());
+    EXPECT_EQ(node.return_retreat_attempts_, OffboardMissionNode::kReturnRecoveryBudget);
+    // The budget is Return-only: EXPLORE never spends it.
+    node.return_retreat_attempts_ = 0;
+    node.phase_ = Phase::Explore;
+    EXPECT_FALSE(node.try_return_retreat());
+    EXPECT_EQ(node.return_retreat_attempts_, 0);
+    // Health has not recovered: a stale map cannot certify a retreat, so the
+    // attempt is not spent.
+    node.phase_ = Phase::Return;
+    ASSERT_FALSE(node.map_fresh());
+    EXPECT_FALSE(node.try_return_retreat());
+    EXPECT_EQ(node.return_retreat_attempts_, 0);
+    // A retreat that cannot finish inside the global deadline is not started.
+    node.return_deadline_ns_ = node.ns() + int64_t(60e9);
+    EXPECT_TRUE(node.return_retreat_fits_deadline(1.0));
+    EXPECT_FALSE(node.return_retreat_fits_deadline(120.0));
+    EXPECT_FALSE(node.return_retreat_fits_deadline(-1.0));
+    node.return_deadline_ns_ = 0;
+    EXPECT_TRUE(node.return_retreat_fits_deadline(1e6));
+  }
+  // stage4-r8: EXPLORE unknown-cell observations are a target-level budget.
+  // Another leg to the same selected goal keeps the budget; a new goal resets
+  // it; RETURN keeps its per-station budget.
+  static void explore_admission_budget_is_target_level() {
+    OffboardMissionNode node;
+    prepare(node);
+    node.phase_ = Phase::Explore;
+    node.explore_goal_ = Vec3(1, 0, 1.2);
+    node.admission_budget_goal_ = node.explore_goal_; // budget already bound
+    node.admission_stay_.started_ns = node.ns();
+    node.admission_stay_.attempts = 2;
+    node.admission_stay_.consecutive_without_progress = 1;
+    node.note_admission_leg_stopped();
+    EXPECT_EQ(node.admission_stay_.started_ns, 0);
+    EXPECT_EQ(node.admission_stay_.attempts, 2u);
+    EXPECT_EQ(node.admission_stay_.consecutive_without_progress, 1u);
+    ASSERT_TRUE(node.admission_budget_goal_.has_value());
+    node.note_admission_leg_stopped(); // same goal, new leg
+    EXPECT_EQ(node.admission_stay_.attempts, 2u);
+    node.explore_goal_ = Vec3(4, 0, 1.2); // new selected target
+    node.note_admission_leg_stopped();
+    EXPECT_EQ(node.admission_stay_.attempts, 0u);
+    EXPECT_EQ(node.admission_stay_.consecutive_without_progress, 0u);
+    node.phase_ = Phase::Return;
+    node.admission_stay_.started_ns = node.ns();
+    node.admission_stay_.attempts = 1;
+    node.note_admission_leg_stopped();
+    EXPECT_EQ(node.admission_stay_.started_ns, 0);
+    EXPECT_EQ(node.admission_stay_.attempts, 0u);
+    EXPECT_FALSE(node.admission_budget_goal_.has_value());
+    // The first stop binds the target budget: an earlier count cannot leak in.
+    OffboardMissionNode fresh;
+    prepare(fresh);
+    fresh.phase_ = Phase::Explore;
+    fresh.explore_goal_ = Vec3(1, 0, 1.2);
+    fresh.admission_stay_.attempts = 1;
+    fresh.note_admission_leg_stopped();
+    EXPECT_EQ(fresh.admission_stay_.attempts, 0u);
+    EXPECT_TRUE(fresh.admission_budget_goal_.has_value());
+  }
+  // stage4-r8: the old latch was set before the deferrals and the stop request,
+  // so a stop-only tick consumed the window and the fallback never ran.
+  static void admission_deadline_stop_tick_does_not_consume_the_window() {
+    OffboardMissionNode node;
+    ASSERT_TRUE(node.set_parameter(
+        rclcpp::Parameter("motion_envelope_admission_enabled", true)).successful);
+    return_decision_node(node);
+    node.phase_ = Phase::Return;
+    node.home_ = Vec3(0, 0, .1);
+    node.return_goal_ = Vec3(0, 0, 5.1);
+    node.position_ = Vec3(5, 0, 4.5);
+    node.admission_stay_.started_ns = node.ns() - int64_t(31e9);
+    ASSERT_TRUE(node.airborne_admission_enabled());
+    MotionUpdate braking;
+    braking.valid = true;
+    braking.stopped = false;
+    braking.mode = MotionMode::Braking;
+    braking.admission_generation = node.motion_generation_;
+    braking.admission_start_enu = Vec3(5, 0, 4.5);
+    braking.admission_goal_enu = Vec3(1, 0, 4.5);
+    EXPECT_TRUE(node.update_admission_deadline(braking));
+    EXPECT_EQ(node.phase_, Phase::Return);
+    EXPECT_FALSE(node.admission_deadline_handled_);
+    MotionUpdate stopped = braking;
+    stopped.mode = MotionMode::Hold;
+    stopped.stopped = true;
+    stopped.admission_start_enu = stopped.admission_goal_enu = Vec3(5, 0, 4.5);
+    EXPECT_TRUE(node.update_admission_deadline(stopped));
+    EXPECT_TRUE(node.admission_deadline_handled_);
+    EXPECT_EQ(node.phase_, Phase::Fault);
+  }
+  static void return_deadline_parameter_requires_positive_finite() {
+    OffboardMissionNode node;
+    EXPECT_FALSE(node.set_parameter(rclcpp::Parameter("return_deadline_s", 0.0)).successful);
+    EXPECT_FALSE(node.set_parameter(rclcpp::Parameter("return_deadline_s", -1.0)).successful);
+    EXPECT_TRUE(node.set_parameter(rclcpp::Parameter("return_deadline_s", 120.0)).successful);
+    EXPECT_DOUBLE_EQ(node.d("return_deadline_s"), 120.0);
+  }
+  // stage4-r9: both retreat attempts targeted one proven stop and the executor
+  // rejected both as UNKNOWN_MOTION_ENVELOPE. A rejected stop must not be
+  // retried; the next attempt has to try another one.
+  static void executor_rejected_retreat_stop_is_not_retried() {
+    OffboardMissionNode node;
+    return_decision_node(node);
+    node.phase_ = Phase::Return;
+    node.return_retreat_active_ = true;
+    node.return_retreat_target_ = Vec3(1, 1, 1.2);
+    node.return_retreat_proven_stop_ = Vec3(1, 1, 1.2);
+    node.abandon_return_retreat(
+        "executor rejected retreat leg: MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE");
+    ASSERT_EQ(node.return_retreat_rejected_stops_.size(), 1u);
+    EXPECT_TRUE(node.return_retreat_stop_rejected(Vec3(1, 1, 1.2)));
+    EXPECT_TRUE(node.return_retreat_stop_rejected(
+        Vec3(1. + .5 * node.return_retreat_tolerance(), 1., 1.2)));
+    EXPECT_FALSE(node.return_retreat_stop_rejected(Vec3(3, 1, 1.2)));
+    // A route that simply ran out is not an executor rejection.
+    node.return_retreat_active_ = true;
+    node.return_retreat_target_ = Vec3(4, 1, 1.2);
+    node.return_retreat_proven_stop_ = Vec3(4, 1, 1.2);
+    node.abandon_return_retreat("admission deadline with no retreat route");
+    EXPECT_EQ(node.return_retreat_rejected_stops_.size(), 1u);
+    EXPECT_FALSE(node.return_retreat_stop_rejected(Vec3(4, 1, 1.2)));
+  }
 };
 TEST(P2Mission, ExactRGBSourceAndStaticDualCalibrationMatchExposurePoses) {
   P2MissionTestAccess::exact_pairing();
@@ -468,6 +791,48 @@ TEST(P2Mission, QualifiedOriginalSourceWritesAndCommitsActualPatchEvidence) {
 }
 TEST(P2Mission, BudgetCannotExcludeReachableModeledPatchesFromCoverageScope) {
   P2MissionTestAccess::budget_cannot_remove_reachable_surface_scope();
+}
+TEST(P2Mission, ReturnDecisionProblemTriggerResumesOnceAfterMapChange) {
+  P2MissionTestAccess::problem_trigger_resumes_once_after_map_change();
+}
+TEST(P2Mission, ReturnDecisionProblemTriggerReturnsWithoutMapChange) {
+  P2MissionTestAccess::problem_trigger_returns_without_map_change();
+}
+TEST(P2Mission, ReturnDecisionBudgetTriggerReturnsAfterHold) {
+  P2MissionTestAccess::budget_trigger_returns_after_hold();
+}
+TEST(P2Mission, ReturnDecisionHoldThatCannotFitReturnsImmediately) {
+  P2MissionTestAccess::hold_that_cannot_fit_returns_immediately();
+}
+TEST(P2Mission, DeadReturnRetreatIsReleased) {
+  P2MissionTestAccess::dead_return_retreat_is_released();
+}
+TEST(P2Mission, ColumnLandingRequiresBodyInsideConfirmedColumn) {
+  P2MissionTestAccess::column_landing_requires_body_inside_confirmed_column();
+}
+TEST(P2Mission, ReturnGlobalDeadlineIsMonotonic) {
+  P2MissionTestAccess::return_global_deadline_is_monotonic();
+}
+TEST(P2Mission, ReturnGlobalDeadlineStopsBeforeFallback) {
+  P2MissionTestAccess::return_global_deadline_stops_before_fallback();
+}
+TEST(P2Mission, ReturnGlobalDeadlineLandsInsideConfirmedColumn) {
+  P2MissionTestAccess::return_global_deadline_lands_inside_confirmed_column();
+}
+TEST(P2Mission, ReturnRecoveryBudgetIsBoundedAndReturnOnly) {
+  P2MissionTestAccess::return_recovery_budget_is_bounded_and_return_only();
+}
+TEST(P2Mission, ExploreAdmissionBudgetIsTargetLevel) {
+  P2MissionTestAccess::explore_admission_budget_is_target_level();
+}
+TEST(P2Mission, AdmissionDeadlineStopTickDoesNotConsumeTheWindow) {
+  P2MissionTestAccess::admission_deadline_stop_tick_does_not_consume_the_window();
+}
+TEST(P2Mission, ReturnDeadlineParameterRequiresPositiveFinite) {
+  P2MissionTestAccess::return_deadline_parameter_requires_positive_finite();
+}
+TEST(P2Mission, ExecutorRejectedRetreatStopIsNotRetried) {
+  P2MissionTestAccess::executor_rejected_retreat_stop_is_not_retried();
 }
 TEST(P2Mission, TakeoffUsesShortAscentLegsAndEntersScanOnlyAtFinalHeight) {
   P2MissionTestAccess::responsive_takeoff_steps();

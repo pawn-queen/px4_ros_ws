@@ -26,6 +26,7 @@ powerplant_offboard_mission:
     motion_tracking_position_tolerance_m: 0.1
     motion_tracking_soft_guard_enabled: true
     prediction_probe_enabled: true
+    prediction_probe_model: legacy_distance
     prediction_probe_cell_threshold: 0.2
     takeoff_response_sync_enabled: false
     takeoff_transition_budget_enabled: false

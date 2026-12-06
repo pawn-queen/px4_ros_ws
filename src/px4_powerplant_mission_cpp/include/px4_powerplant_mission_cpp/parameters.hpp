@@ -15,6 +15,8 @@ inline void declare_voxel_mapper_parameters(rclcpp::Node &n) {
                                    "/powerplant/map/occupied_voxels");
   n.declare_parameter<std::string>("observed_voxels_topic",
                                    "/powerplant/map/observed_voxels");
+  n.declare_parameter<std::string>("ray_evidence_topic",
+                                   "/powerplant/map/ray_evidence");
   n.declare_parameter<std::string>("occupancy_grid_topic",
                                    "/powerplant/map/occupancy_grid");
   n.declare_parameter<std::string>("voxel_marker_topic",
@@ -50,6 +52,13 @@ inline void declare_voxel_mapper_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("occupancy_ambiguous_hit_weight", 0.65);
   n.declare_parameter<double>("occupancy_isolated_hit_weight", 0.35);
   n.declare_parameter<bool>("ray_clear_enabled", true);
+  n.declare_parameter<bool>("ray_evidence_enabled", true);
+  n.declare_parameter<int64_t>("ray_evidence_max_frames_per_sensor", 8);
+  n.declare_parameter<int64_t>("ray_evidence_max_rays_per_frame", 1024);
+  n.declare_parameter<double>("ray_evidence_max_age_s", 30.0);
+  // Depth viewpoint-keyframe spacing: frames closer than this rotation refresh
+  // the same keyframe (ADR-0005 revision 4).
+  n.declare_parameter<double>("ray_evidence_depth_view_angle_deg", 10.0);
   n.declare_parameter<double>("publish_rate_hz", 2.0);
   n.declare_parameter<int64_t>("depth_stride_px", 8);
   n.declare_parameter<bool>("depth_adaptive_sampling_enabled", true);
@@ -117,9 +126,35 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // Prediction probe: default off; enabling still requires the ADR-0005
   // validation gate and is only exposed for the SITL experiment.
   n.declare_parameter<bool>("prediction_probe_enabled", false);
+  n.declare_parameter<std::string>("prediction_probe_model", "ray_kernel");
+  n.declare_parameter<double>("prediction_ray_free_bandwidth_voxels", .5);
+  n.declare_parameter<double>("prediction_ray_hit_bandwidth_voxels", 1.);
+  n.declare_parameter<double>("prediction_ray_view_weight", 8.);
+  n.declare_parameter<double>("prediction_ray_max_age_s", 30.);
+  // Kernel posterior confidence and additive probability margin; the upper
+  // bound is the (confidence) quantile plus margin. Stage-4 calibration.
+  n.declare_parameter<double>("prediction_ray_confidence", .95);
+  n.declare_parameter<double>("prediction_ray_probability_margin", .02);
+  // ADR-0005 revision 4: restricted-sensor evidence aggregation. Defaults keep
+  // the original strict behaviour; the stage-4 SITL profile enables them.
+  n.declare_parameter<bool>("prediction_ray_cross_sensor_views", false);
+  n.declare_parameter<double>("prediction_ray_frame_weight", 0.);
+  n.declare_parameter<int64_t>("prediction_ray_frame_cap", 0);
+  n.declare_parameter<double>("prediction_ray_frame_interval_s", .2);
+  n.declare_parameter<int64_t>("prediction_ray_lidar_vertical_voxels", 0);
+  n.declare_parameter<double>("prediction_ray_lidar_vertical_weight", .5);
+  n.declare_parameter<bool>("prediction_ray_safe_region_prior", false);
+  // Offline false-free calibration: log every predicted-free scan cell.
+  n.declare_parameter<bool>("prediction_calibration_log_enabled", false);
   // Stage-1 A/B switch: when false, the old full-coverage scan gate and the
   // planner-only first leg are restored.
   n.declare_parameter<bool>("first_leg_fast_path_enabled", true);
+  n.declare_parameter<bool>("first_leg_in_scan_prediction_enabled", true);
+  // First-leg reverse backup (GLOSSARY). An audited A/B switch: enabled it can
+  // only accept more plans; disabled restores the pre-r6 known-free return
+  // search, which the initial-scan sweep check profile uses to reproduce a
+  // rejected first leg.
+  n.declare_parameter<bool>("first_leg_reverse_backup_enabled", true);
   // Operator-declared, surveyed-clear AABB (ENU offsets from the takeoff
   // anchor). Inside it cells are free unless observed occupied; this is a
   // declared evidence class like the confirmed takeoff column.
@@ -186,6 +221,10 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<int64_t>("initial_scan_max_moves", 4);
   n.declare_parameter<double>("initial_scan_descent_m", .5);
   n.declare_parameter<bool>("motion_attitude_scan_enabled", false);
+  // SITL scan validation only: start the attitude sweep even when the first
+  // leg is authorized, so the swing scan is exercised in the powerplant
+  // scenario. Never enabled outside the scan-check profile.
+  n.declare_parameter<bool>("initial_scan_force_attitude_sweep", false);
   n.declare_parameter<double>("motion_attitude_scan_kp_xy", 1.6);
   n.declare_parameter<double>("motion_attitude_scan_kd_xy", 1.2);
   n.declare_parameter<double>("motion_attitude_scan_kp_z", 2.0);
@@ -195,6 +234,34 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_attitude_scan_dwell_s", 1.5);
   n.declare_parameter<double>("motion_attitude_scan_step_deg", 10.0);
   n.declare_parameter<double>("motion_attitude_scan_max_deg", 60.0);
+  // Fraction of the motion tracking position/velocity tolerance at which the
+  // control thread ends the attitude scan and returns to the position loop;
+  // 0 disables attitude commands entirely.
+  n.declare_parameter<double>("motion_attitude_scan_abort_fraction", 0.5);
+  // Vertical half FOV credited when choosing a failed cell beyond the tilt
+  // envelope; 0 keeps the original "cell must be inside the tilt" rule.
+  n.declare_parameter<double>("motion_attitude_scan_view_half_fov_deg", 0.0);
+  // Fore-aft swing scan (GLOSSARY): replaces the static attitude offset with a
+  // bounded horizontal position oscillation whose acceleration produces the
+  // tilt, covered by one certified stop envelope. Off by default until the
+  // SITL scan-check profile has validated it; the static offset alone cannot
+  // stay inside the tracking certificate (stage4-r4).
+  n.declare_parameter<bool>("motion_swing_scan_enabled", false);
+  // Swing period and duration; the duration must be a whole number of half
+  // periods (3.0 s at a 2.0 s period is 1.5 oscillations) so the reference,
+  // velocity and acceleration are zero at both ends.
+  n.declare_parameter<double>("motion_swing_scan_period_s", 2.0);
+  n.declare_parameter<double>("motion_swing_scan_duration_s", 3.0);
+  // Certified amplitude bound. The tilt is a = A*omega^2 = g*tan(tilt), so the
+  // bound also caps the reachable tilt (about 19 deg at the default period).
+  n.declare_parameter<double>("motion_swing_scan_max_amplitude_m", 0.35);
+  // The swing's own tracking bounds (GLOSSARY: swing envelope). A strict hover
+  // certificate cannot gate a 0.5 Hz, g*tan(tilt) reference: stage4-r11 saw a
+  // 0.31 m/s velocity error on a ~0.42 m/s reference. These bounds are part of
+  // the single certified envelope, which covers the reference plus them plus
+  // the stop from any admissible state.
+  n.declare_parameter<double>("motion_swing_scan_position_tolerance_m", 0.3);
+  n.declare_parameter<double>("motion_swing_scan_velocity_tolerance_mps", 0.7);
   n.declare_parameter<double>("initial_scan_move_length_m", .3);
   n.declare_parameter<double>("initial_scan_move_wait_s", 4.);
   n.declare_parameter<bool>("explore_topology_enabled", true);
@@ -230,6 +297,8 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
                                    "/powerplant/map/fusion_status");
   n.declare_parameter<std::string>("observed_voxels_topic",
                                    "/powerplant/map/observed_voxels");
+  n.declare_parameter<std::string>("ray_evidence_topic",
+                                   "/powerplant/map/ray_evidence");
   n.declare_parameter<std::string>("planned_path_topic",
                                    "/powerplant/control/planned_path");
   n.declare_parameter<std::string>("yolo_detections_topic",
@@ -259,6 +328,8 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
                                    "/fmu/in/offboard_control_mode");
   n.declare_parameter<std::string>("trajectory_setpoint_topic",
                                    "/fmu/in/trajectory_setpoint");
+  n.declare_parameter<std::string>("attitude_setpoint_topic",
+                                   "/fmu/in/vehicle_attitude_setpoint");
   n.declare_parameter<std::string>("vehicle_command_topic",
                                    "/fmu/in/vehicle_command");
   n.declare_parameter<std::string>("mission_status_topic",
@@ -326,7 +397,7 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("explore_max_duration_s", 300.0);
   n.declare_parameter<double>("explore_task_duration_s", 0.0);
   n.declare_parameter<double>("explore_min_replan_interval_s", 1.0);
-  n.declare_parameter<double>("explore_max_map_age_s", 3.0);
+  n.declare_parameter<double>("explore_max_map_age_s", 6.0);
   n.declare_parameter<double>("explore_min_x_m", -24.0);
   n.declare_parameter<double>("explore_max_x_m", 34.0);
   n.declare_parameter<double>("explore_min_y_m", -9.0);
@@ -340,6 +411,7 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("explore_max_search_radius_m", 10.0);
   n.declare_parameter<double>("explore_sensor_range_m", 8.0);
   n.declare_parameter<double>("explore_local_path_length_m", 2.0);
+  n.declare_parameter<bool>("explore_rolling_continuation_enabled", false);
   n.declare_parameter<double>("explore_viewpoint_dwell_s", 0.4);
   n.declare_parameter<double>("explore_view_yaw_rate_radps", 0.6);
   n.declare_parameter<bool>("explore_require_camera_info", true);
@@ -388,5 +460,12 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // A short verified stop at the return target before the landing command, so
   // the stop itself is observable evidence rather than a single transition tick.
   n.declare_parameter<double>("return_stop_dwell_s", 0.5);
+  // Return decision hold (GLOSSARY): a non-emergency return trigger first holds
+  // a strict stop this long and re-checks health before deciding; 0 disables.
+  n.declare_parameter<double>("return_decision_hold_s", 3.0);
+  // Return global deadline (GLOSSARY): once RETURN starts, braking, retreats
+  // and replanned legs must all fit inside this flight-time budget. It is set
+  // once and never extended, so a churning return cannot outlast it.
+  n.declare_parameter<double>("return_deadline_s", 240.0);
 }
 } // namespace powerplant

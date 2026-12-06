@@ -223,6 +223,12 @@ struct QuinticMotionLeg {
   Vec3 start = Vec3::Zero(), goal = Vec3::Zero();
   double initial_yaw_rad = 0, yaw_delta_rad = 0;
   double duration_s = 0;
+  struct MovingStartCurve {
+    // Bézier control points relative to the start pose, using normalized time.
+    std::array<Vec3, 6> position;
+    std::array<double, 6> yaw;
+  };
+  std::optional<MovingStartCurve> moving_start;
 };
 
 struct MotionPlan {
@@ -262,12 +268,22 @@ struct MotionPlanResult {
   std::optional<MotionPlan> plan;
   std::string reason;
   std::optional<MotionPlanBlockage> blockage;
+  std::shared_ptr<const PredictionSnapshot> prediction_evidence;
 };
 
 struct MotionValidationRequest {
   std::shared_ptr<const MotionPlan> plan;
   uint64_t serial = 0;
   int64_t start_ros_ns = 0;
+};
+
+struct MotionRollingAnchor {
+  uint64_t serial = 0;
+  int64_t splice_ros_ns = 0;
+  MotionSample sample;
+  // Bound delayed navigation references on the parent trajectory at the join.
+  Vec3 prior_position_min = Vec3::Zero(), prior_position_max = Vec3::Zero();
+  Vec3 prior_velocity_min = Vec3::Zero(), prior_velocity_max = Vec3::Zero();
 };
 
 struct MotionUpdate {
@@ -358,6 +374,21 @@ MotionSample sample_motion_plan(const MotionPlan &, double elapsed_s);
 bool motion_box_is_authorized(const MotionSafetyDomain &,
                               const MotionSafetyBox &, size_t maximum_voxels,
                               std::string *reason = nullptr);
+// Certified stop envelope for an interval of reference positions/velocities:
+// admission (tracking/sigma) margin, reaction time, per-axis braking, body
+// radius and map margin. This is the same geometry every planned leg uses;
+// the swing scan exports it to certify its single dedicated envelope.
+MotionSafetyBox motion_reserve_box(const Vec3 &position_min, const Vec3 &position_max,
+                                   const Vec3 &velocity_min, const Vec3 &velocity_max,
+                                   const MotionState &state, const MotionLimits &limits,
+                                   double additional_latency_s = 0.);
+// Plan profile (GLOSSARY): per-thread motion-envelope proof counters. They are
+// diagnostic only; reading them never changes which motion is authorized.
+struct MotionProofCounters {
+  uint64_t authorize_box_calls = 0;
+  uint64_t authorize_box_voxels = 0; // Voxels charged to the proof budget.
+};
+MotionProofCounters &motion_proof_counters();
 // Diagnostic for an independently authorized stopping box. Whole cells that
 // lack fresh observed-free or complete surveyed coverage are potential unsafe
 // space. This result never authorizes motion or changes collision margins.
@@ -375,6 +406,9 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &,
                                   double goal_yaw_rad, const MotionLimits &,
                                   const Cancel &cancel = {},
                                   double input_age_s = -1.);
+MotionPlanResult build_rolling_motion_plan(const MotionSafetyDomain &,
+    const MotionState &, const MotionRollingAnchor &, const Vec3 &goal,
+    double goal_yaw, const MotionLimits &, const Cancel &cancel = {});
 // Nominal-age callable for std::function/prepare seams that predate the
 // actual-age precheck.
 inline MotionPlanResult build_motion_plan_nominal(
@@ -382,6 +416,30 @@ inline MotionPlanResult build_motion_plan_nominal(
     double goal_yaw_rad, const MotionLimits &limits, const Cancel &cancel) {
   return build_motion_plan(domain, state, path, goal_yaw_rad, limits, cancel);
 }
+
+// Fore-aft swing scan (GLOSSARY): a bounded horizontal position oscillation
+// around a strict HOLD. The tilt is the acceleration the position loop needs
+// to track that reference, not a held attitude offset; one certified envelope
+// covers the whole swing plus a stop from any point. The pure reference and
+// envelope live in swing_scan.hpp; the runtime only needs this plain
+// description so its HOLD reference and tracking certificate follow the swing.
+struct SwingScanSpec {
+  Vec3 anchor_enu = Vec3::Zero();
+  Vec3 axis_enu = Vec3::UnitX();
+  double amplitude_m = 0.;
+  double period_s = 0.;
+  double duration_s = 0.;
+  double yaw_rad = 0.;
+};
+// One running swing: the pure spec plus the steady-clock start and the
+// tracking bounds certified with the swing envelope. Zero keeps the executor's
+// hover certificate.
+struct SwingScanRun {
+  SwingScanSpec spec;
+  int64_t started_steady_ns = 0;
+  double position_tolerance_m = 0.;
+  double velocity_tolerance_mps = 0.;
+};
 
 // One synchronized execution state. It owns the stopping tail independently
 // of planner jobs, so cancelling a worker cannot discard the current fallback.
@@ -398,8 +456,16 @@ public:
   void request_stop(const std::string &reason);
   void invalidate(const std::string &reason);
   MotionUpdate update(const MotionState &, const MotionSafetyDomain &,
-                      int64_t ros_now_ns, int64_t steady_now_ns);
+                      int64_t ros_now_ns, int64_t steady_now_ns,
+                      const SwingScanRun *swing = nullptr);
   MotionMode mode() const;
+  std::optional<MotionRollingAnchor> rolling_anchor(int64_t ros_now_ns,
+                                                    double lead_s) const;
+  bool accept_rolling_plan(const MotionRollingAnchor &,
+      std::shared_ptr<const MotionPlan>, const MotionState &proof_state,
+      const MotionState &, const MotionSafetyDomain &proof_domain,
+      const MotionSafetyDomain &, int64_t ros_now_ns, int64_t steady_now_ns,
+      std::string *reason = nullptr);
   // The runtime validates future geometry off-thread. Until that result is
   // ready, the current stopping envelope is still checked on every update;
   // the first pending deadline is never refreshed by newer map revisions.
@@ -454,6 +520,17 @@ private:
   double brake_duration_s_ = 0;
   double tracking_risk_ratio_ = 0;
   double tracking_position_error_m_ = 0;
+  // Seam re-anchoring for a rolling splice: the reference begins at the
+  // measured state and decays onto the successor plan over tau. The offset is
+  // re-certified into the successor's safety boxes before the splice.
+  struct SeamOffset {
+    Vec3 position = Vec3::Zero(), velocity = Vec3::Zero();
+    double tau_s = 0;
+    int64_t start_ros_ns = 0, until_ros_ns = 0;
+    double risk_trigger = 0;
+  };
+  SeamOffset seam_;
+  MotionSample apply_seam_offset(MotionSample, int64_t sample_ns) const;
   uint64_t tracking_soft_stop_serial_ = 0;
   std::optional<MotionSafetyBox> stopping_envelope_;
   std::optional<double> stop_margin_lower_bound_m_;
