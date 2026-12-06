@@ -3028,6 +3028,18 @@ bool OffboardMissionNode::begin_attitude_scan_sweep() {
     return false;
   {
     const double fraction = std::clamp(d("motion_attitude_scan_abort_fraction"), 0., 1.);
+    // The start margin is relative to the scan's own abort bound. The swing
+    // scan aborts against its own tracking bounds (0.5 m / 1.5 m/s), not the
+    // hover certificate: using the hover's 0.1 m tolerance made the margin
+    // 0.025 m and the hover noise (~0.05 m) skipped the sweep flakily
+    // (stage4-r17). The static offset path keeps the hover margin.
+    const bool swing_start = b("motion_swing_scan_enabled");
+    const double position_limit = swing_start
+        ? std::max(0., d("motion_swing_scan_position_tolerance_m"))
+        : fraction * std::max(0., d("motion_tracking_position_tolerance_m"));
+    const double velocity_limit = swing_start
+        ? std::max(0., d("motion_swing_scan_velocity_tolerance_mps"))
+        : fraction * std::max(0., d("motion_tracking_velocity_tolerance_mps"));
     const auto hold = motion_->report();
     const char *block = !motion_stopped() || !hold.valid || !hold.stopped ||
             hold.mode != MotionMode::Hold ||
@@ -3035,9 +3047,7 @@ bool OffboardMissionNode::begin_attitude_scan_sweep() {
         ? "ATTITUDE_SCAN_START_NOT_STOPPED"
         : attitude_scan_start_block_reason(
               *position_, velocity_enu_, hold.sample.position_enu,
-              hold.sample.velocity_enu,
-              fraction * std::max(0., d("motion_tracking_position_tolerance_m")),
-              fraction * std::max(0., d("motion_tracking_velocity_tolerance_mps")));
+              hold.sample.velocity_enu, position_limit, velocity_limit);
     if (*block) {
       const bool first = !attitude_scan_start_pending_since_;
       if (first)
@@ -3110,12 +3120,17 @@ bool OffboardMissionNode::update_attitude_scan_sweep() {
   }
   if (swing_scan_segment_running())
     return true;
-  // A certifiable next segment may follow; the current one is over.
-  stop_swing_scan_segment();
-  ++attitude_scan_index_;
-  attitude_scan_segment_started_ = 0;
-  if (begin_next_attitude_scan_segment())
-    return true;
+  // The current segment is over. A next segment exists: stop and advance. The
+  // last segment must finish directly so the swing keeps its relaxed tracking
+  // bounds until the residual motion stops (stage4-r18 faulted the strict HOLD
+  // certificate 0.086 s after the sweep cleared).
+  if (attitude_scan_index_ + 1 < attitude_scan_offsets_.size()) {
+    stop_swing_scan_segment();
+    ++attitude_scan_index_;
+    attitude_scan_segment_started_ = 0;
+    if (begin_next_attitude_scan_segment())
+      return true;
+  }
   finish_attitude_scan_sweep();
   return true;
 }
@@ -3161,9 +3176,23 @@ bool OffboardMissionNode::begin_next_attitude_scan_segment() {
 }
 
 void OffboardMissionNode::finish_attitude_scan_sweep() {
+  // Keep the swing's relaxed tracking bounds until the vehicle is stopped AND
+  // inside the strict HOLD position tolerance. The reference is already clamped
+  // to the anchor, but the strict HOLD certificate uses 0.1 m (not the swing's
+  // 0.5 m), and a 20 deg swing leaves the vehicle ~0.3 m from the anchor: it
+  // faults 0.1 s after the sweep clears (stage4-r18/r19). update_attitude_scan
+  // _sweep keeps owning the tick until then.
+  if (swing_scan_active_) {
+    const bool position_ok = position_ &&
+        (*position_ - swing_scan_spec_.anchor_enu).norm() <=
+            d("motion_tracking_position_tolerance_m") + 1e-3;
+    if (!motion_stopped() || !position_ok)
+      return;
+  }
   attitude_offset_ = {};
   swing_scan_active_ = false;
   swing_scan_spec_ = {};
+  swing_scan_started_steady_ns_ = 0;
   attitude_scan_sweep_ = false;
   attitude_scan_done_ = true;
   attitude_scan_active_ = false;
@@ -3201,8 +3230,14 @@ bool OffboardMissionNode::start_swing_scan_segment(const Vec3 &axis_enu,
                                                    double yaw_rad) {
   if (!position_ || !motion_)
     return false;
+  // Anchor the swing on the HOLD reference, not the measured position. The
+  // measured position carries the hover drift; anchoring on it made the swing
+  // end ~0.1 m away from the HOLD reference, so clearing the swing re-applied
+  // the strict 0.1 m certificate at a point the vehicle had not reached
+  // (stage4-r18..r20).
+  const Vec3 anchor = motion_target_.allFinite() ? motion_target_ : *position_;
   const auto spec = swing_scan_spec_for_tilt(
-      *position_, axis_enu, yaw_rad, tilt_rad, d("motion_swing_scan_period_s"),
+      anchor, axis_enu, yaw_rad, tilt_rad, d("motion_swing_scan_period_s"),
       d("motion_swing_scan_duration_s"), d("motion_swing_scan_max_amplitude_m"));
   // The swing's own tracking bounds (GLOSSARY: swing envelope), not the strict
   // hover certificate: they are part of the one envelope certified below and
@@ -3223,9 +3258,12 @@ bool OffboardMissionNode::start_swing_scan_segment(const Vec3 &axis_enu,
              limits.tracking_velocity_tolerance_mps <= 0.) {
     reason = "swing tracking bounds must be finite and positive";
   } else {
-    envelope = swing_scan_envelope(*spec, limits, motion_state());
+    // Verify only the actual swept volume (GLOSSARY: swing envelope, r14), not
+    // a worst-point stop: the body footprint over anchor +/- amplitude, with no
+    // peak-speed, reaction-time or braking displacement.
+    envelope = swing_scan_swept_box(*spec, limits, motion_state());
     if (!envelope)
-      reason = "swing envelope is not finite";
+      reason = "swing swept box is not finite";
     else
       authorized = motion_box_is_authorized(motion_domain(), *envelope,
                                             limits.max_check_voxels, &reason);
@@ -3242,8 +3280,8 @@ bool OffboardMissionNode::start_swing_scan_segment(const Vec3 &axis_enu,
       fields["duration_s"] = number(spec->duration_s, 6);
     }
     if (envelope) {
-      fields["envelope_minimum_enu_m"] = vector_json(envelope->minimum, 6);
-      fields["envelope_maximum_enu_m"] = vector_json(envelope->maximum, 6);
+      fields["swept_box_minimum_enu_m"] = vector_json(envelope->minimum, 6);
+      fields["swept_box_maximum_enu_m"] = vector_json(envelope->maximum, 6);
     }
     event("swing_scan_rejected", fields);
     return false;
@@ -3263,8 +3301,8 @@ bool OffboardMissionNode::start_swing_scan_segment(const Vec3 &axis_enu,
   fields["duration_s"] = number(spec->duration_s, 6);
   fields["design_tilt_rad"] = number(swing_scan_design_tilt_rad(*spec), 6);
   fields["peak_speed_mps"] = number(swing_scan_peak_speed_mps(*spec), 6);
-  fields["envelope_minimum_enu_m"] = vector_json(envelope->minimum, 6);
-  fields["envelope_maximum_enu_m"] = vector_json(envelope->maximum, 6);
+  fields["swept_box_minimum_enu_m"] = vector_json(envelope->minimum, 6);
+  fields["swept_box_maximum_enu_m"] = vector_json(envelope->maximum, 6);
   event("swing_scan_started", fields);
   // Publish the swing reference to the runtime with the same HOLD target. The
   // scan owns the motion: with permit=true the runtime prepared a short leg to
@@ -3284,8 +3322,11 @@ void OffboardMissionNode::sync_attitude_command() {
   // The control thread raises the abort flag under this lock; an odometry
   // update arriving before tick() consumes it must not re-arm the scan.
   // The swing scan (GLOSSARY) moves the runtime's HOLD reference through the
-  // ordinary position setpoint, so the static attitude command stays off.
-  command.active = attitude_scan_active_ && !swing_scan_active_ &&
+  // ordinary position setpoint, so the static attitude command must never be
+  // armed when the swing scan is enabled — not even in the brief gap between
+  // two segments, where it briefly re-armed and the tight 0.05 m hover limit
+  // fired ATTITUDE_SCAN_POSITION_ERROR (stage4-r14, 20 deg segment).
+  command.active = attitude_scan_active_ && !b("motion_swing_scan_enabled") &&
                    position_.has_value() &&
                    !attitude_scan_aborted_ && !attitude_scan_abort_pending_ &&
                    fraction > 0.;

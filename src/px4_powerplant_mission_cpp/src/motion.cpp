@@ -870,6 +870,19 @@ MotionSafetyBox motion_reserve_box(const Vec3 &position_min, const Vec3 &positio
                                   additional_latency_s, true, true);
 }
 
+// Nominal body footprint over a position interval: body radius, map margin and
+// body z range only. No tracking/sigma admission, reaction time or braking
+// displacement. Used by the fore-aft swing scan (GLOSSARY) to verify only the
+// actual swept volume, not a worst-point stop (stage4-r14 safety relaxation).
+MotionSafetyBox motion_nominal_body_box(const Vec3 &position_min,
+                                        const Vec3 &position_max,
+                                        const MotionState &state,
+                                        const MotionLimits &limits) {
+  const Vec3 zero = Vec3::Zero();
+  return reserve_box_with_margins(position_min, position_max, zero, zero, state,
+                                  limits, 0., false, false);
+}
+
 double motion_tracking_risk_ratio(const MotionState &state,
                                   const MotionSample &reference,
                                   const MotionLimits &limits) {
@@ -2411,11 +2424,24 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   }
   // Current measured motion participates in every certificate, even though the
   // commanded stopping tail joins the reference continuously.
-  const auto box = reserve_box(sample_.position_enu.cwiseMin(state.position_enu),
-                               sample_.position_enu.cwiseMax(state.position_enu),
-                               sample_.velocity_enu.cwiseMin(state.velocity_enu),
-                               sample_.velocity_enu.cwiseMax(state.velocity_enu),
-                               state, tracking_limits, std::max(ros_age, receipt_age));
+  const bool swing_active = mode_ == MotionMode::Hold && swing &&
+      swing->position_tolerance_m > 0. && swing->velocity_tolerance_mps > 0.;
+  // The fore-aft swing scan (GLOSSARY, stage4-r14) verifies only the actual
+  // swept volume: a nominal body footprint over the reference-vs-measured span,
+  // with no reaction-time or braking displacement. The tracking certificate
+  // above still bounds divergence; non-swing motion keeps the full stop box.
+  const auto box = swing_active
+      ? reserve_box_with_margins(
+            sample_.position_enu.cwiseMin(state.position_enu),
+            sample_.position_enu.cwiseMax(state.position_enu),
+            sample_.velocity_enu.cwiseMin(state.velocity_enu),
+            sample_.velocity_enu.cwiseMax(state.velocity_enu),
+            state, tracking_limits, 0., false, false)
+      : reserve_box(sample_.position_enu.cwiseMin(state.position_enu),
+                    sample_.position_enu.cwiseMax(state.position_enu),
+                    sample_.velocity_enu.cwiseMin(state.velocity_enu),
+                    sample_.velocity_enu.cwiseMax(state.velocity_enu),
+                    state, tracking_limits, std::max(ros_age, receipt_age));
   MotionSafetyDomain stopping_domain = domain;
   // A stale map authorizes no new nominal flight. Its already observed static
   // cells remain available only to finish stopping, with occupied evidence

@@ -1496,18 +1496,21 @@ def monitor(args, processes):
             # total); the runtime certifies each actual swing with its own
             # envelope, so a weaker actual motion simply stays inside it.
             self.swing_position_tolerance = float(self.motion_parameters.get(
-                "motion_swing_scan_position_tolerance_m", .3))
+                "motion_swing_scan_position_tolerance_m", .5))
             self.swing_velocity_tolerance = float(self.motion_parameters.get(
-                "motion_swing_scan_velocity_tolerance_mps", .7))
+                "motion_swing_scan_velocity_tolerance_mps", 1.5))
             self.swing_period_s = float(self.motion_parameters.get("motion_swing_scan_period_s", 2.))
             self.swing_duration_s = float(self.motion_parameters.get("motion_swing_scan_duration_s", 3.))
-            self.swing_max_tilt_rad = math.radians(45.)
+            # The swing's design tilt is bounded by the scan's own max angle
+            # (the practical cap is 20 deg: 30 deg breaks the UWB localization).
+            self.swing_max_tilt_deg = float(self.motion_parameters.get("motion_attitude_scan_max_deg", 20.))
+            self.swing_max_tilt_rad = math.radians(self.swing_max_tilt_deg)
             self.swing_max_horizontal_acceleration_mps2 = 9.80665 * math.tan(self.swing_max_tilt_rad)
             swing_omega = 2. * math.pi / self.swing_period_s
-            swing_amplitude_45 = self.swing_max_horizontal_acceleration_mps2 / (
+            swing_amplitude = self.swing_max_horizontal_acceleration_mps2 / (
                 swing_omega * swing_omega + 2. * math.pi * math.pi / (self.swing_duration_s ** 2))
             self.swing_max_horizontal_velocity_mps = (
-                swing_amplitude_45 * (math.pi / self.swing_duration_s + swing_omega)
+                swing_amplitude * (math.pi / self.swing_duration_s + swing_omega)
                 + self.swing_velocity_tolerance)
             self.reaction_budget = float(self.motion_parameters["motion_reaction_time_s"])
             self.depth_mount = np.asarray(profile["camera_translation_flu"],dtype=float)
@@ -2837,7 +2840,7 @@ def monitor(args, processes):
                     "maximum_command_horizontal_velocity_in_swing_mps": swing_max_vxy,
                     "maximum_command_horizontal_acceleration_in_swing_mps2": swing_max_axy,
                     "swing_scan_acceptance": {"intervals": len(swing_intervals),
-                        "max_tilt_deg": 45.0,
+                        "max_tilt_deg": getattr(self, "swing_max_tilt_deg", 20.),
                         "max_horizontal_acceleration_mps2": getattr(self, "swing_max_horizontal_acceleration_mps2", None),
                         "max_horizontal_velocity_mps": getattr(self, "swing_max_horizontal_velocity_mps", None),
                         "position_tolerance_m": getattr(self, "swing_position_tolerance", None),

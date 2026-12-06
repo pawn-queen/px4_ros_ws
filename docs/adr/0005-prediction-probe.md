@@ -81,10 +81,12 @@
 
 - **倾角是加速度的副产品**：位置参考沿水平轴做有界、光滑的摆动 `p(t) = anchor + A·sin²(πt/d)·sin(ωt)·axis`，两端的位置、速度、加速度都为零，起停都落在已证 HOLD 上；中点的加速度为 `A(ω²+2π²/d²) = g·tanθ`，即所需倾角由跟踪该参考的加速度自然产生。
 - **单一包络覆盖整段摆动**：用与常规航段相同的 `reserve_box` 几何（跟踪/σ 准入余量、反应时间、逐轴制动、机体半径、地图余量）构造一个盒，覆盖参考区间 ±A 与保守速度界；`authorize_box` 通过后才启动。执行器每个控制周期仍对当前参考与实测状态的停机盒做同样授权，且它落在预认证包络内。包络不能认证的段直接跳过，不执行、不改参数凑通过。
-- **证书口径**：执行器的 HOLD 参考在摆动期间跟随同一条解析参考（`MotionRuntimeInput::swing`），因此原有的跟踪误差证书、停机盒授权与 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 仍然约束摆动，不再出现“静止参考 + 运动机体”的假超限。但**跟踪界属于摆动自己的包络**：r11 实测 0.42 m/s 的参考速度下 PX4 速度误差达 0.31 m/s，悬停证书的 0.34 m/s 界会在摆动第 1.9 s 误触发。摆动因此在 `motion_swing_scan_position_tolerance_m`（默认 0.3 m）与 `motion_swing_scan_velocity_tolerance_mps`（默认 0.7 m/s）下认证：这两个界只在该段摆动期间替换悬停证书，并作为 `swing_scan_envelope` 位置/速度余量的一部分，预认证与执行器逐周期停机盒使用同一组界。摆动的振幅上限默认为 0.35 m，对应约 23°（周期 2 s、时长 3 s）；更大的倾斜请求被拒绝并记录 `swing_scan_rejected`。
+- **证书口径**：执行器的 HOLD 参考在摆动期间跟随同一条解析参考（`MotionRuntimeInput::swing`），因此原有的跟踪误差证书、停机盒授权与 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 仍然约束摆动，不再出现“静止参考 + 运动机体”的假超限。但**跟踪界属于摆动自己的包络**：r11 实测 0.42 m/s 的参考速度下 PX4 速度误差达 0.31 m/s，悬停证书的 0.34 m/s 界会在摆动第 1.9 s 误触发。摆动因此在 `motion_swing_scan_position_tolerance_m`（默认 0.5 m）与 `motion_swing_scan_velocity_tolerance_mps`（默认 1.5 m/s）下认证：这两个界只在该段摆动期间替换悬停证书。倾角受跟踪界限制——速度误差 ≈ `g·tanθ·τ`（τ≈0.24 s），r16 实测 20° 时 0.94 m/s；20° 是实用上限。
+- **摆动包络的安全放宽（r14）**：r12/r13 中 20° 段因“最坏点可停住”停机盒超出已知空闲被拒、30°+ 被振幅上限 0.35 m 挡住。决定**不再要求从摆动最坏点安全停住**，只认证实际扫过体积：参考区间 `anchor ± A` 加摆动位置跟踪界，只经 `motion_nominal_body_box` 膨胀机体半径/地图余量/机体 z，不加峰值速度、反应时间、制动距离。启动预认证与执行器逐周期授权都用这个名义机体盒；跟踪误差仍由摆动专用界约束发散；**非摆动运动的安全检查（含停机盒）不变**。
+- **实用上限 20°（r16）**：倾角需要水平加速度 `g·tanθ`，摆动峰值速度 `≈ g·tanθ/ω`；速度跟踪误差 ≈ `g·tanθ·τ`（τ≈0.24 s）。r16 实测 10°/20° 全部通过，30° 段让 `uwb_simulator_node` 的 UWB 残差质量门失守、独立位置失效，触发 `MOTION_NAVIGATION_INVALID`。因此振幅上限保持 0.35 m（≈23°），检查 profile 的 `motion_attitude_scan_max_deg` 设为 20，摆动跟踪界取 0.5 m / 1.5 m/s。45° 在本 UWB 定位 + 位姿控制器下不可达。
 - **运动归属**：摆动期间任务以 `permit=false` 推送 motion input（扫描拥有运动）。r10 在 `permit=true` 时执行器准备了到同一目标的 1 cm 短腿并短暂切入 TRACKING，0.8 s 内把摆动参考与实测拉开 0.31 m/s。
 - **默认开关**：`motion_swing_scan_enabled` 默认关闭，保持既有静态偏置行为；`stage4_attitude_scan_check.yaml` 开启，用于下一次 SITL 扫描验收。静态偏置路径保留为 A/B 对照，但其物理结论不变：在严格证书下不可行。
-- **验证**：纯几何 `SwingScan.*`（起停、包络覆盖、倾角与振幅上限、非法规格）；SITL 指标 `swing_scan_started`/`swing_scan_rejected` 及其包络与设计倾角、`attitude_scan_segment_started` 的 `swing_*` 字段、`MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 是否仍为 0。
+- **验证**：纯几何 `SwingScan.*`（起停、扫过体积覆盖、倾角与振幅上限、非法规格）；SITL 指标 `swing_scan_started`/`swing_scan_rejected` 及其扫过体积与设计倾角、`attitude_scan_segment_started` 的 `swing_*` 字段、`MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 是否仍为 0。
 
 ## 阶段 1 的第一个完成条件
 

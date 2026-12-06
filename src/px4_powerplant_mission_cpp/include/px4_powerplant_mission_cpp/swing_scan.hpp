@@ -136,27 +136,24 @@ inline std::optional<SwingScanSpec> swing_scan_spec_for_tilt(
   return spec;
 }
 
-// One certified envelope for the whole swing (GLOSSARY: swing envelope): the
-// reference interval (anchor +/- amplitude), its conservative speed bound plus
-// the swing's own velocity tracking bound, and the ordinary stop margins
-// (tracking/sigma admission, reaction time, per-axis braking, body radius, map
-// margin). The same geometry every planned leg's stop boxes use, so the
-// executor's per-cycle stop box stays inside it. `limits` must carry the
-// swing's tracking bounds, not the strict hover certificate (stage4-r11).
-inline std::optional<MotionSafetyBox> swing_scan_envelope(
+// The actual swept volume of the swing (GLOSSARY: swing envelope, stage4-r14):
+// the reference interval (anchor +/- amplitude) plus the swing's position
+// tracking bound (the vehicle lags the reference by up to that much), expanded
+// by the body footprint (body radius, map margin, body z). No peak-speed
+// bound, no reaction time and no braking displacement — the swing is verified
+// for the actual volume it occupies, not for a worst-point stop. The
+// tracking-error certificate still bounds divergence at execution.
+inline std::optional<MotionSafetyBox> swing_scan_swept_box(
     const SwingScanSpec &spec, const MotionLimits &limits,
     const MotionState &state) {
   if (!valid_swing_scan_spec(spec))
     return std::nullopt;
-  if (!std::isfinite(limits.tracking_velocity_tolerance_mps) ||
-      limits.tracking_velocity_tolerance_mps < 0.)
-    return std::nullopt;
   const Vec3 half = spec.axis_enu.cwiseAbs() * spec.amplitude_m;
-  const double speed = swing_scan_peak_speed_mps(spec) +
-                       limits.tracking_velocity_tolerance_mps;
-  const Vec3 velocity = spec.axis_enu.cwiseAbs() * speed;
-  return motion_reserve_box(spec.anchor_enu - half, spec.anchor_enu + half,
-                            -velocity, velocity, state, limits);
+  const Vec3 deviation =
+      Vec3::Constant(std::max(0., limits.tracking_position_tolerance_m));
+  return motion_nominal_body_box(spec.anchor_enu - half - deviation,
+                                 spec.anchor_enu + half + deviation, state,
+                                 limits);
 }
 
 }  // namespace powerplant

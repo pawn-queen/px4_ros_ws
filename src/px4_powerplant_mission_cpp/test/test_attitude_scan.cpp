@@ -186,33 +186,42 @@ TEST(SwingScan, DesignTiltIsReachedByTheAcceleration) {
   EXPECT_NEAR(peak, expected, .05 * expected);
 }
 
-TEST(SwingScan, OneEnvelopeCoversTheWholeSwing) {
+TEST(SwingScan, SweptBoxCoversOnlyTheActualSwing) {
   const auto spec = swing();
   const auto state = swing_state(spec.anchor_enu);
-  const MotionLimits limits;
-  const auto envelope = swing_scan_envelope(spec, limits, state);
-  ASSERT_TRUE(envelope);
-  ASSERT_TRUE(envelope->reference_minimum.allFinite());
-  // Every reference sample is inside the reference box the envelope proved.
+  MotionLimits limits;
+  limits.tracking_position_tolerance_m = 0.3;
+  // The swept box is the reference volume plus the swing's position tracking
+  // deviation plus the body footprint; it must NOT include reaction-time or
+  // braking displacement (stage4-r14).
+  const auto box = swing_scan_swept_box(spec, limits, state);
+  ASSERT_TRUE(box);
+  ASSERT_TRUE(box->reference_minimum.allFinite());
   for (int i = 0; i <= 300; ++i) {
     const auto ref = swing_scan_reference(spec, spec.duration_s * i / 300.);
     for (int axis = 0; axis < 3; ++axis) {
-      EXPECT_GE(ref.position_enu[axis], envelope->reference_minimum[axis] - 1e-9);
-      EXPECT_LE(ref.position_enu[axis], envelope->reference_maximum[axis] + 1e-9);
+      EXPECT_GE(ref.position_enu[axis], box->reference_minimum[axis] - 1e-9);
+      EXPECT_LE(ref.position_enu[axis], box->reference_maximum[axis] + 1e-9);
     }
   }
-  // The envelope includes the body and map margins, not just the reference.
   const double margin = limits.body_radius_m + limits.map_margin_m;
-  EXPECT_LE(envelope->minimum.x(), envelope->reference_minimum.x() - margin + 1e-9);
-  EXPECT_GE(envelope->maximum.x(), envelope->reference_maximum.x() + margin - 1e-9);
-  // It must reach well beyond the anchor because the swing has to be stopped.
-  EXPECT_GT(envelope->maximum.x() - spec.anchor_enu.x(), spec.amplitude_m);
+  EXPECT_LE(box->minimum.x(), box->reference_minimum.x() - margin + 1e-9);
+  EXPECT_GE(box->maximum.x(), box->reference_maximum.x() + margin - 1e-9);
+  // The box is the body footprint over the reference sweep plus the position
+  // tracking deviation, with no braking tail.
+  const double extent = spec.amplitude_m + limits.tracking_position_tolerance_m + margin;
+  EXPECT_NEAR(box->maximum.x() - spec.anchor_enu.x(), extent, 1e-6);
+  EXPECT_NEAR(box->minimum.x() - spec.anchor_enu.x(), -extent, 1e-6);
 }
 
 TEST(SwingScan, SpecForTiltRespectsTheAmplitudeBound) {
+  // 20 deg single-sided fits under the 0.35 m bound (~23 deg cap, stage4-r16);
+  // 30 deg does not (A(20) ~= 0.296 m, A(30) ~= 0.47 m at period 2 s, 3 s).
   EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 10. * pi / 180.,
                                        2.0, 3.0, .35));
-  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 45. * pi / 180.,
+  EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 20. * pi / 180.,
+                                       2.0, 3.0, .35));
+  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 30. * pi / 180.,
                                         2.0, 3.0, .35));
   EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 0.,
                                         2.0, 3.0, .35));

@@ -253,15 +253,18 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_swing_scan_period_s", 2.0);
   n.declare_parameter<double>("motion_swing_scan_duration_s", 3.0);
   // Certified amplitude bound. The tilt is a = A*omega^2 = g*tan(tilt), so the
-  // bound also caps the reachable tilt (about 19 deg at the default period).
+  // bound caps the reachable tilt: 0.35 m covers ~23 deg single-sided
+  // (A = g*tan20/(omega^2+2*pi^2/d^2) ~= 0.296 m at period 2 s, duration 3 s).
+  // The scan-check profile caps the sweep at 20 deg (stage4-r16: 30 deg breaks
+  // the UWB localization), so a larger amplitude is never requested.
   n.declare_parameter<double>("motion_swing_scan_max_amplitude_m", 0.35);
-  // The swing's own tracking bounds (GLOSSARY: swing envelope). A strict hover
-  // certificate cannot gate a 0.5 Hz, g*tan(tilt) reference: stage4-r11 saw a
-  // 0.31 m/s velocity error on a ~0.42 m/s reference. These bounds are part of
-  // the single certified envelope, which covers the reference plus them plus
-  // the stop from any admissible state.
-  n.declare_parameter<double>("motion_swing_scan_position_tolerance_m", 0.3);
-  n.declare_parameter<double>("motion_swing_scan_velocity_tolerance_mps", 0.7);
+  // The swing's own tracking bounds (GLOSSARY: swing envelope). The tilt is
+  // the reference acceleration g*tan(tilt); the PX4 position controller lags
+  // it by ~0.24 s, so the velocity error scales as g*tan(tilt)*lag. stage4-r16
+  // measured 0.27 m / 0.94 m/s at 20 deg (the practical cap; 30 deg breaks the
+  // UWB localization). These bounds cover that with margin.
+  n.declare_parameter<double>("motion_swing_scan_position_tolerance_m", 0.5);
+  n.declare_parameter<double>("motion_swing_scan_velocity_tolerance_mps", 1.5);
   n.declare_parameter<double>("initial_scan_move_length_m", .3);
   n.declare_parameter<double>("initial_scan_move_wait_s", 4.);
   n.declare_parameter<bool>("explore_topology_enabled", true);

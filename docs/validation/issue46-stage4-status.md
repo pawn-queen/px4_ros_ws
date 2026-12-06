@@ -100,6 +100,13 @@
    - **r13（2026-12-06，`log/issue46/stage4-r13`）**：摆动 4 个 10° 段完成、12 段被安全拒绝，sweep 正常结束；验收层摆动豁免生效——`measured_tracking_within_[axis_]uncertainty_bounds`、`command_velocity_limits`、`command_acceleration_limits` 全部通过（`swing_scan_acceptance`：4 区间、±45°、9.81 m/s²、4.11 m/s、0.3 m/0.7 m/s）；`actual_physical_contacts_verified` **通过（非预期接触 0）**。返航在 433.7 s 启动，465.07 s 准入窗口到期：后撤 0 次（保守预算下 8 个已证停点均不可认证）、兜底柱体腿也未认证（该版本还没记录拒绝原因，现补 `return_column_landing_leg_rejected`），任务以 fault 结束；PX4 原地降落安全（接触分类均为允许支撑）。失败检查仅剩 3 项 runner 侧反应预算、`no_mission_fault`、`actual_return_home_stopped_before_landing`。
    - **仍未解决（设计层）**：深站位的返航可认证性——当站位到 home/柱体的走廊在地图更新后不再 known-free 时，严格证书下既无返航、无后撤、也无柱体降落腿，兜底只能 fault。下一步方向：返航储备监控（持续复核当前站位的返航/后撤证据，在其失效前提前撤退），而不是等到返航触发后再找路。
 
+13. **摆动封套去除与 20° 实用上限（r14–r21，2026-12-07）**
+   - **封套去除**：`swing_scan_envelope`（最坏点可停住的停机盒）替换为 `swing_scan_swept_box`（实际扫过体积 = 参考区间 `anchor ± A` + 位置跟踪界，经 `motion_nominal_body_box` 只膨胀机体/地图/机体 z，不加峰值速度、反应时间、制动距离）。执行器摆动期间的逐周期盒也用名义机体盒；`motion_nominal_body_box` 新增于 motion.hpp/motion.cpp。
+   - **振幅上限与跟踪界**：`motion_swing_scan_max_amplitude_m` 保持 0.35 m（≈23°）；摆动跟踪界 `motion_swing_scan_position_tolerance_m` 0.5 m、`velocity_tolerance_mps` 1.5 m/s。检查 profile `motion_attitude_scan_max_deg` 设为 **20**（30° 起 UWB 定位失稳）。
+   - **四个运行时修复**（r14–r21 逐次暴露）：① 摆动期间静态姿态命令永不武装（`sync_attitude_command` 加 `!motion_swing_scan_enabled`，否则段间窗口以 0.025 m 悬停门槛触发 `ATTITUDE_SCAN_POSITION_ERROR`）；② 开始余量相对摆动自身跟踪界（否则 0.025 m 门槛使 sweep 被跳过）；③ sweep 结束保持宽松界直到停稳且进入严格 `motion_tracking_position_tolerance_m`（0.1 m）；④ 摆动锚点用 HOLD 参考 `motion_target_` 而非实测位置（消除清参考时的跳变）。
+   - **r21（`log/issue46/stage4-r21`）**：sweep 的 10°/20° 共 8 段全部启动、0 拒绝、0 中止、无 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`、无 `MOTION_NAVIGATION_INVALID`，`attitude_scan_sweep_finished` 正常结束，摆动阶段无 fault。
+   - **物理限制**：倾角 = 水平加速度 `g·tanθ`，速度误差 ≈ `g·tanθ·τ`（τ≈0.24 s）；20° 实测 0.27 m / 0.94 m/s，30° 段让 UWB 残差质量门失守（`MOTION_NAVIGATION_INVALID`）。45° 需 ≈9.8 m/s²、峰值 ≈3.4 m/s，在当前 UWB 定位 + x500 位姿控制器下不可达；20° 是实用上限，已是相对 r4 静态偏置（约 4°）的明显改善。
+
 ## 二、SITL 证据矩阵
 
 所有运行均带 `--prediction-probe-calibration`，日志在 HP `~/px4_ros_ws/log/issue46/`。

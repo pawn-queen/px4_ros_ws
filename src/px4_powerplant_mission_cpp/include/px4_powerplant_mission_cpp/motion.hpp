@@ -382,6 +382,13 @@ MotionSafetyBox motion_reserve_box(const Vec3 &position_min, const Vec3 &positio
                                    const Vec3 &velocity_min, const Vec3 &velocity_max,
                                    const MotionState &state, const MotionLimits &limits,
                                    double additional_latency_s = 0.);
+// Nominal body footprint (body radius + map margin + body z) over a position
+// interval: no tracking/sigma admission, reaction time or braking. Used by the
+// fore-aft swing scan to verify only the actual swept volume.
+MotionSafetyBox motion_nominal_body_box(const Vec3 &position_min,
+                                        const Vec3 &position_max,
+                                        const MotionState &state,
+                                        const MotionLimits &limits);
 // Plan profile (GLOSSARY): per-thread motion-envelope proof counters. They are
 // diagnostic only; reading them never changes which motion is authorized.
 struct MotionProofCounters {
