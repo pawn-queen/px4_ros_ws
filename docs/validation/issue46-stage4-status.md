@@ -137,6 +137,12 @@
    - **r31（`log/issue46/stage4-r31`）**：步长恢复 1.95/1.27/1.99/2.0/2.0 m（之后 0.5–0.8 m 为绕行短段）；selected 9、**observed 2**（r29 为 0）、11 段腿、0 fault、非预期接触 0；ROI bottleneck 观察开始 1 次（r29 为 0）；3 次站点期限后返航。**本地步长问题已解决**。剩余限制：ROI 接入一次规划耗时 7–23 s（frontier 4–12 s + certified_time 3–8 s）对 30 s 站点窗口的挤压，以及 ROI bottleneck 观察的直线接近腿。
    - 验收侧 `actual_takeoff_and_two_second_stable_hover` 在 r29/r30/r31 失败：实测悬停连续低速段 1.94 s（阈值 2.0 s，r26 恰为 2.0 s；最大速度 0.077 m/s 仍 <0.08），是悬停噪声的边际测量，非本轮代码改动；`sampled_tracking_certificates_available` 因 15570 个导航样本中 1 个未配对跟踪证书而失败。
 
+18. **探索规划 churn 与 ROI bottleneck 观察（r32–r34，2026-12-08）**
+   - **问题 1（规划 churn）**：r31 有 10 次 `explore_plan_rejected: stopping_envelope_evidence_changed`。`plan_changes_relevant` 用 `explore_route_evidence->outbound_footprint`（严格停止包络，含制动尾部）判断计划失效；机体接近厂区时，制动尾部内的新 occupied 格不断出现，计划每 5–20 s 作废。修复：任务侧 outbound 证明改用 EXPLORE 名义包络（与执行器 C 一致），返程证明保持严格。**r32：outbound 侧 `stopping_envelope_evidence_changed` 0 次**，selected 19、observed 5、20 段腿、0 fault、0 非预期接触；返程在 home 停稳后落地。
+   - **问题 2（bottleneck 观察）**：r29–r32 的 `roi_bottleneck_observation_unavailable`（`observation_candidates:0`、`scan_motion_proofs:0`）。bottleneck 位于 ROI 顶部附近（r32: dist 2.25–2.75 m、centroid z 7.12，ROI z 3.5–7.0），扫描位形围绕其安全接近格生成；接近腿用严格证书，机体扫过贴 ROI 未知格 → 全拒。修复：观察接近腿改用 EXPLORE 名义包络（C），与执行器一致；另在 bottleneck 超出传感器范围时先按已知 free 路径向 anchor 走一段（`roi_bottleneck_anchor_route`，本场景 bottleneck 近，未触发）。**r34：`roi_bottleneck_observation_started` 2 次**（r32 为 0）、`unavailable` 1 次。
+   - **r33**：初扫首段偶发失败（planner 10 个候选的返程后段 UNKNOWN，`initial_departure` 为空），未进 EXPLORE——既有偶发问题，与本次改动无关。
+   - **剩余**：r34 仍有 4 次 `stopping_envelope_evidence_changed`，来自**返程 footprint**（保持严格，属安全属性）；站点窗口（30 s）在连续重规划下仍会到期 → 返程；r34 经兜底降落腿在柱体内落地（0 非预期接触）。
+
 ## 二、SITL 证据矩阵
 
 所有运行均带 `--prediction-probe-calibration`，日志在 HP `~/px4_ros_ws/log/issue46/`。

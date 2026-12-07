@@ -651,6 +651,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   }
   auto limits = motion_limits();
   limits.robust_airborne_admission = airborne_admission_enabled() || initial_scan;
+  const double nominal_sweep_margin = d("motion_nominal_sweep_margin_m");
   const double minimum_leg = d("target_acceptance_m") + map.resolution;
   const double settle = d("motion_settle_dwell_s");
   const double observation_wait = c.viewpoint_dwell_s + d("initial_scan_heading_timeout_s");
@@ -674,6 +675,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                    rebuild_topology, previous_topology, inspection_session,
                    rgb_camera, domain, state, limits,
                    capture_cost, domain_revision, roi_revision, minimum_leg, settle, observation_wait,
+                   nominal_sweep_margin,
                    retry = std::move(retry), initial_scan, initial_anchor, attempted_scan_poses,
                    scan_yaw_rate, reverse_backup_enabled,
                    access_available, prediction_probe, pc, rays](const auto &token) mutable {
@@ -916,8 +918,24 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         auto decision = select(pruned);
         profile.frontier_s = since(stage_ns) - profile.access_s;
         const auto evidence = [&](const ExplorationPlan &view) {
+          // The outbound certificate is the EXPLORE tracking-leg nominal
+          // envelope (GLOSSARY, stage4-r27): the same envelope the executor
+          // proves and uses for the per-cycle box. With the strict stop
+          // envelope here every newly observed plant surface inside the
+          // braking tail invalidated the plan (stage4-r31: 10
+          // stopping_envelope evidence rejections). The return proof stays
+          // strict.
+          auto nominal_limits = limits;
+          nominal_limits.nominal_swept_envelope = true;
+          nominal_limits.nominal_sweep_margin_m = nominal_sweep_margin;
+          nominal_limits.collect_admission_blockage = false;
+          const double proof_age_s = c.rolling_continuation ? -1. : input_age_s;
+          auto go = airborne_route_time(domain, state, view.full_path_xyz,
+                                        state.yaw_rad, view.goal_yaw_rad, false,
+                                        nominal_limits, c.max_local_path_m,
+                                        minimum_leg, settle, cancelled, proof_age_s);
           return std::pair(
-              certified_time(view.full_path_xyz, state.yaw_rad, view.goal_yaw_rad, false),
+              std::move(go),
               certified_time(view.return_path_xyz, view.goal_yaw_rad, view.goal_yaw_rad, true));
         };
         std::optional<std::pair<AirborneRouteTime, AirborneRouteTime>> proofs;
@@ -1156,6 +1174,14 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         out.predicted_scan_poses = poses.size();
         auto scan_limits = limits;
         scan_limits.collect_admission_blockage = false;
+        // The observation approach is an EXPLORE tracking leg: certify it with
+        // the same nominal swept envelope (GLOSSARY, stage4-r27) the executor
+        // proves for the per-cycle box. stage4-r29/r31: every scan-pose
+        // approach was rejected by the strict envelope around a bottleneck
+        // that sits next to unknown ROI cells (outbound first-leg
+        // UNKNOWN_MOTION_ENVELOPE).
+        scan_limits.nominal_swept_envelope = true;
+        scan_limits.nominal_sweep_margin_m = nominal_sweep_margin;
         if (initial_scan)
           scan_limits.max_yaw_rate_radps = std::min(scan_limits.max_yaw_rate_radps, scan_yaw_rate);
         std::array<unsigned, 3> trials{};
@@ -1859,6 +1885,29 @@ void OffboardMissionNode::prepare_explore() {
           roi_bottleneck_cells_.clear();
         }
         return;
+      }
+      // The ROI-route bottleneck can sit beyond observation range from the
+      // current station: the scan poses generated around its safe approach
+      // cell then have no certifiable straight approach and the stationary
+      // attitude sweep finds no valid attitude (stage4-r29/r31:
+      // observation_candidates 0, scan_action_skipped no_valid_attitude).
+      // Step toward that anchor through the normal known-free local route
+      // first; once inside sensor range the observation is attempted again.
+      if (!roi_bottleneck_cells_.empty() && roi_bottleneck_anchor_ &&
+          (*position_ - *roi_bottleneck_anchor_).norm() >
+              std::max(1., config().sensor_range_m)) {
+        const auto anchor_path = plan_known_free_path(
+            planning_domain_map(), *position_, *roi_bottleneck_anchor_, config());
+        if (set_local_route(anchor_path, config().max_local_path_m)) {
+          auto fields = object();
+          fields["anchor_enu_m"] = vector_json(*roi_bottleneck_anchor_, 6);
+          fields["distance_m"] =
+              number((*position_ - *roi_bottleneck_anchor_).norm(), 3);
+          fields["unknown_count"] =
+              integer(int64_t(roi_bottleneck_cells_.size()));
+          event("roi_bottleneck_anchor_route", fields);
+          return;
+        }
       }
       if (!roi_bottleneck_cells_.empty()) {
         auto fields = object();
