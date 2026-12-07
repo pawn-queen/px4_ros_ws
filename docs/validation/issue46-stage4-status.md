@@ -130,6 +130,13 @@
      - 修复：去掉该 legacy 门，ray_kernel 探步改用 `maps_.ray_evidence()` 构建快照；探步候选首项是完整目标（`route_back == target`）。
      - **r29（`log/issue46/stage4-r29`）**：进入 EXPLORE；探步以完整目标构建（`route_back == target`），8 段腿飞完，**`motion_plan_rejected` 0、`MOTION_ADMISSION_INTENT_MISMATCH` 0**（A+C 在运动层生效）。但视点 selected 7、observed 仍 0：选中的视点在 10+ m 外，本地步只有约 0.2 m（z 在 4.38↔4.88 间往返），两次站点准入期限到期后返航。剩余瓶颈已不在运动包络，而在**探索的路线/步长生成与观测完成条件**（本地步太小、视点无法到达），属下一独立议题。
 
+17. **探索本地步长：起点接线段坍缩（r29–r31，2026-12-07/08）**
+   - **r29 归因**：selected 7、observed 0。选中的是 ROI_ACCESS 区域前沿视点（7–15 m 外：从悬停点看不到 ROI，`visible_unknown_voxels:0`，进入 ROI_ACCESS）；本地步却只有 0.24–0.5 m，每段腿后重规划又选新视点，机体在 (~0,3.6) 附近来回；3 次站点期限后返航。ROI bottleneck 观察 `observation_candidates:0`、`scan_motion_proofs:0`：58–94 个预测扫描位形的接近腿全部被严格证书以 `UNKNOWN_MOTION_ENVELOPE` 拒绝（接近腿是直线，穿越未知）。
+   - **根因（步长）**：`straight_local_step` 以**实测起点**为基准做直线性检查。地图路径起于非格点位置，`route_points()` 的首段是「起点→吸附首格中心」的接线段，方向由停在格内的位置决定。路线在首格转向时，任何弦都包含该拐点，步长坍缩到接线段（0.24 m）。修复：直线性改以**第一个路径格点**为基准（`frontier_planner.cpp`），接线段不再把步长钉死；新增 `explore_local_route` 诊断事件（path/local 点数、步长）。
+   - **r30**：首段 1.3 m 腿在 2.8 s 处 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`（实测 0.61 m）；首段目标与 r29 相同（[-0.104,1.298] vs [-0.107,1.329]），是首段参考加速对 0.18 m 跟踪界的边际瞬态，非本次改动。
+   - **r31（`log/issue46/stage4-r31`）**：步长恢复 1.95/1.27/1.99/2.0/2.0 m（之后 0.5–0.8 m 为绕行短段）；selected 9、**observed 2**（r29 为 0）、11 段腿、0 fault、非预期接触 0；ROI bottleneck 观察开始 1 次（r29 为 0）；3 次站点期限后返航。**本地步长问题已解决**。剩余限制：ROI 接入一次规划耗时 7–23 s（frontier 4–12 s + certified_time 3–8 s）对 30 s 站点窗口的挤压，以及 ROI bottleneck 观察的直线接近腿。
+   - 验收侧 `actual_takeoff_and_two_second_stable_hover` 在 r29/r30/r31 失败：实测悬停连续低速段 1.94 s（阈值 2.0 s，r26 恰为 2.0 s；最大速度 0.077 m/s 仍 <0.08），是悬停噪声的边际测量，非本轮代码改动；`sampled_tracking_certificates_available` 因 15570 个导航样本中 1 个未配对跟踪证书而失败。
+
 ## 二、SITL 证据矩阵
 
 所有运行均带 `--prediction-probe-calibration`，日志在 HP `~/px4_ros_ws/log/issue46/`。

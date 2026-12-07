@@ -539,6 +539,20 @@ bool OffboardMissionNode::set_local_route(const Path &path, double limit) {
     explore_wait_ = "MOTION_PLAN_UNAVAILABLE: EMPTY_LOCAL_ROUTE";
     return false;
   }
+  if (phase_ == Phase::Explore) {
+    // Stage4-r29 diagnosis: the ROI-access local step collapsed to ~0.24 m.
+    // Log the planned route and the chosen local step so the truncation
+    // (path points vs. straight_local_step) is attributable.
+    auto fields = object();
+    fields["path_points"] = integer(int64_t(actual.size()));
+    fields["local_points"] = integer(int64_t(local.size()));
+    fields["step_m"] = number((local.back() - local.front()).norm(), 3);
+    auto head = array();
+    for (size_t i = 0; i < local.size() && i < 4; ++i)
+      head.append(vector_json(local[i], 3));
+    fields["local_head_enu_m"] = head;
+    event("explore_local_route", fields);
+  }
   route_origin_ = *position_;
 
   if (local.size() > 1)

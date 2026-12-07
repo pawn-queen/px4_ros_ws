@@ -492,4 +492,26 @@ TEST(P1Planner, CandidateCapDoesNotPretendToProveGlobalBudgetFailure) {
   EXPECT_FALSE(result.plan);
   EXPECT_EQ(result.failure, PlanningFailure::NoLocalCandidate);
 }
+// stage4-r30: the measured start is off-grid, so the first path point is a
+// connector whose direction is not part of the route. The straight step must
+// be measured from that first route point, not from the connector, otherwise
+// every plan collapses to the connector (observed 0.24 m local steps).
+TEST(P1Planner, StraightLocalStepIgnoresTheStartConnector) {
+  const Path path{Vec3(.30, .125, 2.125), Vec3(0., .125, 2.125),
+                  Vec3(0., .875, 2.125)};
+  const auto step = straight_local_step(path, 2., .05);
+  ASSERT_EQ(step.size(), 2u);
+  EXPECT_NEAR(step.front().x(), .30, 1e-9);
+  EXPECT_NEAR(step.back().x(), 0., 1e-9);
+  EXPECT_NEAR(step.back().y(), .875, 1e-9);
+}
+
+TEST(P1Planner, StraightLocalStepStopsAtARealTurn) {
+  const Path path{Vec3(0., 0., 2.), Vec3(0., .25, 2.), Vec3(0., .75, 2.),
+                  Vec3(.75, .75, 2.), Vec3(1.5, .75, 2.)};
+  const auto step = straight_local_step(path, 2., .05);
+  ASSERT_EQ(step.size(), 2u);
+  EXPECT_NEAR(step.back().x(), 0., 1e-9);
+  EXPECT_NEAR(step.back().y(), .75, 1e-9);
+}
 } // namespace powerplant

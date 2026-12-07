@@ -438,16 +438,23 @@ Path straight_local_step(const Path &path, double limit, double lateral_m) {
   auto local = local_segment(path, limit);
   if (local.size() <= 2)
     return local;
-  const Vec3 anchor = local.front();
+  const Vec3 start = local.front();
+  // local[1] is the snapped start-cell centre produced by route_points(). The
+  // segment start -> local[1] is a connector whose direction is set by where
+  // the vehicle stopped inside that cell, not by the route. Measuring
+  // straightness from local[1] keeps the step along the route instead of
+  // collapsing every plan to that connector (stage4-r29: 0.24 m local steps
+  // toward 10 m ROI-access viewpoints).
+  const Vec3 anchor = local[1];
   const double tolerance = std::max(0., lateral_m);
   size_t keep = local.size() - 1;
-  for (; keep > 1; --keep) {
+  for (; keep > 2; --keep) {
     const Vec3 chord = local[keep] - anchor;
     const double length = chord.norm();
     if (length < 1e-6)
       continue;
     bool straight = true;
-    for (size_t i = 1; i < keep; ++i) {
+    for (size_t i = 2; i < keep; ++i) {
       const Vec3 offset = local[i] - anchor;
       const double t = offset.dot(chord) / (length * length);
       if (!std::isfinite(t) || (offset - t * chord).norm() > tolerance) {
@@ -458,7 +465,7 @@ Path straight_local_step(const Path &path, double limit, double lateral_m) {
     if (straight)
       break;
   }
-  return {anchor, local[keep]};
+  return {start, local[keep]};
 }
 Path local_segment(const Path &path, double limit) {
   if (path.empty())
