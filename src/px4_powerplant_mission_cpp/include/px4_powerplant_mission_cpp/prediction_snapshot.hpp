@@ -47,6 +47,11 @@ struct PredictionConfig {
   double lidar_vertical_weight = .5;
   // Declared safe region cells (not observed occupied) count as observed free.
   std::optional<DeclaredSafeRegion> safe_region;
+  // Relaxed connectivity (ADR-0005 §14/§16 amendment, stage4-r27): a predicted
+  // cell with its own free ray evidence is authorized even when no free path
+  // connects it to observed free. SITL failure cells are unknown pockets with
+  // no free corridor, so the connectivity gate otherwise authorizes nothing.
+  bool allow_disconnected_free_evidence = true;
 };
 
 struct PredictionCell {
@@ -385,7 +390,11 @@ inline ProbeAuthorization authorize_probe_box(
           out.failed_key = k;
           return out;
         }
-        if (!cell->connected_to_observed_free) {
+        // Relaxed connectivity (stage4-r27): its own free ray evidence plus a
+        // below-threshold bound is accepted; the connectivity search is skipped
+        // because failure cells sit in unknown pockets with no free corridor.
+        if (!cell->connected_to_observed_free &&
+            !(c.allow_disconnected_free_evidence && cell->free_evidence > 0.)) {
           out.reason = "DISCONNECTED_PROBE_ENVELOPE";
           out.failed_key = k;
           out.failed_prediction = cell;

@@ -67,6 +67,12 @@ struct PlanResult {
     std::shared_ptr<const PredictionSnapshot> ray_prediction;
   };
   std::optional<Observation> observation;
+  std::optional<RoiBottleneck> bottleneck;
+  bool bottleneck_probed = false;
+  std::string bottleneck_reason;
+  size_t observation_candidate_count = 0;
+  size_t observation_pose_attempts = 0;
+  size_t observation_pose_unknown = 0;
   struct Approach {
     Vec3 goal;
     double yaw_rad, required_s;
@@ -305,6 +311,17 @@ private:
   int64_t roi_access_last_steady_ = 0;
   size_t roi_unknown_remaining_ = 0;
   int64_t roi_count_revision_ = 0;
+  // Last time the ROI unknown count actually fell. A stalled count is the
+  // trigger for proactive ROI_ACCESS; failure-only entry is too weak.
+  int64_t roi_progress_stamp_ns_ = 0;
+  size_t roi_progress_count_ = 0;
+  int64_t roi_bottleneck_stamp_ns_ = 0;
+  Keys roi_bottleneck_cells_;
+  Keys roi_bottleneck_exclude_;
+  std::optional<Vec3> roi_bottleneck_anchor_;
+  Keys roi_bottleneck_observed_;
+  size_t roi_bottleneck_attempts_ = 0;
+  mutable std::string roi_access_trigger_;
   KeyMap<size_t> roi_recent_observations_;
   mutable std::optional<TaskRoi> configured_task_roi_;
   mutable std::array<double, 3> configured_roi_access_policy_{{NAN, NAN, NAN}};
@@ -459,6 +476,7 @@ private:
   bool begin_initial_scan_descent();
   bool begin_attitude_scan_sweep();
   bool begin_scan_action(PlanResult &);
+  bool update_bottleneck_scan_action();
   bool update_attitude_scan_sweep();
   // Fore-aft swing scan (GLOSSARY): one certified swing segment. The start
   // builds the swing from the requested tilt and refuses it unless its single
@@ -654,6 +672,7 @@ private:
   TaskRoi roi_access_region() const;
   void update_roi_access_budget();
   void set_roi_mode(TaskRoiMode);
+  void record_roi_count(size_t count, int64_t revision);
   void reset_roi_task();
   const PlanningMap &planning_domain_map() const;
   void invalidate_inspection_calibration(const std::string &);

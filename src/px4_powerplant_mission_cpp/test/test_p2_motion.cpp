@@ -2998,6 +2998,27 @@ TEST(P2ScanAction, RayGainReordersVisibleTargetsWithoutExpandingTheEnvelope) {
   EXPECT_EQ(action.cell, height_gap);
 }
 
+TEST(MotionSafetyDomain, DeclaredSafeRegionAuthorizesAdditionalCorridorBox) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = {key(Vec3(-2, -2, -1), .25), key(Vec3(8, 8, 2), .25)};
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 3;
+  DeclaredSafeRegion region;
+  region.minimum = Vec3(-1, -1, -.5);
+  region.maximum = Vec3(1, 1, 1.5);
+  region.additional.emplace_back(Vec3(5, 5, 0), Vec3(7, 7, 1.5));
+  domain.safe_region = region;
+  std::string reason;
+  const MotionSafetyBox corridor{Vec3(5.4, 5.4, .4), Vec3(5.9, 5.9, .8)};
+  EXPECT_TRUE(motion_box_is_authorized(domain, corridor, 100000, &reason));
+  const MotionSafetyBox outside{Vec3(4, 4, .4), Vec3(4.5, 4.5, .8)};
+  EXPECT_FALSE(motion_box_is_authorized(domain, outside, 100000, &reason));
+  map->occupied.insert(key(Vec3(5.6, 5.6, .6), .25));
+  EXPECT_FALSE(motion_box_is_authorized(domain, corridor, 100000, &reason));
+}
 TEST(MotionSafetyDomain, DeclaredSafeRegionAuthorizesUnobservedAir) {
   auto map = std::make_shared<PlanningMap>();
   map->resolution = .25;
@@ -3389,4 +3410,37 @@ TEST(P2MotionAdmission, CertifiedTimeMemoReturnsTheIdenticalProofOncePerExactKey
     throw PlanningCancelled();
   }), PlanningCancelled);
   EXPECT_EQ(memo.size(), 5u);
+}
+
+// stage4-r27: EXPLORE tracking legs certify the actual body sweep plus the
+// measured tracking error (nominal_swept_envelope), so a narrow known-free
+// corridor whose unknown ring is only touched by the tracking/sigma admission
+// margin or the braking tail is authorized. The strict stop envelope still
+// rejects the same leg.
+TEST(P2Motion, NominalSweptEnvelopeCertifiesTheBodySweepOnly) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-8, -8, -8}, Key{12, 8, 16}};
+  // Narrow known-free corridor: y and z admit the body+map footprint plus the
+  // nominal margin, but not the tracking/sigma admission margin.
+  for (int x = -3; x <= 8; ++x)
+    for (int y = -2; y <= 1; ++y)   // [-0.5, 0.5]
+      for (int z = 6; z <= 10; ++z) // [1.5, 2.75]
+        map->free.insert(Key{x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 7;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  MotionState state = state_at(Vec3(0, 0, 2));
+  state.position_sigma_m = .06;
+  MotionLimits strict;
+  const Path path{Vec3(0, 0, 2), Vec3(1, 0, 2)};
+  EXPECT_FALSE(build_motion_plan(domain, state, path, 0., strict).plan);
+  MotionLimits nominal = strict;
+  nominal.nominal_swept_envelope = true;
+  nominal.nominal_sweep_margin_m = .05;
+  const auto plan = build_motion_plan(domain, state, path, 0., nominal);
+  ASSERT_TRUE(plan.plan) << plan.reason;
 }

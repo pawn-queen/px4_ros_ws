@@ -169,7 +169,27 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("safe_region_max_y_m", 3.0);
   n.declare_parameter<double>("safe_region_min_z_m", -2.0);
   n.declare_parameter<double>("safe_region_max_z_m", 2.0);
+  // Optional operator-declared ROI access corridor (anchor-relative AABB).
+  // It is additional declared evidence, never a licence to ignore occupied.
+  n.declare_parameter<bool>("roi_corridor_enabled", false);
+  n.declare_parameter<double>("roi_corridor_min_x_m", -3.0);
+  n.declare_parameter<double>("roi_corridor_max_x_m", 3.0);
+  n.declare_parameter<double>("roi_corridor_min_y_m", -3.0);
+  n.declare_parameter<double>("roi_corridor_max_y_m", 3.0);
+  n.declare_parameter<double>("roi_corridor_min_z_m", -2.0);
+  n.declare_parameter<double>("roi_corridor_max_z_m", 2.0);
   n.declare_parameter<double>("prediction_probe_cell_threshold", .1);
+  // Relaxed prediction connectivity (ADR-0005 §14/§16 amendment, stage4-r27):
+  // authorize a predicted cell that has its own free ray evidence and an upper
+  // bound below the threshold even when it is not BFS-connected to observed
+  // free. Stage4 SITL failure cells sit in unknown pockets with no free path,
+  // so the connectivity gate authorized nothing.
+  n.declare_parameter<bool>("prediction_allow_disconnected_free_evidence", true);
+  // Nominal swept envelope for EXPLORE legs (GLOSSARY, stage4-r27): certify the
+  // body sweep plus the measured tracking error, without the tracking/sigma
+  // admission margin or the reaction/braking stop. HOLD and all non-EXPLORE
+  // motion keep the full stop certificate.
+  n.declare_parameter<double>("motion_nominal_sweep_margin_m", .05);
   n.declare_parameter<bool>("motion_targeted_initial_scan_enabled", true);
   n.declare_parameter<double>("motion_tracking_soft_trigger_ratio", .60);
   n.declare_parameter<double>("motion_tracking_soft_recover_ratio", .35);
@@ -253,18 +273,15 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_swing_scan_period_s", 2.0);
   n.declare_parameter<double>("motion_swing_scan_duration_s", 3.0);
   // Certified amplitude bound. The tilt is a = A*omega^2 = g*tan(tilt), so the
-  // bound caps the reachable tilt: 0.35 m covers ~23 deg single-sided
-  // (A = g*tan20/(omega^2+2*pi^2/d^2) ~= 0.296 m at period 2 s, duration 3 s).
-  // The scan-check profile caps the sweep at 20 deg (stage4-r16: 30 deg breaks
-  // the UWB localization), so a larger amplitude is never requested.
-  n.declare_parameter<double>("motion_swing_scan_max_amplitude_m", 0.35);
+  // bound caps the reachable tilt: 0.75 m covers ~40 deg single-sided
+  // (A = g*tan40/(omega^2+2*pi^2/d^2) ~= 0.682 m at period 2 s, duration 3 s).
+  n.declare_parameter<double>("motion_swing_scan_max_amplitude_m", 0.75);
   // The swing's own tracking bounds (GLOSSARY: swing envelope). The tilt is
   // the reference acceleration g*tan(tilt); the PX4 position controller lags
-  // it by ~0.24 s, so the velocity error scales as g*tan(tilt)*lag. stage4-r16
-  // measured 0.27 m / 0.94 m/s at 20 deg (the practical cap; 30 deg breaks the
-  // UWB localization). These bounds cover that with margin.
-  n.declare_parameter<double>("motion_swing_scan_position_tolerance_m", 0.5);
-  n.declare_parameter<double>("motion_swing_scan_velocity_tolerance_mps", 1.5);
+  // it by ~0.24 s, so the velocity error scales as g*tan(tilt)*lag: ~2.0 m/s
+  // and ~0.7 m at 40 deg. These bounds cover that with margin.
+  n.declare_parameter<double>("motion_swing_scan_position_tolerance_m", 1.0);
+  n.declare_parameter<double>("motion_swing_scan_velocity_tolerance_mps", 2.5);
   n.declare_parameter<double>("initial_scan_move_length_m", .3);
   n.declare_parameter<double>("initial_scan_move_wait_s", 4.);
   n.declare_parameter<bool>("explore_topology_enabled", true);
@@ -367,7 +384,17 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("initial_scan_yaw_rate_radps", 0.2);
   n.declare_parameter<double>("initial_scan_yaw_dwell_s", 0.3);
   n.declare_parameter<double>("initial_scan_yaw_tolerance_rad", 0.12);
-  n.declare_parameter<double>("initial_scan_max_tilt_rad", 0.35);
+  // Maximum body tilt the navigation tolerates before declaring it unhealthy
+  // (motion_state().healthy). The fore-aft swing scan reaches its design tilt,
+  // so the practical scan cap (40 deg) must fit under this gate (stage4-r16:
+  // a 30 deg swing faulted at 20 deg, exactly this 0.35 rad gate).
+  n.declare_parameter<double>("initial_scan_max_tilt_rad", 0.7);
+  // Maximum body tilt for the ground-contact takeoff/landing support cone. The
+  // takeoff and landing are level, so this stays at the original 20 deg bound
+  // while initial_scan_max_tilt_rad covers the airborne swing scan (40 deg).
+  // Raising the support cone to 40 deg would let the camera/rotors sweep below
+  // the landing gear (support-first contact is unproven).
+  n.declare_parameter<double>("takeoff_ground_max_tilt_rad", 0.35);
   n.declare_parameter<double>("initial_scan_max_tilt_variance_rad2", 0.5);
   n.declare_parameter<double>("initial_scan_max_speed_mps", 0.35);
   n.declare_parameter<double>("initial_scan_max_hover_yaw_rate_radps", 0.12);
@@ -410,6 +437,13 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("roi_access_max_duration_s", 60.0);
   n.declare_parameter<double>("roi_access_margin_m", 10.0);
   n.declare_parameter<double>("roi_access_revisit_penalty_s", 5.0);
+  n.declare_parameter<double>("explore_min_return_margin_s", 0.0);
+  // Enter ROI_ACCESS proactively when the ROI unknown count has not fallen
+  // for this long; the old behaviour only entered Access after a planner
+  // failure, which local frontier plans can avoid indefinitely.
+  n.declare_parameter<double>("roi_access_stall_s", 30.0);
+  n.declare_parameter<int>("roi_bottleneck_max_attempts", 3);
+  n.declare_parameter<double>("roi_bottleneck_target_radius_m", 1.0);
   n.declare_parameter<double>("explore_clearance_radius_m", 0.35);
   n.declare_parameter<double>("explore_max_search_radius_m", 10.0);
   n.declare_parameter<double>("explore_sensor_range_m", 8.0);

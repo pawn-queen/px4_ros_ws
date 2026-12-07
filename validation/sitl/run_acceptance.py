@@ -984,7 +984,8 @@ def verified_body_envelope(models, parameters, audit_path):
         if hashlib.sha256(actual.read_bytes()).hexdigest()!=digest:
             raise RuntimeError(f"SDF model changed since body audit: {actual}")
     values=[float(parameters[key]) for key in (
-        "motion_body_radius_m","motion_body_z_min_m","motion_body_z_max_m","initial_scan_max_tilt_rad")]
+        "motion_airborne_body_radius_m","motion_airborne_body_z_min_m",
+        "motion_airborne_body_z_max_m","initial_scan_max_tilt_rad")]
     radius,lower,upper,tilt=values
     if (not all(math.isfinite(v) for v in values) or tilt<0
             or tilt>audit["total_tilt_bound_rad"]
@@ -1496,11 +1497,15 @@ def monitor(args, processes):
             # total); the runtime certifies each actual swing with its own
             # envelope, so a weaker actual motion simply stays inside it.
             self.swing_position_tolerance = float(self.motion_parameters.get(
-                "motion_swing_scan_position_tolerance_m", .5))
+                "motion_swing_scan_position_tolerance_m", 1.0))
             self.swing_velocity_tolerance = float(self.motion_parameters.get(
-                "motion_swing_scan_velocity_tolerance_mps", 1.5))
+                "motion_swing_scan_velocity_tolerance_mps", 2.5))
             self.swing_period_s = float(self.motion_parameters.get("motion_swing_scan_period_s", 2.))
             self.swing_duration_s = float(self.motion_parameters.get("motion_swing_scan_duration_s", 3.))
+            # The executor keeps the swing's relaxed bounds for duration + this
+            # settle dwell; the acceptance interval must match or it checks the
+            # settling vehicle against the strict hover certificate.
+            self.swing_dwell_s = float(self.motion_parameters.get("motion_attitude_scan_dwell_s", 1.5))
             # The swing's design tilt is bounded by the scan's own max angle
             # (the practical cap is 20 deg: 30 deg breaks the UWB localization).
             self.swing_max_tilt_deg = float(self.motion_parameters.get("motion_attitude_scan_max_deg", 20.))
@@ -2021,6 +2026,8 @@ def monitor(args, processes):
             events = getattr(self, "events", [])
             duration = getattr(self, "swing_duration_s", 3.)
             duration = duration if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0 else 3.
+            dwell = getattr(self, "swing_dwell_s", 1.5)
+            dwell = dwell if isinstance(dwell, (int, float)) and math.isfinite(dwell) and dwell >= 0 else 1.5
             intervals = []
             for event in events:
                 if event.get("event") != "swing_scan_started":
@@ -2031,7 +2038,7 @@ def monitor(args, processes):
                 length = event.get("duration_s", duration)
                 if not isinstance(length, (int, float)) or not math.isfinite(length) or length <= 0:
                     length = duration
-                intervals.append((wall - .1, wall + float(length) + .2))
+                intervals.append((wall - .1, wall + float(length) + dwell + .2))
             intervals.sort()
             merged = []
             for lo, hi in intervals:

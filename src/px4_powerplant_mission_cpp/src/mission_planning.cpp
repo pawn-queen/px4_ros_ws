@@ -184,12 +184,45 @@ void OffboardMissionNode::set_roi_mode(TaskRoiMode mode) {
   roi_access_last_steady_ = active_ && phase_ == Phase::Explore &&
                                    mode == TaskRoiMode::Access ? steady_ns() : 0;
 }
+void OffboardMissionNode::record_roi_count(size_t count, int64_t revision) {
+  // Only current-task-ROI counts are comparable. A task ROI change retires
+  // the old progress clock instead of letting a stale count trigger Access.
+  if (revision != task_roi_revision_)
+    return;
+  if (roi_count_revision_ != revision) {
+    roi_progress_stamp_ns_ = 0;
+    roi_progress_count_ = 0;
+  }
+  // One local leg usually removes a few hundred voxels from a 6e5-voxel ROI;
+  // that is not measurable ROI progress. Reset the stall clock only after at
+  // least one percent of the last progress count has been resolved.
+  const size_t progress_step =
+      std::max<size_t>(1, roi_progress_count_ / 100);
+  if (count == 0) {
+    roi_progress_stamp_ns_ = 0;
+    roi_progress_count_ = 0;
+  } else if (roi_progress_stamp_ns_ == 0 || roi_progress_count_ == 0 ||
+             count + progress_step <= roi_progress_count_) {
+    roi_progress_stamp_ns_ = ns();
+    roi_progress_count_ = count;
+  }
+  roi_unknown_remaining_ = count;
+  roi_count_revision_ = revision;
+}
 void OffboardMissionNode::reset_roi_task() {
   roi_mode_ = TaskRoiMode::Work;
   roi_access_elapsed_s_ = 0;
   roi_access_last_steady_ = 0;
   roi_unknown_remaining_ = 0;
   roi_count_revision_ = 0;
+  roi_progress_stamp_ns_ = 0;
+  roi_progress_count_ = 0;
+  roi_bottleneck_cells_.clear();
+  roi_bottleneck_exclude_.clear();
+  roi_bottleneck_anchor_.reset();
+  roi_bottleneck_observed_.clear();
+  roi_bottleneck_attempts_ = 0;
+  roi_bottleneck_stamp_ns_ = 0;
   roi_recent_observations_.clear();
 }
 ExplorationConfig OffboardMissionNode::config() const {
@@ -220,13 +253,46 @@ ExplorationConfig OffboardMissionNode::config() const {
   c.localization_weight = d("explore_localization_weight");
   c.reserve_weight = d("explore_reserve_weight");
   c.task_roi = task_roi();
-  // Each decision first seeks useful ROI work; Access is an explicit fallback
-  // in the same immutable worker snapshot, not a permanent global search mode.
-  c.roi_mode = TaskRoiMode::Work;
+  // ROI_ACCESS is normally entered because the local planner is making no
+  // measured ROI progress, not only because a particular planner failure was
+  // returned. Local frontier plans can otherwise keep succeeding forever.
+  const bool roi_count_current = roi_count_revision_ == task_roi_revision_;
+  const bool roi_incomplete = roi_count_current && roi_unknown_remaining_ > 0;
+  const bool access_available =
+      roi_access_elapsed_s_ < d("roi_access_max_duration_s");
+  const bool access_stalled = roi_incomplete && roi_progress_stamp_ns_ > 0 &&
+      age(roi_progress_stamp_ns_) >= d("roi_access_stall_s");
+  if (roi_mode_ == TaskRoiMode::Access) {
+    // Complete ROI coverage ends access; otherwise the mode persists until
+    // the dedicated budget is exhausted.
+    c.roi_mode = roi_count_current && roi_unknown_remaining_ == 0
+                     ? TaskRoiMode::Work
+                     : TaskRoiMode::Access;
+    roi_access_trigger_.clear();
+  } else if (phase_ == Phase::Explore && roi_incomplete && access_available &&
+             access_stalled) {
+    c.roi_mode = TaskRoiMode::Access;
+    roi_access_trigger_ = "roi_progress_stalled";
+  } else {
+    c.roi_mode = TaskRoiMode::Work;
+    roi_access_trigger_.clear();
+  }
   c.access_region = roi_access_region();
   c.roi_access_margin_m = d("roi_access_margin_m");
   c.roi_revisit_penalty_s = d("roi_access_revisit_penalty_s");
+  c.min_return_margin_s = d("explore_min_return_margin_s");
   c.roi_recent_observations = roi_recent_observations_;
+  c.roi_bottleneck_targets = roi_bottleneck_cells_;
+  c.roi_bottleneck_exclude = roi_bottleneck_exclude_;
+  c.roi_bottleneck_anchor = roi_bottleneck_anchor_;
+  c.roi_bottleneck_target_radius_m =
+      d("roi_bottleneck_target_radius_m");
+  c.roi_bottleneck_probe =
+      roi_mode_ == TaskRoiMode::Access && roi_bottleneck_cells_.empty() &&
+      roi_bottleneck_observed_.empty() &&
+      roi_bottleneck_attempts_ <
+          size_t(std::max(1, i("roi_bottleneck_max_attempts"))) &&
+      roi_access_elapsed_s_ >= d("roi_access_stall_s");
   c.camera_translation_flu = v("camera_translation_flu");
   c.camera_rotation_rpy_rad = v("camera_rotation_rpy_rad");
   c.cruise_speed_mps =
@@ -408,7 +474,11 @@ bool OffboardMissionNode::battery_low() const {
          battery_fraction_ <= d("explore_min_battery_fraction");
 }
 bool OffboardMissionNode::remaining_path_safe() const {
-  if (!map_fresh() || !position_)
+  // The fallback landing leg (GLOSSARY) is certified to the surveyed column;
+  // its route stays known-free even when the map's freshness lapses mid-return
+  // (stage4-r25). The path_is_known_free check below still runs on the map
+  // content, so an occupied cell still vetoes.
+  if ((!map_fresh() && !return_retreat_to_column_) || !position_)
     return false;
   if (phase_ == Phase::Explore && rolling_explore_route_ &&
       rolling_explore_route_->continued && !waypoints_.empty() && motion_) {
@@ -928,6 +998,11 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           }
         }
       }
+      out.bottleneck_probed = c.roi_bottleneck_probe && c.task_roi;
+      if (out.bottleneck_probed)
+        out.bottleneck = roi_access_bottleneck(map, start, home, *c.task_roi,
+                                               c, cancelled,
+                                               &out.bottleneck_reason);
       const int64_t first_leg_ns = powerplant::steady_ns();
       if (initial_scan && out.frontier && approaches.empty()) {
         const auto &view = *out.frontier;
@@ -941,6 +1016,24 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           else if (local.failure_reason == "UNKNOWN_MOTION_ENVELOPE")
             retain_blockage({start, prefix.back()}, state.yaw_rad, view.goal_yaw_rad, false);
         }
+      }
+      // P2: when ROI_ACCESS cannot produce a frontier, spend the next
+      // observation attempt on the unknown cells that blocked the route.
+      if (c.roi_mode == TaskRoiMode::Access &&
+          !c.roi_bottleneck_targets.empty()) {
+        // A valid local frontier or a previously retained blockage is not
+        // progress toward the ROI. The bounded bottleneck observation wins
+        // this planning turn.
+        out.observation = PlanResult::Observation{};
+        out.observation->blocked_route = {start};
+        out.observation->yaw_rad = state.yaw_rad;
+        out.observation->missing = c.roi_bottleneck_targets;
+        out.frontier.reset();
+        out.path.clear();
+        out.inspection_views.clear();
+        out.approach.reset();
+        out.initial_departure.reset();
+        out.rolling_departure.reset();
       }
       const bool no_route = (initial_scan || !out.frontier) &&
           out.path.empty() && out.inspection_views.empty();
@@ -1000,6 +1093,14 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
       if (initial_scan && out.approach)
         out.initial_departure = out.approach;
       profile.first_leg_s = since(first_leg_ns);
+      if (c.roi_mode == TaskRoiMode::Access &&
+          !c.roi_bottleneck_targets.empty()) {
+        // The synthesized bottleneck observation must not be displaced by a
+        // first-leg approach retained during the no-route pass.
+        out.approach.reset();
+        out.initial_departure.reset();
+        out.rolling_departure.reset();
+      }
       const int64_t observation_ns = powerplant::steady_ns();
       if (out.observation && no_route && !out.approach) {
         auto &observation = *out.observation;
@@ -1029,7 +1130,8 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           }
         }
         const auto poses = targeted_observation_poses(
-            map, c, start, hold.yaw_rad, observation.missing, cancelled, initial_anchor,
+            map, c, start, hold.yaw_rad, observation.missing, cancelled,
+            c.roi_bottleneck_anchor ? c.roi_bottleneck_anchor : initial_anchor,
             [&](const Key &key, const Vec3 &origin) {
               if (observation.ray_prediction)
                 if (const auto *cell = observation.ray_prediction->find_cell(key))
@@ -1044,6 +1146,14 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           scan_limits.max_yaw_rate_radps = std::min(scan_limits.max_yaw_rate_radps, scan_yaw_rate);
         std::array<unsigned, 3> trials{};
         for (const auto &pose : poses) {
+          ++out.observation_pose_attempts;
+          // targeted_observation_poses() can place the sensor over unknown
+          // air; there is no certified observation there. Only attempt poses
+          // whose station is known free.
+          if (!map.free.count(key(pose.position, map.resolution))) {
+            ++out.observation_pose_unknown;
+            continue;
+          }
           if (std::any_of(attempted_scan_poses.begin(), attempted_scan_poses.end(), [&](const auto &attempt) {
                 return (pose.position - attempt.position).norm() <= map.resolution / 2. &&
                     std::abs(wrap_pi(pose.yaw_rad - attempt.yaw_rad)) < .02;
@@ -1057,11 +1167,29 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           ++trial;
           auto scan = prepare_airborne_leg(domain, hold, pose.position, pose.yaw_rad,
                                            scan_limits, 0., cancelled, build_motion_plan_nominal);
-          if (!scan.plan)
+          if (!scan.plan) {
+            ++out.admission_rejections[
+                scan.reason.empty() ? "observation motion proof rejected"
+                                    : scan.reason];
             continue;
+          }
           ++out.scan_motion_proofs;
-          // The retreat can differ from the blocked route that motivated this scan.
-          const auto from_scan = plan_known_free_path(map, pose.position, home, c, cancelled);
+          // The retreat can differ from the blocked route that motivated this
+          // scan. For a bottleneck observation the global home path may be
+          // unavailable from the new station even though the station is
+          // certified free; retreat to the source HOLD first, then home.
+          auto from_scan = plan_known_free_path(map, pose.position, home, c, cancelled);
+          if (from_scan.empty() && !c.roi_bottleneck_targets.empty() &&
+              (pose.position - start).norm() > map.resolution / 2.) {
+            auto to_start = plan_known_free_path(map, pose.position, start, c,
+                                                  cancelled);
+            auto start_home = plan_known_free_path(map, start, home, c, cancelled);
+            if (!to_start.empty() && !start_home.empty()) {
+              from_scan = std::move(to_start);
+              from_scan.insert(from_scan.end(), start_home.begin() + 1,
+                               start_home.end());
+            }
+          }
           auto back = certified_time(from_scan, pose.yaw_rad, pose.yaw_rad, true);
           const double cost = scan.plan->duration_s + settle + observation_wait;
           if (back.duration_s) {
@@ -1074,6 +1202,8 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
       } else {
         out.observation.reset();
       }
+      if (out.observation)
+        out.observation_candidate_count = out.observation->candidates.size();
       profile.observation_s = since(observation_ns);
     } catch (const PlanningCancelled &) {
       throw;
@@ -1134,7 +1264,8 @@ bool OffboardMissionNode::plan_changes_relevant(
       old.travel_time_weight != c.travel_time_weight ||
       old.clearance_weight != c.clearance_weight ||
       old.localization_weight != c.localization_weight ||
-      old.reserve_weight != c.reserve_weight)
+      old.reserve_weight != c.reserve_weight ||
+      old.min_return_margin_s != c.min_return_margin_s)
     return reject("configuration_changed");
   if (result.frontier) {
     const Key goal = key(result.frontier->goal_xyz, maps_.map.resolution);
@@ -1177,17 +1308,20 @@ bool OffboardMissionNode::plan_changes_relevant(
     return false;
   };
   for (const auto &k : changed) {
+    // A newly-observed FREE cell only adds corridor/goal evidence: the map is
+    // monotonic (unknown -> free or unknown -> occupied), so only a newly
+    // OCCUPIED cell can invalidate a plan. The runtime re-proves the leg
+    // against the current map on pickup, so this task-level pre-filter need
+    // not be stricter. stage4-r24 stalled exploration on change_near_path /
+    // change_near_goal rejections caused by free-cell updates alone.
+    if (maps_.map.free.count(k) && !maps_.map.occupied.count(k))
+      continue;
     const Vec3 point = center(k, maps_.map.resolution);
     // Only the goal's own clearance region matters: a surface update metres
     // away from the viewpoint does not make it a worse observation target, but
     // a change where the vehicle would hold position does.
     if ((point - plan.goal_xyz).norm() <= pad)
       return reject("change_near_goal");
-    // An observed-free update on the approach or return preserves corridor
-    // evidence. Keep the exact opening and let runtime re-prove it on pickup.
-    if (c.rolling_continuation && result.rolling_departure &&
-        maps_.map.free.count(k) && !maps_.map.occupied.count(k))
-      continue;
     if (near_path(point, plan.full_path_xyz))
       return reject("change_near_path");
     if (near_path(point, plan.return_path_xyz))
@@ -1374,6 +1508,12 @@ void OffboardMissionNode::prepare_explore() {
   if (roi_mode_ == TaskRoiMode::Access &&
       roi_access_elapsed_s_ >= d("roi_access_max_duration_s")) {
     explore_failure_ = PlanningFailure::RoiNotReachable;
+    auto fields = object();
+    fields["reason"] = "ROI_ACCESS_BUDGET_EXHAUSTED";
+    fields["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+    fields["roi_unknown_remaining"] = integer(roi_unknown_remaining_);
+    event("roi_access_exhausted", fields);
+    roi_bottleneck_cells_.clear();
     request_return("ROI_ACCESS_BUDGET_EXHAUSTED: local task ROI remains unconfirmed", false);
     return;
   }
@@ -1510,6 +1650,138 @@ void OffboardMissionNode::prepare_explore() {
     planning_ = false;
     if (result->phase != phase_)
       return;
+    if (!roi_bottleneck_observed_.empty()) {
+      const auto map = planning_domain_map();
+      const size_t resolved =
+          resolved_unknown_cells(map, roi_bottleneck_observed_);
+      Keys unresolved;
+      for (const auto &k : roi_bottleneck_observed_)
+        if (!map.free.count(k) && !map.occupied.count(k))
+          unresolved.insert(k);
+      auto fields = object();
+      fields["attempt"] = integer(int64_t(roi_bottleneck_attempts_));
+      fields["observed"] = integer(int64_t(roi_bottleneck_observed_.size()));
+      fields["resolved"] = integer(int64_t(resolved));
+      fields["unresolved"] = integer(int64_t(unresolved.size()));
+      fields["map_revision"] = integer(maps_.observation_revision);
+      event("roi_bottleneck_observation_finished", fields);
+      roi_bottleneck_observed_.clear();
+      if (unresolved.empty()) {
+        roi_bottleneck_cells_.clear();
+      } else {
+        // Observed but unresolved: do not replay the same cells from the same
+        // station. Exclude them and let the next probe pick another frontier;
+        // if none remains the normal Work relocation/max-attempt path takes
+        // over.
+        roi_bottleneck_exclude_.insert(unresolved.begin(), unresolved.end());
+        roi_bottleneck_cells_.clear();
+        roi_bottleneck_anchor_.reset();
+        auto retry = object();
+        retry["reason"] = "ROI_BOTTLENECK_RETRY_OTHER_FRONTIER";
+        retry["unresolved"] = integer(int64_t(unresolved.size()));
+        retry["attempts"] = integer(int64_t(roi_bottleneck_attempts_));
+        retry["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+        event("roi_bottleneck_retry_other_frontier", retry);
+        if (roi_bottleneck_attempts_ >=
+            size_t(std::max(1, i("roi_bottleneck_max_attempts")))) {
+          auto relocate = object();
+          relocate["reason"] = "ROI_BOTTLENECK_RELOCATE_WORK";
+          relocate["attempts"] = integer(int64_t(roi_bottleneck_attempts_));
+          relocate["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+          event("roi_bottleneck_relocate_work", relocate);
+          roi_bottleneck_exclude_.clear();
+          set_roi_mode(TaskRoiMode::Work);
+        }
+      }
+    }
+    record_roi_count(result->roi_unknown_remaining,
+                     result->task_roi_revision);
+    if (result->bottleneck_probed && !result->bottleneck &&
+        age(roi_bottleneck_stamp_ns_) >= 2.0) {
+      auto fields = object();
+      fields["reason"] = "ROI_BOTTLENECK_NONE";
+      fields["roi_mode"] = task_roi_mode_name(result->roi_mode);
+      fields["map_revision"] = integer(maps_.observation_revision);
+      fields["frontier_count"] = integer(int64_t(result->frontier_count));
+      fields["roi_unknown_remaining"] = integer(result->roi_unknown_remaining);
+      fields["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+      fields["diagnostic"] = result->bottleneck_reason;
+      event("roi_bottleneck_probe_empty", fields);
+      roi_bottleneck_stamp_ns_ = ns();
+    }
+    if (result->bottleneck && result->roi_mode == TaskRoiMode::Access &&
+        !airborne_observation_ && roi_bottleneck_cells_.empty() &&
+        roi_bottleneck_observed_.empty() &&
+        roi_bottleneck_attempts_ <
+            size_t(std::max(1, i("roi_bottleneck_max_attempts"))) &&
+        age(roi_bottleneck_stamp_ns_) >= 2.0) {
+      auto fields = object();
+      fields["reason"] = "ROI_ROUTE_BOTTLENECK";
+      fields["roi_mode"] = task_roi_mode_name(TaskRoiMode::Access);
+      fields["unknown_count"] =
+          integer(int64_t(result->bottleneck->unknown_cells.size()));
+      fields["distance_m"] = number(result->bottleneck->distance_m, 3);
+      fields["roi_distance_m"] = number(result->bottleneck->roi_distance_m, 3);
+      fields["centroid_enu_m"] = vector_json(result->bottleneck->centroid, 6);
+      fields["map_revision"] = integer(maps_.observation_revision);
+      fields["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+      auto cells = array();
+      size_t emitted = 0;
+      for (const auto &k : result->bottleneck->unknown_cells) {
+        if (emitted++ >= 16)
+          break;
+        cells.append(key_json(k));
+      }
+      fields["unknown_cells"] = cells;
+      event("roi_bottleneck", fields);
+      if (roi_bottleneck_cells_ != result->bottleneck->unknown_cells)
+        roi_bottleneck_attempts_ = 0;
+      roi_bottleneck_cells_ = result->bottleneck->unknown_cells;
+      roi_bottleneck_anchor_ = result->bottleneck->has_observation_anchor
+                                  ? std::optional<Vec3>(
+                                        result->bottleneck->observation_anchor)
+                                  : std::nullopt;
+      roi_bottleneck_stamp_ns_ = ns();
+      // The next submission must be the bottleneck observation, not a stale
+      // local plan that was already in flight.
+      explore_plan_stamp_ = 0;
+      explore_global_search_ = false;
+      auto requested = object();
+      requested["reason"] = "ROI_BOTTLENECK_PLAN_REQUESTED";
+      requested["unknown_count"] =
+          integer(int64_t(roi_bottleneck_cells_.size()));
+      requested["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+      event("roi_bottleneck_plan_requested", requested);
+    }
+    if (result->configuration.roi_bottleneck_targets.size() > 0) {
+      auto fields = object();
+      fields["reason"] = "ROI_BOTTLENECK_PLAN_RESULT";
+      fields["targets"] = integer(int64_t(
+          result->configuration.roi_bottleneck_targets.size()));
+      fields["frontier"] = result->frontier ? 1 : 0;
+      fields["observation"] = result->observation ? 1 : 0;
+      fields["observation_candidates"] =
+          integer(int64_t(result->observation_candidate_count));
+      fields["predicted_scan_poses"] =
+          integer(int64_t(result->predicted_scan_poses));
+      fields["observation_pose_attempts"] =
+          integer(int64_t(result->observation_pose_attempts));
+      fields["observation_pose_unknown"] =
+          integer(int64_t(result->observation_pose_unknown));
+      fields["scan_motion_proofs"] =
+          integer(int64_t(result->scan_motion_proofs));
+      fields["scan_retreat_proofs"] =
+          integer(int64_t(result->scan_retreat_proofs));
+      fields["failure"] = planning_failure_name(result->failure);
+      fields["detail"] = result->detail;
+      if (!result->admission_rejections.empty()) {
+        auto reasons = object();
+        for (const auto &[reason, count] : result->admission_rejections)
+          reasons[reason] = integer(count);
+        fields["admission_rejections"] = reasons;
+      }
+      event("roi_bottleneck_plan_result", fields);
+    }
     std::string reject_reason;
     if (!result->frontier && !result->approach)
       note_airborne_blockage();
@@ -1543,11 +1815,81 @@ void OffboardMissionNode::prepare_explore() {
     }
     record_probe_shadow(*result);
     explore_revision_ = maps_.observation_revision;
-    roi_unknown_remaining_ = result->roi_unknown_remaining;
-    roi_count_revision_ = result->task_roi_revision;
     if (!result->frontier) {
-      if (begin_airborne_approach(*result) || begin_airborne_observation(*result))
+      if (begin_airborne_approach(*result))
         return;
+      if (!roi_bottleneck_cells_.empty() && begin_scan_action(*result)) {
+        auto fields = object();
+        fields["reason"] = "ROI_BOTTLENECK_PITCH_ROLL_OBSERVATION";
+        fields["unknown_count"] =
+            integer(int64_t(roi_bottleneck_cells_.size()));
+        fields["attempt"] = integer(int64_t(roi_bottleneck_attempts_ + 1));
+        fields["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+        event("roi_bottleneck_observation_started", fields);
+        roi_bottleneck_observed_ = roi_bottleneck_cells_;
+        ++roi_bottleneck_attempts_;
+        roi_bottleneck_cells_.clear();
+        return;
+      }
+      if (begin_airborne_observation(*result)) {
+        if (!roi_bottleneck_cells_.empty()) {
+          auto fields = object();
+          fields["reason"] = "ROI_BOTTLENECK_OBSERVATION";
+          fields["unknown_count"] = integer(int64_t(roi_bottleneck_cells_.size()));
+          fields["attempt"] = integer(int64_t(roi_bottleneck_attempts_ + 1));
+          fields["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+          fields["map_revision"] = integer(maps_.observation_revision);
+          event("roi_bottleneck_observation_started", fields);
+          roi_bottleneck_observed_ = roi_bottleneck_cells_;
+          ++roi_bottleneck_attempts_;
+          roi_bottleneck_cells_.clear();
+        }
+        return;
+      }
+      if (!roi_bottleneck_cells_.empty()) {
+        auto fields = object();
+        fields["reason"] = "ROI_BOTTLENECK_OBSERVATION_UNAVAILABLE";
+        fields["unknown_count"] =
+            integer(int64_t(roi_bottleneck_cells_.size()));
+        fields["observation_candidates"] =
+            integer(int64_t(result->observation_candidate_count));
+        fields["predicted_scan_poses"] =
+            integer(int64_t(result->predicted_scan_poses));
+        fields["observation_pose_attempts"] =
+            integer(int64_t(result->observation_pose_attempts));
+        fields["observation_pose_unknown"] =
+            integer(int64_t(result->observation_pose_unknown));
+        fields["scan_motion_proofs"] =
+            integer(int64_t(result->scan_motion_proofs));
+        fields["scan_retreat_proofs"] =
+            integer(int64_t(result->scan_retreat_proofs));
+        fields["planner_result"] = planning_failure_name(result->failure);
+        fields["detail"] = result->detail;
+        fields["bottleneck_reason"] = result->bottleneck_reason;
+        fields["map_revision"] = integer(maps_.observation_revision);
+        if (!result->admission_rejections.empty()) {
+          auto reasons = object();
+          for (const auto &[reason, count] : result->admission_rejections)
+            reasons[reason] = integer(count);
+          fields["admission_rejections"] = reasons;
+        }
+        event("roi_bottleneck_observation_unavailable", fields);
+        roi_bottleneck_exclude_.insert(roi_bottleneck_cells_.begin(),
+                                       roi_bottleneck_cells_.end());
+        ++roi_bottleneck_attempts_;
+        roi_bottleneck_cells_.clear();
+        if (roi_bottleneck_attempts_ >=
+            size_t(std::max(1, i("roi_bottleneck_max_attempts")))) {
+          auto relocate = object();
+          relocate["reason"] = "ROI_BOTTLENECK_RELOCATE_WORK";
+          relocate["attempts"] = integer(int64_t(roi_bottleneck_attempts_));
+          relocate["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+          event("roi_bottleneck_relocate_work", relocate);
+          roi_bottleneck_exclude_.clear();
+          roi_bottleneck_anchor_.reset();
+          set_roi_mode(TaskRoiMode::Work);
+        }
+      }
       waypoints_.clear();
       explore_failure_ = result->failure;
       explore_wait_ = result->detail;
@@ -1696,9 +2038,30 @@ void OffboardMissionNode::prepare_explore() {
     // the executor in HOLD and the mission would wait forever for the leg.
     motion_brake_requested_ = false;
     selected_region_id_ = plan.selected_region_id;
+    const TaskRoiMode previous_roi_mode = roi_mode_;
     set_roi_mode(plan.roi_mode);
-    roi_unknown_remaining_ = plan.roi_unknown_remaining;
-    roi_count_revision_ = result->task_roi_revision;
+    record_roi_count(plan.roi_unknown_remaining, result->task_roi_revision);
+    if (previous_roi_mode != plan.roi_mode) {
+      auto access = object();
+      access["from"] = task_roi_mode_name(previous_roi_mode);
+      access["to"] = task_roi_mode_name(plan.roi_mode);
+      access["trigger"] = plan.roi_mode == TaskRoiMode::Access
+                              ? (roi_access_trigger_.empty()
+                                     ? "planner_fallback"
+                                     : roi_access_trigger_)
+                              : "plan_mode_changed";
+      access["roi_unknown_remaining"] =
+          integer(plan.roi_unknown_remaining);
+      access["roi_access_elapsed_s"] = number(roi_access_elapsed_s_, 3);
+      event(plan.roi_mode == TaskRoiMode::Access ? "roi_access_started"
+                                                 : "roi_access_finished",
+            access);
+    }
+    roi_access_trigger_.clear();
+    if (plan.roi_mode == TaskRoiMode::Work) {
+      roi_bottleneck_cells_.clear();
+      roi_bottleneck_exclude_.clear();
+    }
     explore_goal_ = plan.goal_xyz;
     explore_score_ = plan.score;
     explore_failure_ = PlanningFailure::None;
@@ -3015,6 +3378,31 @@ bool OffboardMissionNode::begin_scan_action(PlanResult &result) {
   return true;
 }
 
+bool OffboardMissionNode::update_bottleneck_scan_action() {
+  if (!scan_action_active_)
+    return false;
+  const bool running = swing_scan_active_
+      ? swing_scan_segment_running()
+      : age(scan_action_started_) < d("motion_attitude_scan_dwell_s");
+  if (running)
+    return true;
+  scan_action_active_ = false;
+  stop_swing_scan_segment();
+  attitude_offset_ = {};
+  attitude_scan_active_ = false;
+  sync_attitude_command();
+  explore_plan_stamp_ = 0;
+  auto fields = object();
+  fields["cell_enu_m"] = vector_json(scan_action_cell_, 6);
+  const auto key = powerplant::key(scan_action_cell_, maps_.map.resolution);
+  fields["cell_key"] = key_json(key);
+  fields["map_revision"] = integer(maps_.observation_revision);
+  fields["cell_observed"] = maps_.map.occupied.count(key) ? "occupied" :
+                            maps_.map.free.count(key) ? "free" : "unknown";
+  event("roi_bottleneck_scan_finished", fields);
+  return true;
+}
+
 bool OffboardMissionNode::begin_attitude_scan_sweep() {
   if (attitude_scan_sweep_ || attitude_scan_done_ || attitude_scan_aborted_ ||
       !b("motion_attitude_scan_enabled") || !motion_ || !position_)
@@ -3421,23 +3809,40 @@ bool OffboardMissionNode::begin_airborne_observation(PlanResult &result) {
                                    config().reserve_s, item.required_s);
   };
   auto candidate = observation.candidates.end();
-  double best_gain = 0.;
+  auto stationary_candidate = observation.candidates.end();
+  double best_gain = 0., best_stationary_gain = 0.;
   const bool use_ray_gain = recent_ray_prediction(observation.ray_prediction.get(),
                                                   maps_.map_epoch, ns());
+  const double half_cell = maps_.map.resolution / 2.;
   for (auto item = observation.candidates.begin(); item != observation.candidates.end(); ++item) {
     const double gain = (item->pose.visible_count + .25 * item->pose.potential_count +
                          (use_ray_gain ? item->pose.ray_gain : 0.)) / item->required_s;
-    if (gain > best_gain && usable(*item)) {
+    if (!usable(*item))
+      continue;
+    const Vec3 offset = item->pose.position - hold.sample.position_enu;
+    const bool stationary = offset.head<2>().norm() <= half_cell &&
+                            std::abs(offset.z()) <= half_cell;
+    if (stationary && gain > best_stationary_gain) {
+      stationary_candidate = item;
+      best_stationary_gain = gain;
+    }
+    if (gain > best_gain) {
       candidate = item;
       best_gain = gain;
     }
   }
+  // A translated observation updates the map mid-scan, which changes the
+  // motion domain and makes the executor brake before depth evidence arrives.
+  // Prefer a stationary yaw view when one can see the bottleneck; the moving
+  // fallback remains available for the initial scan and for targets that need
+  // parallax.
+  if (!initial && stationary_candidate != observation.candidates.end())
+    candidate = stationary_candidate;
   if (candidate == observation.candidates.end())
     return false;
 
   const size_t selected = size_t(candidate - observation.candidates.begin());
   const Vec3 offset = candidate->pose.position - hold.sample.position_enu;
-  const double half_cell = maps_.map.resolution / 2.;
   const std::string action = offset.head<2>().norm() > half_cell ? "lateral" :
       std::abs(offset.z()) > half_cell ? "height" : "yaw";
   airborne_observation_.emplace(ActiveAirborneObservation{
@@ -3460,6 +3865,11 @@ bool OffboardMissionNode::begin_airborne_observation(PlanResult &result) {
   fields["goal_enu_m"] = vector_json(scan.pose.position);
   fields["yaw_rad"] = number(scan.pose.yaw_rad, 6);
   fields["return_margin_s"] = number(remaining_flight() - config().reserve_s - scan.return_s, 6);
+  fields["action"] = airborne_observation_->action;
+  fields["selected_candidate"] = integer(int64_t(selected));
+  fields["visible_count"] = integer(int64_t(scan.pose.visible_count));
+  fields["potential_count"] = integer(int64_t(scan.pose.potential_count));
+  fields["required_s"] = number(scan.required_s, 3);
   event("motion_admission_scan_started", fields);
   return true;
 }

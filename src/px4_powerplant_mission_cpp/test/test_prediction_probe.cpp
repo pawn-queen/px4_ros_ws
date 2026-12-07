@@ -741,3 +741,37 @@ TEST(CalibrationSampling, UnknownCellsOutsideDeclaredRegionNearestFirst) {
     EXPECT_FALSE(nearest.count(k));
   EXPECT_TRUE(calibration_unknown_keys(map, station, 0., region, {}, 4).empty());
 }
+
+// stage4-r27: SITL failure cells are unknown pockets whose own ray evidence is
+// free but which no free corridor connects to observed free. The relaxed gate
+// authorizes them on their own evidence; the strict gate still rejects.
+TEST(PredictionProbe, DisconnectedFreeEvidenceFollowsTheRelaxationFlag) {
+  auto map = grid_map();
+  // A free cell far from the tested box keeps the map non-empty; the box cell
+  // itself stays unknown so the predicted cell is what authorizes it.
+  map->free.insert(Key{0, 0, 10});
+  const auto domain = probe_domain(map);
+  PredictionSnapshot snapshot;
+  snapshot.model = PredictionModel::RayKernel;
+  snapshot.ray_epoch = domain.epoch;
+  snapshot.resolution = .25;
+  snapshot.evaluated_at_ns = 0;
+  const Key cell{0, 0, 8};
+  PredictionCell predicted;
+  predicted.obstacle_probability = .05;
+  predicted.connected_to_observed_free = false;
+  predicted.free_evidence = 1.;
+  predicted.valid_until_ns = std::numeric_limits<int64_t>::max();
+  snapshot.cells.emplace(cell, predicted);
+  const MotionSafetyBox box{Vec3(.01, .01, 2.01), Vec3(.24, .24, 2.24)};
+  PredictionConfig relaxed;
+  relaxed.allow_disconnected_free_evidence = true;
+  const auto accepted = authorize_probe_box(domain, snapshot, box, relaxed);
+  ASSERT_TRUE(accepted.authorized) << accepted.reason;
+  EXPECT_EQ(accepted.predicted_cells, 1u);
+  PredictionConfig strict;
+  strict.allow_disconnected_free_evidence = false;
+  const auto rejected = authorize_probe_box(domain, snapshot, box, strict);
+  EXPECT_FALSE(rejected.authorized);
+  EXPECT_EQ(rejected.reason, "DISCONNECTED_PROBE_ENVELOPE");
+}

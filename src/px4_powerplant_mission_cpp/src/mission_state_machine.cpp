@@ -468,6 +468,10 @@ void OffboardMissionNode::tick() {
     publish_status();
     return;
   }
+  if (phase_ == Phase::Explore && update_bottleneck_scan_action()) {
+    publish_status();
+    return;
+  }
   if (phase_ == Phase::Explore && !initial_scan_handoff_)
     prepare_explore();
   else if (phase_ == Phase::Return)

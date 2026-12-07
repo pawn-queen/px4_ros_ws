@@ -58,6 +58,8 @@ bool same_limits(const MotionLimits &a, const MotionLimits &b) {
   SAME_LIMIT(rounded_envelope);
   SAME_LIMIT(reference_governor);
   SAME_LIMIT(robust_airborne_admission);
+  SAME_LIMIT(nominal_swept_envelope);
+  SAME_LIMIT(nominal_sweep_margin_m);
   SAME_LIMIT(reference_duration_scale);
   SAME_LIMIT(policy_id);
   SAME_LIMIT(policy_revision);
@@ -81,8 +83,12 @@ bool same_column(const std::optional<ConfirmedColumn> &a,
 
 bool same_safe_region(const std::optional<DeclaredSafeRegion> &a,
                       const std::optional<DeclaredSafeRegion> &b) {
-  return bool(a) == bool(b) &&
-      (!a || (a->minimum == b->minimum && a->maximum == b->maximum));
+  if (bool(a) != bool(b))
+    return false;
+  if (!a)
+    return true;
+  return a->minimum == b->minimum && a->maximum == b->maximum &&
+         a->additional == b->additional;
 }
 
 bool same_domain(const MotionSafetyDomain &a, const MotionSafetyDomain &b) {

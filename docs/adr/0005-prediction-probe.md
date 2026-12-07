@@ -83,10 +83,21 @@
 - **单一包络覆盖整段摆动**：用与常规航段相同的 `reserve_box` 几何（跟踪/σ 准入余量、反应时间、逐轴制动、机体半径、地图余量）构造一个盒，覆盖参考区间 ±A 与保守速度界；`authorize_box` 通过后才启动。执行器每个控制周期仍对当前参考与实测状态的停机盒做同样授权，且它落在预认证包络内。包络不能认证的段直接跳过，不执行、不改参数凑通过。
 - **证书口径**：执行器的 HOLD 参考在摆动期间跟随同一条解析参考（`MotionRuntimeInput::swing`），因此原有的跟踪误差证书、停机盒授权与 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 仍然约束摆动，不再出现“静止参考 + 运动机体”的假超限。但**跟踪界属于摆动自己的包络**：r11 实测 0.42 m/s 的参考速度下 PX4 速度误差达 0.31 m/s，悬停证书的 0.34 m/s 界会在摆动第 1.9 s 误触发。摆动因此在 `motion_swing_scan_position_tolerance_m`（默认 0.5 m）与 `motion_swing_scan_velocity_tolerance_mps`（默认 1.5 m/s）下认证：这两个界只在该段摆动期间替换悬停证书。倾角受跟踪界限制——速度误差 ≈ `g·tanθ·τ`（τ≈0.24 s），r16 实测 20° 时 0.94 m/s；20° 是实用上限。
 - **摆动包络的安全放宽（r14）**：r12/r13 中 20° 段因“最坏点可停住”停机盒超出已知空闲被拒、30°+ 被振幅上限 0.35 m 挡住。决定**不再要求从摆动最坏点安全停住**，只认证实际扫过体积：参考区间 `anchor ± A` 加摆动位置跟踪界，只经 `motion_nominal_body_box` 膨胀机体半径/地图余量/机体 z，不加峰值速度、反应时间、制动距离。启动预认证与执行器逐周期授权都用这个名义机体盒；跟踪误差仍由摆动专用界约束发散；**非摆动运动的安全检查（含停机盒）不变**。
-- **实用上限 20°（r16）**：倾角需要水平加速度 `g·tanθ`，摆动峰值速度 `≈ g·tanθ/ω`；速度跟踪误差 ≈ `g·tanθ·τ`（τ≈0.24 s）。r16 实测 10°/20° 全部通过，30° 段让 `uwb_simulator_node` 的 UWB 残差质量门失守、独立位置失效，触发 `MOTION_NAVIGATION_INVALID`。因此振幅上限保持 0.35 m（≈23°），检查 profile 的 `motion_attitude_scan_max_deg` 设为 20，摆动跟踪界取 0.5 m / 1.5 m/s。45° 在本 UWB 定位 + 位姿控制器下不可达。
+- **实用上限 40°（r16 更正 + r22）**：倾角需要水平加速度 `g·tanθ`，摆动峰值速度 `≈ g·tanθ/ω`；速度跟踪误差 ≈ `g·tanθ·τ`（τ≈0.24 s，40° 时 ≈2.0 m/s / 0.7 m）。r16 的 30° 摆动在 `MOTION_NAVIGATION_INVALID` 处真值 roll 峰值 20.8°——正是导航健康倾角门 `initial_scan_max_tilt_rad`（0.35 rad = 20°）触发，**不是 UWB**（纯计算复现 UWB 求解器在 30° 摆动下 0 次拒绝、残差 ~0.04 m）。因此把该门提到 0.7（40°），振幅上限 0.75 m（A(40°)≈0.682 m），检查 profile `motion_attitude_scan_max_deg` 设为 40，摆动跟踪界 1.0 m / 2.5 m/s。45° 受 x500 推力裕度（悬停油门 0.746，`0.746/cos45=1.055` 超饱和）与 `MPC_TILTMAX_AIR=45°` 双重卡死，故目标定为 40°。
 - **运动归属**：摆动期间任务以 `permit=false` 推送 motion input（扫描拥有运动）。r10 在 `permit=true` 时执行器准备了到同一目标的 1 cm 短腿并短暂切入 TRACKING，0.8 s 内把摆动参考与实测拉开 0.31 m/s。
 - **默认开关**：`motion_swing_scan_enabled` 默认关闭，保持既有静态偏置行为；`stage4_attitude_scan_check.yaml` 开启，用于下一次 SITL 扫描验收。静态偏置路径保留为 A/B 对照，但其物理结论不变：在严格证书下不可行。
 - **验证**：纯几何 `SwingScan.*`（起停、扫过体积覆盖、倾角与振幅上限、非法规格）；SITL 指标 `swing_scan_started`/`swing_scan_rejected` 及其扫过体积与设计倾角、`attitude_scan_segment_started` 的 `swing_*` 字段、`MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE` 是否仍为 0。
+
+### 第七次修订（Issue #46 stage4-r27）：探索腿的预测连通与名义扫过包络
+
+背景：r24–r26 的 EXPLORE 里视点 selected 16、observed 仅 2，3 次 `MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE` 与 3 次站点准入期限。归因（`motion_plan_rejected` 字段）：**3 次拒绝的未知格 100% 在 `unknown_margin`，`unknown_nominal=0`、`unknown_stop=0`** —— 机体扫过体积和制动尾部都在已知 free 内，撞未知格的是 admission 余量（0.1 m 跟踪容差 + 2σ 定位协方差）在视点边界向外扩的那一圈。同时预测探步的连通搜索恒为 `connected=0`（失败格在无自由走廊的未知口袋），预测授权数为 0。
+
+决策（两项，均由 stage4-r27 SITL profile 开启）：
+
+1. **预测连通放宽**（§14/§16 修订，GLOSSARY「预测连通放宽」）：`authorize_probe_box` 与续飞证据不再要求 `connected_to_observed_free`；预测格只要有自身 `free_evidence > 0` 且障碍概率上界 ≤ 阈值即可授权。理由：失败格有实测射线证据，连通门的本意（防止跨越未知屏障）由射线本身承担；occupied 仍否决、上界仍检查。假 free 门槛保持 SITL ≤1%（分母 ≥10⁴），报告实际 0/N。参数 `prediction_allow_disconnected_free_evidence` 默认 true。
+2. **名义扫过包络**（GLOSSARY「名义扫过包络」）：EXPLORE 的 `Tracking` 腿用机体实际扫过 + 实测跟踪偏差（`motion_nominal_sweep_margin_m` 默认 0.05 m）认证，不加跟踪/σ 准入余量和反应/制动停止余量。HOLD 及所有非 EXPLORE 阶段仍用完整停止证书；任务侧规划证明（`motion_limits()`）与 `certified_time` 返程证明保持严格。依据：r26 证据表明拒绝来自 admission 余量而非机体扫过或制动尾部。
+
+安全含义：探索腿不再保证“从最坏点能停住”，跟踪发散由执行器逐周期跟踪证书（0.1 m / 0.34 m/s）约束；HOLD（站点证书）仍严格。**两项叠加只作用于 EXPLORE 的移动腿**。
 
 ## 阶段 1 的第一个完成条件
 

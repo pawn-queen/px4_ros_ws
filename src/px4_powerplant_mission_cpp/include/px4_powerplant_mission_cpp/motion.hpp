@@ -2,6 +2,7 @@
 
 #include "px4_powerplant_mission_cpp/core.hpp"
 #include <deque>
+#include <vector>
 #include <mutex>
 
 namespace powerplant {
@@ -79,6 +80,12 @@ struct MotionLimits {
   bool reference_governor = false;
   // Flight legs prove the full admitted navigation age and tracking error.
   bool robust_airborne_admission = false;
+  // Nominal swept envelope (GLOSSARY, stage4-r27): certify the body sweep plus
+  // the measured tracking error only, with no tracking/sigma admission margin
+  // and no reaction/braking stop. EXPLORE tracking legs only; holds and every
+  // other phase keep the full stop certificate.
+  bool nominal_swept_envelope = false;
+  double nominal_sweep_margin_m = .05;
   // Candidate ranking may skip the explanation of an already rejected plan.
   bool collect_admission_blockage = true;
   // Fixed at plan adoption, never a runtime trajectory-clock multiplier.
@@ -115,13 +122,32 @@ struct GroundSupportAuthorization {
 // occupied cell always vetoes and revocation is automatic through the map.
 struct DeclaredSafeRegion {
   Vec3 minimum = Vec3::Zero(), maximum = Vec3::Zero();
+  // Additional disjoint AABBs in the same ENU frame. The ROI corridor uses
+  // this slot so the authorizer still sees one declared-evidence object.
+  std::vector<std::pair<Vec3, Vec3>> additional;
   bool valid() const {
-    return minimum.allFinite() && maximum.allFinite() &&
-           (minimum.array() <= maximum.array()).all();
+    const auto valid_box = [](const Vec3 &lo, const Vec3 &hi) {
+      return lo.allFinite() && hi.allFinite() &&
+             (lo.array() <= hi.array()).all();
+    };
+    if (!valid_box(minimum, maximum))
+      return false;
+    return std::all_of(additional.begin(), additional.end(),
+                       [&](const auto &box) {
+                         return valid_box(box.first, box.second);
+                       });
   }
   bool contains(const Vec3 &lo, const Vec3 &hi) const {
-    return valid() && (lo.array() >= minimum.array()).all() &&
-           (hi.array() <= maximum.array()).all();
+    if (!valid())
+      return false;
+    const auto in = [&](const Vec3 &minimum, const Vec3 &maximum) {
+      return (lo.array() >= minimum.array()).all() &&
+             (hi.array() <= maximum.array()).all();
+    };
+    if (in(minimum, maximum))
+      return true;
+    return std::any_of(additional.begin(), additional.end(),
+                       [&](const auto &box) { return in(box.first, box.second); });
   }
 };
 

@@ -54,6 +54,7 @@ void validate(const PlanningMap &m, const ExplorationConfig &c) {
   if ((c.task_roi && !c.task_roi->valid()) ||
       (c.access_region && !c.access_region->valid()) ||
       !std::isfinite(c.roi_access_margin_m) || c.roi_access_margin_m < 0 ||
+      !std::isfinite(c.min_return_margin_s) || c.min_return_margin_s < 0 ||
       !std::isfinite(c.roi_revisit_penalty_s) || c.roi_revisit_penalty_s < 0)
     throw std::invalid_argument("invalid task ROI configuration");
 }
@@ -952,6 +953,11 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
           ++low_budget;
           continue;
         }
+        if (std::isfinite(c.min_return_margin_s) &&
+            c.min_return_margin_s > 0 && margin < c.min_return_margin_s) {
+          ++low_budget;
+          continue;
+        }
         double score =
             c.information_weight * std::log1p(view.count) +
             c.surface_weight * std::log1p(view.surface) -
@@ -1051,4 +1057,132 @@ plan_frontier(const PlanningMap &m, const Vec3 &current, const Vec3 &home,
                                 surfaces, variance_at, visited, cancel)
       .plan;
 }
+std::optional<RoiBottleneck> roi_access_bottleneck(
+    const PlanningMap &m, const Vec3 &current, const Vec3 &home,
+    const TaskRoi &roi, const ExplorationConfig &c, const Cancel &cancel,
+    std::string *diagnostic) {
+  const auto fail = [&](const std::string &why) {
+    if (diagnostic)
+      *diagnostic = why;
+    return std::nullopt;
+  };
+  try {
+    if (!current.allFinite() || !home.allFinite() || !roi.valid())
+      return fail("invalid_input");
+    check_cancel(cancel);
+    validate(m, c);
+    auto free = filtered_free(m);
+    if (free.empty())
+      return fail("free_empty");
+    auto safe = cached_safe(m, free, c, cancel);
+    auto sk = snap(current, safe, m.resolution, c.start_snap_radius_m);
+    auto hk = snap(home, safe, m.resolution, c.goal_snap_radius_m);
+    if (!sk || !hk)
+      return fail("snap_failed");
+    auto outward = dijkstra(safe, *sk, m.resolution, inf, cancel);
+    auto homeward = dijkstra(safe, *hk, m.resolution, inf, cancel);
+    if (!homeward.distance.count(*sk))
+      return fail("homeward_start_missing");
+    TaskRoi region;
+    if (c.access_region)
+      region = *c.access_region;
+    else {
+      region.minimum = roi.minimum.cwiseMin(current).cwiseMin(home);
+      region.maximum = roi.maximum.cwiseMax(current).cwiseMax(home);
+      region = region.expanded(c.roi_access_margin_m);
+    }
+    const auto frontiers = extract_frontiers(m);
+    std::optional<RoiBottleneck> best;
+    double best_score = inf;
+    size_t reachable = 0, region_hits = 0;
+    const double approach_radius = c.clearance_radius_m + 2 * m.resolution;
+    for (const auto &[free_key, neighbors] : frontiers) {
+      check_cancel(cancel);
+      // The free cell that touches unknown is not itself clearance-safe: it is
+      // exactly one unknown neighbour away. Observe from a nearby safe cell
+      // that can still see the same bottleneck unknown cells.
+      Key approach = free_key;
+      if (!safe.count(approach)) {
+        bool found = false;
+        for (const auto &off : offsets(approach_radius, m.resolution)) {
+          const Key candidate = add(free_key, off);
+          if (safe.count(candidate)) {
+            approach = candidate;
+            found = true;
+            break;
+          }
+        }
+        if (!found)
+          continue;
+      }
+      if (!outward.distance.count(approach) ||
+          !homeward.distance.count(approach))
+        continue;
+      ++reachable;
+      RoiBottleneck candidate;
+      candidate.observation_anchor = center(approach, m.resolution);
+      candidate.has_observation_anchor = true;
+      bool excluded = false;
+      for (const auto &n : neighbors) {
+        if (!region.intersects_cell(n, m.resolution))
+          continue;
+        if (c.roi_bottleneck_exclude.count(n))
+          excluded = true;
+        candidate.unknown_cells.insert(n);
+      }
+      if (excluded)
+        continue;
+      if (candidate.unknown_cells.empty())
+        continue;
+      ++region_hits;
+      Vec3 sum = Vec3::Zero();
+      for (const auto &n : candidate.unknown_cells)
+        sum += center(n, m.resolution);
+      candidate.centroid = sum / double(candidate.unknown_cells.size());
+      candidate.distance_m = (candidate.centroid - current).norm();
+      candidate.roi_distance_m = roi.distance_m(candidate.centroid);
+      const double score =
+          candidate.distance_m + .25 * candidate.roi_distance_m;
+      if (score < best_score) {
+        best_score = score;
+        best = std::move(candidate);
+      }
+    }
+    if (best && c.roi_bottleneck_target_radius_m > 0) {
+      const int radius = int(std::ceil(c.roi_bottleneck_target_radius_m /
+                                        m.resolution));
+      const Key center_key = key(best->centroid, m.resolution);
+      for (int dx = -radius; dx <= radius; ++dx)
+        for (int dy = -radius; dy <= radius; ++dy)
+          for (int dz = -radius; dz <= radius; ++dz) {
+            const Key k{center_key[0] + dx, center_key[1] + dy,
+                        center_key[2] + dz};
+            if (!inside(k, m.bounds) || m.free.count(k) ||
+                m.occupied.count(k) ||
+                !region.intersects_cell(k, m.resolution))
+              continue;
+            best->unknown_cells.insert(k);
+          }
+    }
+    if (best && best->unknown_cells.size() > 64)
+      best->unknown_cells = Keys(best->unknown_cells.begin(),
+                                 std::next(best->unknown_cells.begin(), 64));
+    if (!best)
+      return fail("no_candidate frontiers=" + std::to_string(frontiers.size()) +
+                  " reachable=" + std::to_string(reachable) +
+                  " region_hits=" + std::to_string(region_hits));
+    return best;
+  } catch (const std::exception &error) {
+    return fail(std::string("exception: ") + error.what());
+  }
+}
+
+size_t resolved_unknown_cells(const PlanningMap &map, const Keys &cells) {
+  size_t resolved = 0;
+  for (const auto &k : cells)
+    if (map.free.count(k) || map.occupied.count(k))
+      ++resolved;
+  return resolved;
+}
+
 } // namespace powerplant

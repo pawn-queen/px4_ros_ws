@@ -41,25 +41,41 @@ powerplant_offboard_mission:
     motion_tracking_soft_guard_enabled: true
     prediction_probe_enabled: true
     prediction_probe_cell_threshold: 0.2
+    # Stage4-r27: SITL failure cells are unknown pockets with no free corridor,
+    # so require their own free ray evidence instead of BFS connectivity.
+    prediction_allow_disconnected_free_evidence: true
+    # Stage4-r27: EXPLORE tracking legs certify the actual body sweep plus the
+    # measured tracking error; HOLD and every other phase keep the full stop
+    # certificate.
+    motion_nominal_sweep_margin_m: 0.05
     takeoff_response_sync_enabled: false
     takeoff_transition_budget_enabled: false
     motion_body_radius_m: 0.5
     motion_body_z_min_m: -0.06
     motion_body_z_max_m: 0.5
-    motion_airborne_body_radius_m: 0.489
+    motion_airborne_body_radius_m: 0.49
     motion_airborne_body_z_min_m: -0.184
     motion_airborne_body_z_max_m: 0.489
     motion_attitude_scan_enabled: true
-    motion_attitude_scan_max_deg: 20.0
+    motion_attitude_scan_max_deg: 40.0
     motion_attitude_scan_view_half_fov_deg: 25.0
     # Fore-aft swing scan (GLOSSARY): r4 showed a static 10 deg offset cannot
     # stay inside the tracking certificate. This profile exercises the swing.
     motion_swing_scan_enabled: true
-    # Practical cap: 30 deg breaks the UWB localization (stage4-r16). 20 deg
-    # single-sided (40 deg total) is the largest trackable scan here.
+    # Practical cap: 40 deg single-sided (80 deg total). The navigation health
+    # tilt gate (initial_scan_max_tilt_rad) is raised to match; the x500 thrust
+    # margin (hover throttle ~0.746) saturates beyond ~42 deg.
+    motion_swing_scan_max_amplitude_m: 0.75
     # x500 SITL hover throttle from the stage4-r2 ulog hover_thrust_estimate.
     motion_attitude_scan_hover_thrust: 0.746
-    initial_scan_max_tilt_rad: 0.35
+    initial_scan_max_tilt_rad: 0.7
+    # Ground-contact takeoff/landing support cone stays at 20 deg; the
+    # airborne swing scan uses initial_scan_max_tilt_rad (40 deg).
+    takeoff_ground_max_tilt_rad: 0.35
+    # The 40 deg sweep is 16 segments (~55 s) followed by the depth-heading
+    # rotation and first-leg check, so it outgrows the 100 s initial-scan
+    # deadline (stage4-r22 returned home without exploring).
+    initial_scan_timeout_s: 180.0
     camera_translation_flu:
     - 0.13233
     - 0.0

@@ -86,6 +86,9 @@ powerplant_offboard_mission:
     prediction_calibration_log_enabled: true
     first_leg_fast_path_enabled: false
     explore_rolling_continuation_enabled: false
+    # Hard P1 return-corridor reserve: a local step must leave this much
+    # remaining budget after its certified return (not merely non-negative).
+    explore_min_return_margin_s: 10.0
     safe_region_enabled: true
     safe_region_min_x_m: -6.0
     safe_region_max_x_m: 12.0

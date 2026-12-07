@@ -308,7 +308,11 @@ OffboardMissionNode::safety_required(const Vec3 &target) {
   if (phase_ != Phase::Explore && phase_ != Phase::Target &&
       phase_ != Phase::Return)
     return {false, ""};
-  if (!map_fresh())
+  // The fallback landing leg (GLOSSARY) descends into the surveyed takeoff
+  // column, whose clearance was confirmed before takeoff and does not depend
+  // on the map. A stale map must not stop that certified descent (stage4-r25
+  // hung with permit=0 after the map went stale mid-return).
+  if (!map_fresh() && !return_retreat_to_column_)
     return {true, "3D observed voxel map missing or stale"};
   if (waypoints_.empty() && !airborne_observation_)
     return {true, explore_wait_.empty() ? "waiting for known-free route"

@@ -244,7 +244,23 @@ struct ExplorationConfig {
   double progress_weight = 0, progress_max_step_m = 2;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   double roi_access_margin_m = 10, roi_revisit_penalty_s = 5;
+  // Hard lower bound on the remaining return reserve after the step. Zero
+  // preserves the historical behaviour; Access profiles should raise it so a
+  // local step cannot consume the corridor that lets the vehicle return.
+  double min_return_margin_s = 0;
   KeyMap<size_t> roi_recent_observations;
+  // P2: unknown cells at the first reachable ROI-route bottleneck. When set,
+  // the planner may spend a bounded observation step on these cells before
+  // retrying the ROI route. Diagnostic/advisory only; never an authorization.
+  Keys roi_bottleneck_targets;
+  // Bottlenecks already observed (or observed without evidence); do not keep
+  // selecting the same frontier when it is blocked by occupied structure.
+  Keys roi_bottleneck_exclude;
+  std::optional<Vec3> roi_bottleneck_anchor;
+  double roi_bottleneck_target_radius_m = 1.0;
+  // Ask the planning worker (not the mission thread) to compute the next
+  // reachable ROI-route bottleneck. Cheap trigger; Dijkstra stays off-thread.
+  bool roi_bottleneck_probe = false;
   // Optional P2 adapters. Empty retains the explicit offline P1 model.
   std::shared_ptr<const TopologyGuide> topology_guide;
   // Includes motion and yaw time, excluding observation dwell. face_path=true
@@ -349,6 +365,15 @@ struct FrontierDecision {
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   size_t roi_unknown_remaining = 0;
 };
+// First reachable known-free/unknown boundary toward the task ROI. It is
+// evidence for P2 active observation; it never grants motion authorization.
+struct RoiBottleneck {
+  Keys unknown_cells;
+  Vec3 centroid = Vec3::Zero();
+  Vec3 observation_anchor = Vec3::Zero();
+  bool has_observation_anchor = false;
+  double distance_m = 0, roi_distance_m = 0;
+};
 void check_cancel(const Cancel &cancel);
 KeyMap<Keys> extract_frontiers(const PlanningMap &map);
 bool path_is_known_free(const PlanningMap &, const Path &,
@@ -367,6 +392,14 @@ FrontierDecision plan_frontier_detailed(
     const KeyMap<double> &surfaces = {},
     const std::function<double(const Key &)> &variance_at = {},
     const Keys &visited = {}, const Cancel &cancel = {});
+// Find the nearest reachable free/unknown boundary toward `roi` inside the
+// Access region. The result is diagnostic/observation input only.
+std::optional<RoiBottleneck> roi_access_bottleneck(
+    const PlanningMap &, const Vec3 &current, const Vec3 &home,
+    const TaskRoi &roi, const ExplorationConfig & = {},
+    const Cancel &cancel = {}, std::string *diagnostic = nullptr);
+// Number of observed unknown cells that are now observed free or occupied.
+size_t resolved_unknown_cells(const PlanningMap &, const Keys &);
 Path local_segment(const Path &, double length);
 // The single straight leg the executor would actually fly along a voxel route:
 // the farthest point within `length` whose chord stays within `lateral_m` of

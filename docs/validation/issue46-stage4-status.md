@@ -105,7 +105,30 @@
    - **振幅上限与跟踪界**：`motion_swing_scan_max_amplitude_m` 保持 0.35 m（≈23°）；摆动跟踪界 `motion_swing_scan_position_tolerance_m` 0.5 m、`velocity_tolerance_mps` 1.5 m/s。检查 profile `motion_attitude_scan_max_deg` 设为 **20**（30° 起 UWB 定位失稳）。
    - **四个运行时修复**（r14–r21 逐次暴露）：① 摆动期间静态姿态命令永不武装（`sync_attitude_command` 加 `!motion_swing_scan_enabled`，否则段间窗口以 0.025 m 悬停门槛触发 `ATTITUDE_SCAN_POSITION_ERROR`）；② 开始余量相对摆动自身跟踪界（否则 0.025 m 门槛使 sweep 被跳过）；③ sweep 结束保持宽松界直到停稳且进入严格 `motion_tracking_position_tolerance_m`（0.1 m）；④ 摆动锚点用 HOLD 参考 `motion_target_` 而非实测位置（消除清参考时的跳变）。
    - **r21（`log/issue46/stage4-r21`）**：sweep 的 10°/20° 共 8 段全部启动、0 拒绝、0 中止、无 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`、无 `MOTION_NAVIGATION_INVALID`，`attitude_scan_sweep_finished` 正常结束，摆动阶段无 fault。
-   - **物理限制**：倾角 = 水平加速度 `g·tanθ`，速度误差 ≈ `g·tanθ·τ`（τ≈0.24 s）；20° 实测 0.27 m / 0.94 m/s，30° 段让 UWB 残差质量门失守（`MOTION_NAVIGATION_INVALID`）。45° 需 ≈9.8 m/s²、峰值 ≈3.4 m/s，在当前 UWB 定位 + x500 位姿控制器下不可达；20° 是实用上限，已是相对 r4 静态偏置（约 4°）的明显改善。
+   - **物理限制（r16 更正）**：倾角 = 水平加速度 `g·tanθ`，速度误差 ≈ `g·tanθ·τ`（τ≈0.24 s）。r16 的 30° 摆动在 `MOTION_NAVIGATION_INVALID` 处真值 roll 峰值 20.8°，正是导航健康倾角门 `initial_scan_max_tilt_rad`（0.35 rad = 20°）触发，**不是 UWB**（纯计算复现 UWB 三边定位在 30° 摆动下 0 次拒绝、残差 ~0.04 m）。45° 受 x500 推力裕度（悬停油门 0.746，`0.746/cos45=1.055` 超饱和）与 `MPC_TILTMAX_AIR=45°` 双重卡死。
+
+14. **40° 摆动（r22，2026-12-07）**
+   - **根因更正**：r16 的 `MOTION_NAVIGATION_INVALID` 是 `motion_state().healthy` 里 `tilt(orientation_) <= initial_scan_max_tilt_rad`（0.35 rad = 20°）触发，与 UWB 无关。把该门提到 0.7（40°）。
+   - **连带改动**：① SDF 机体包络在 40° 重新审计（`validation/evidence/sitl_body_envelope.json` 的 `total_tilt_bound_rad` 0.35→0.7，`body_envelope.py --tilt-rad 0.7`）；② `verified_body_envelope` 改用 `motion_airborne_body_*`（空中机体）容纳 40° 包络；③ 解耦地面支撑：新增 `takeoff_ground_max_tilt_rad`（默认 0.35，起降水平），`initial_scan_max_tilt_rad` 只管空中摆动——否则 40° 会让相机/旋翼扫到比起落架更低、`support-first contact` 证明失效；④ 振幅上限 `motion_swing_scan_max_amplitude_m` 0.35→0.75（A(40°)≈0.682 m）、摆动跟踪界 1.0 m / 2.5 m/s、`motion_attitude_scan_max_deg` 20→40。
+   - **r22（`log/issue46/stage4-r22`）**：sweep 的 10°/20°/30°/40° 共 16 段全部启动、0 拒绝、0 中止、无 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`、无 `MOTION_NAVIGATION_INVALID`，`attitude_scan_sweep_finished` 正常结束（84.03 s），摆动阶段无 fault。真值机体倾角峰值 33.6°（设计 40°，高位有约 6° 控制器滞后），已是 r21 的 20° 上限的显著提升。
+
+15. **探索与返航兜底修复（r23–r26，2026-12-07）**
+   - **r23 发现**：40° 摆动把 `initial_scan_timeout_s`（100 s）耗尽——16 段 ≈55 s 加后续转动补扇区，初扫期限在 126 s 直接返航、没进 EXPLORE。修复：check profile `initial_scan_timeout_s: 180.0`。
+   - **r24 发现（第一层）**：EXPLORE 里 `change_near_path`/`change_near_goal` 把「地图更新的 FREE 格」也判为计划失效，规划 5–20 s 期间地图更新十几版，计划反复作废（6 次 `explore_plan_rejected`），站点准入窗口内一条腿都派不出（`attempts=0`）→ 返航。修复：`plan_changes_relevant` 无条件跳过 `free && !occupied` 的变化格——地图单调（unknown→free 或 →occupied），只有新 occupied 能作废旧计划；运行时 takeover 本来就会按当前地图重证。**r25 验证：`change_near_path` 0 次、`explore_plan_rejected` 0 次，视点 selected 12、observed 3。**
+   - **r25 发现（兜底降落腿）**：返航 430.6 s 派发了到柱体的兜底降落腿，但地图在 370.57 s 失鲜后 60+ s 不恢复，`safety_required` 的 `map_fresh()` 门令 `permit=0`，腿飞不动、任务挂起。修复：`safety_required`/`remaining_path_safe` 在 `return_retreat_to_column_` 时豁免 `map_fresh()`（柱体起飞前已确认，不依赖地图；`path_is_known_free` 仍按地图内容否决 occupied）。
+   - **r26（`log/issue46/stage4-r26`）**：`exit_reason=complete`、**无 mission fault、非预期物理接触 0**。摆动 19 段全部干净（40°）；`change_near_path` 0 次；返航 3 次站点准入期限后，607.7 s 在已确认起飞柱体内 `return_column_landing` → `landing`（无 fault）。失败检查仅剩 3 项 runner 侧反应预算与 `actual_return_home_stopped_before_landing`（兜底落在柱体、未回 home，属设计行为）。摆动验收（`swing_scan_acceptance`）通过。
+   - **仍待处理（第二层）**：EXPLORE 的 `UNKNOWN_MOTION_ENVELOPE` 仍限制观察——r26 视点 selected 16、observed 仅 2，3 次执行器拒绝 + 3 次站点期限。这是预测探步未接上的核心问题（ray_kernel `connected=0`），需要放宽连通性/扩安全区先验，或探索腿改用名义扫过体积（与摆动 r14 同源），均涉及安全论证。
+
+16. **探索第二层：预测连通放宽与名义扫过包络（r27，2026-12-07）**
+   - **归因**：r26 的 3 次 `UNKNOWN_MOTION_ENVELOPE` 未知格 **100% 在 `unknown_margin`**（`unknown_nominal=0`、`unknown_stop=0`）——机体扫过与制动尾部都在已知 free 内，撞未知格的是 admission 余量（0.1 m 跟踪 + 2σ 定位协方差）在视点边界外扩的那一圈。预测探步的连通搜索恒为 `connected=0`（失败格在无自由走廊的未知口袋），授权数为 0。
+   - **方案 A（预测连通放宽）**：`authorize_probe_box`、续飞证据、`prepared_leg_probe` 的预测格收集不再要求 BFS 连通；预测格只要自身 `free_evidence > 0` 且障碍概率上界 ≤ 阈值即可授权（occupied 仍否决）。参数 `prediction_allow_disconnected_free_evidence`（默认 true），ADR-0005 第七次修订。
+   - **方案 C（名义扫过包络）**：新增 `MotionLimits::nominal_swept_envelope` 与 `motion_nominal_sweep_margin_m`（默认 0.05 m）。`reserve_box_with_margins` 在该标志下只加名义余量、不加跟踪/σ admission 余量、不加反应/制动停止余量。`update_motion_input` 只在 `Phase::Explore` 设置该标志；执行器只在 `Tracking` 模式使用它（HOLD 及所有其他阶段保持完整停止证书）；任务侧 `motion_limits()` 与 `certified_time` 返程证明保持严格。**A+C 叠加**：名义体积内的未知格再由 A 的预测证据授权。
+   - 测试：`PredictionProbe.DisconnectedFreeEvidenceFollowsTheRelaxationFlag`（放宽开/关）、`P2Motion.NominalSweptEnvelopeCertifiesTheBodySweepOnly`（严格拒、名义过）；HP 全量 gtest 仅 `test_p1_mission` 4 个既有失败。
+   - **r27–r29（SITL）**：
+     - r27：初扫首段被拒（`return later-leg UNKNOWN_MOTION_ENVELOPE ×11`），未进 EXPLORE 即按 180 s 期限返航。该首段拒绝在地图状态不利时偶发（r23 同），是既有问题，与 A/C 无关。
+     - r28：进入 EXPLORE；C 让腿能飞（9 段 `motion_admission_leg_stopped`），但预测探步被 `prediction_probe_model == "legacy_distance"` 门挡住，ray_kernel 探步从未用于普通探索腿——全目标规划因端点机体扫到未知被缩短，出现 2 次 `MOTION_ADMISSION_INTENT_MISMATCH`，视点 selected 12、observed 0。
+     - 修复：去掉该 legacy 门，ray_kernel 探步改用 `maps_.ray_evidence()` 构建快照；探步候选首项是完整目标（`route_back == target`）。
+     - **r29（`log/issue46/stage4-r29`）**：进入 EXPLORE；探步以完整目标构建（`route_back == target`），8 段腿飞完，**`motion_plan_rejected` 0、`MOTION_ADMISSION_INTENT_MISMATCH` 0**（A+C 在运动层生效）。但视点 selected 7、observed 仍 0：选中的视点在 10+ m 外，本地步只有约 0.2 m（z 在 4.38↔4.88 间往返），两次站点准入期限到期后返航。剩余瓶颈已不在运动包络，而在**探索的路线/步长生成与观测完成条件**（本地步太小、视点无法到达），属下一独立议题。
 
 ## 二、SITL 证据矩阵
 

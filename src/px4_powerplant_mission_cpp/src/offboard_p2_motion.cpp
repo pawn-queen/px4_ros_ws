@@ -8,17 +8,38 @@ namespace powerplant {
 OffboardMissionNode::~OffboardMissionNode() { motion_.reset(); }
 
 std::optional<DeclaredSafeRegion> OffboardMissionNode::declared_safe_region() const {
-  if (!px4_takeoff_anchor_ || !b("safe_region_enabled"))
+  if (!px4_takeoff_anchor_)
+    return std::nullopt;
+  const bool safe = b("safe_region_enabled");
+  const bool corridor = b("roi_corridor_enabled");
+  if (!safe && !corridor)
     return std::nullopt;
   DeclaredSafeRegion r;
-  r.minimum = *px4_takeoff_anchor_ +
-              Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
-                   d("safe_region_min_z_m"));
-  r.maximum = *px4_takeoff_anchor_ +
-              Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
-                   d("safe_region_max_z_m"));
+  if (safe) {
+    r.minimum = *px4_takeoff_anchor_ +
+                Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
+                     d("safe_region_min_z_m"));
+    r.maximum = *px4_takeoff_anchor_ +
+                Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
+                     d("safe_region_max_z_m"));
+  } else {
+    r.minimum = *px4_takeoff_anchor_ +
+                Vec3(d("roi_corridor_min_x_m"), d("roi_corridor_min_y_m"),
+                     d("roi_corridor_min_z_m"));
+    r.maximum = *px4_takeoff_anchor_ +
+                Vec3(d("roi_corridor_max_x_m"), d("roi_corridor_max_y_m"),
+                     d("roi_corridor_max_z_m"));
+  }
+  if (safe && corridor)
+    r.additional.emplace_back(
+        *px4_takeoff_anchor_ +
+            Vec3(d("roi_corridor_min_x_m"), d("roi_corridor_min_y_m"),
+                 d("roi_corridor_min_z_m")),
+        *px4_takeoff_anchor_ +
+            Vec3(d("roi_corridor_max_x_m"), d("roi_corridor_max_y_m"),
+                 d("roi_corridor_max_z_m")));
   if (!r.valid() || !r.contains(*px4_takeoff_anchor_, *px4_takeoff_anchor_))
-    throw std::invalid_argument("invalid declared safe region");
+    throw std::invalid_argument("invalid declared safe region or ROI corridor");
   return r;
 }
 
@@ -29,6 +50,8 @@ PredictionConfig OffboardMissionNode::prediction_config() const {
                      : PredictionModel::RayKernel;
   config.resolution_m = maps_.map.resolution;
   config.cell_threshold = d("prediction_probe_cell_threshold");
+  config.allow_disconnected_free_evidence =
+      b("prediction_allow_disconnected_free_evidence");
   config.kernel_free_bandwidth_m =
       config.resolution_m * d("prediction_ray_free_bandwidth_voxels");
   config.kernel_occupied_bandwidth_m =
@@ -791,6 +814,13 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   in.domain = motion_domain();
   in.limits = motion_limits();
   in.limits.robust_airborne_admission = airborne_admission_enabled() || targeted_scan;
+  // Nominal swept envelope for EXPLORE tracking legs (GLOSSARY, stage4-r27):
+  // the mission's own planning proofs stay strict (motion_limits() is
+  // unchanged); only the executor's leg plan and per-cycle tracking box use it.
+  if (phase_ == Phase::Explore) {
+    in.limits.nominal_swept_envelope = true;
+    in.limits.nominal_sweep_margin_m = d("motion_nominal_sweep_margin_m");
+  }
   if (swing_scan_active_ && swing_scan_started_steady_ns_ > 0) {
     // The swing's dedicated tracking bounds (GLOSSARY: swing envelope) replace
     // the strict hover certificate only while the swing runs; the envelope
@@ -883,12 +913,18 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
           prepared_leg_prediction_config_ = {};
           prepared_reason.clear();
         } else if (b("prediction_probe_enabled") &&
-                   !prediction_disabled_station_ && in.domain.map &&
-                   s("prediction_probe_model") == "legacy_distance") {
+                   !prediction_disabled_station_ && in.domain.map) {
           const auto pc = prediction_config();
+          // The ray-kernel model needs the measured rays; without them its
+          // snapshot predicts nothing (stage4-r27: the probe path was gated to
+          // the legacy model, so the relaxed-connectivity ray evidence never
+          // reached an EXPLORE leg).
+          const auto rays = pc.model == PredictionModel::RayKernel
+              ? maps_.ray_evidence() : nullptr;
           auto snapshot = std::make_shared<const PredictionSnapshot>(
               build_prediction_snapshot(*in.domain.map, certified.position_enu,
-                                        pc, maps_.observation_revision));
+                                        pc, maps_.observation_revision, {}, rays,
+                                        ns()));
           // Short-horizon refinement: the full step's stop envelope can reach
           // disconnected unknown space even when a shorter probe step is
           // certifiable. Try the full target first, then half and quarter.
@@ -963,8 +999,11 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
                  in.domain.safe_region->contains(lo, hi)))
               continue;
             const auto found = prepared_leg_prediction_->cells.find(key);
-            if (found == prepared_leg_prediction_->cells.end() ||
-                !found->second.connected_to_observed_free ||
+            const bool predicted_free = found != prepared_leg_prediction_->cells.end() &&
+                (found->second.connected_to_observed_free ||
+                 (prepared_leg_prediction_config_.allow_disconnected_free_evidence &&
+                  found->second.free_evidence > 0.));
+            if (!predicted_free ||
                 found->second.obstacle_probability >
                     prepared_leg_prediction_config_.cell_threshold)
               continue;
@@ -1091,7 +1130,8 @@ bool OffboardMissionNode::motion_stopped() const {
 const PlanningMap &OffboardMissionNode::planning_domain_map() const {
   const auto &base = planning_map();
   const bool column = home_ && b("takeoff_region_confirmed");
-  const bool region_enabled = px4_takeoff_anchor_ && b("safe_region_enabled");
+  const bool region_enabled = px4_takeoff_anchor_ &&
+      (b("safe_region_enabled") || b("roi_corridor_enabled"));
   if (!column)
     return base;
   std::vector<double> signature = {
@@ -1105,7 +1145,11 @@ const PlanningMap &OffboardMissionNode::planning_domain_map() const {
                       px4_takeoff_anchor_->z(), d("safe_region_min_x_m"),
                       d("safe_region_min_y_m"), d("safe_region_min_z_m"),
                       d("safe_region_max_x_m"), d("safe_region_max_y_m"),
-                      d("safe_region_max_z_m")});
+                      d("safe_region_max_z_m"),
+                      b("roi_corridor_enabled") ? 1. : 0.,
+                      d("roi_corridor_min_x_m"), d("roi_corridor_min_y_m"),
+                      d("roi_corridor_min_z_m"), d("roi_corridor_max_x_m"),
+                      d("roi_corridor_max_y_m"), d("roi_corridor_max_z_m")});
   // The derived view is a pure function of the cached base view and these
   // parameters; rebuilding it per call stalls the single-threaded executor.
   if (domain_map_ && domain_map_base_ == navigation_map_ &&
@@ -1137,16 +1181,10 @@ const PlanningMap &OffboardMissionNode::planning_domain_map() const {
           m.free.insert(k);
       }
   if (region_enabled) {
-    DeclaredSafeRegion region;
-    region.minimum = *px4_takeoff_anchor_ +
-                     Vec3(d("safe_region_min_x_m"), d("safe_region_min_y_m"),
-                          d("safe_region_min_z_m"));
-    region.maximum = *px4_takeoff_anchor_ +
-                     Vec3(d("safe_region_max_x_m"), d("safe_region_max_y_m"),
-                          d("safe_region_max_z_m"));
-    if (!region.valid())
-      throw std::invalid_argument("invalid declared safe region");
-    const auto stats = seed_declared_free(m, region);
+    const auto declared = declared_safe_region();
+    if (!declared)
+      throw std::invalid_argument("declared safe region is unavailable");
+    const auto stats = seed_declared_free(m, *declared);
     if (!domain_map_ || domain_map_signature_ != signature) {
       std::fprintf(stderr,
                    "safe_region_seed: anchor=[%.2f,%.2f,%.2f] "
@@ -1154,9 +1192,20 @@ const PlanningMap &OffboardMissionNode::planning_domain_map() const {
                    "free_added=%zu occupied_inside=%zu\n",
                    px4_takeoff_anchor_->x(), px4_takeoff_anchor_->y(),
                    px4_takeoff_anchor_->z(),
-                   region.minimum.x(), region.minimum.y(), region.minimum.z(),
-                   region.maximum.x(), region.maximum.y(), region.maximum.z(),
+                   declared->minimum.x(), declared->minimum.y(),
+                   declared->minimum.z(), declared->maximum.x(),
+                   declared->maximum.y(), declared->maximum.z(),
                    stats.free_added, stats.occupied_cells);
+      for (const auto &box : declared->additional) {
+        DeclaredSafeRegion extra{box.first, box.second};
+        const auto extra_stats = seed_declared_free(m, extra);
+        std::fprintf(stderr,
+                     "roi_corridor_seed: min=[%.2f,%.2f,%.2f] "
+                     "max=[%.2f,%.2f,%.2f] free_added=%zu occupied_inside=%zu\n",
+                     box.first.x(), box.first.y(), box.first.z(),
+                     box.second.x(), box.second.y(), box.second.z(),
+                     extra_stats.free_added, extra_stats.occupied_cells);
+      }
     }
   }
   // A derived planning view carries surveyed evidence; the receiver and its

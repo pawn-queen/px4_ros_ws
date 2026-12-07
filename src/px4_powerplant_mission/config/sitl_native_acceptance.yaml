@@ -359,7 +359,10 @@ powerplant_offboard_mission:
     initial_scan_yaw_rate_radps: 0.2
     initial_scan_yaw_dwell_s: 0.3
     initial_scan_yaw_tolerance_rad: 0.12
-    initial_scan_max_tilt_rad: 0.35
+    initial_scan_max_tilt_rad: 0.7
+    # Ground-contact takeoff/landing support cone stays at 20 deg; the
+    # airborne swing scan uses initial_scan_max_tilt_rad (40 deg).
+    takeoff_ground_max_tilt_rad: 0.35
     initial_scan_max_tilt_variance_rad2: 0.5
     initial_scan_max_speed_mps: 0.35
     initial_scan_max_hover_yaw_rate_radps: 0.12

@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 PARAMETERS = ("takeoff_region_radius_m", "takeoff_region_height_m", "takeoff_height_m",
               "motion_body_radius_m", "motion_body_z_min_m", "motion_body_z_max_m",
-              "initial_scan_max_tilt_rad", "explore_clearance_radius_m")
+              "takeoff_ground_max_tilt_rad", "explore_clearance_radius_m")
 
 
 def parameter_fingerprint(parameters):
@@ -99,7 +99,7 @@ def audit_takeoff_domain(world, models, parameters, home=(0.0,0.0,0.1), *,
     checks={"positive_operating_column":radius>0 and height>0 and values["takeoff_height_m"]>0,
         "nominal_body_parameters_valid":values["motion_body_radius_m"]>0
             and values["motion_body_z_min_m"]<values["motion_body_z_max_m"]
-            and values["initial_scan_max_tilt_rad"]>=0 and values["explore_clearance_radius_m"]>=0,
+            and values["takeoff_ground_max_tilt_rad"]>=0 and values["explore_clearance_radius_m"]>=0,
         "operating_column_contained":bool(np.all(home[:2]-radius>=minimum[:2]-1e-10)
             and np.all(home[:2]+radius<=maximum[:2]+1e-10)
             and home[2]>=minimum[2]-1e-10 and home[2]+height<=maximum[2]+1e-10),
@@ -239,7 +239,7 @@ def generate_ground_support_model(world, models, body_audit, parameters,
         if actual!=digest:
             raise RuntimeError(f"body SDF changed since support audit: {path}")
         source_hashes[str(path)]=actual
-    alpha=float(parameters["initial_scan_max_tilt_rad"])
+    alpha=float(parameters["takeoff_ground_max_tilt_rad"])
     if not math.isfinite(alpha) or alpha < 0 or alpha>float(audit.get("total_tilt_bound_rad",-1)):
         raise RuntimeError("support tilt exceeds the audited body envelope")
     env={**os.environ,"SDF_PATH":os.pathsep.join((str(models),os.environ.get("SDF_PATH", "")))}

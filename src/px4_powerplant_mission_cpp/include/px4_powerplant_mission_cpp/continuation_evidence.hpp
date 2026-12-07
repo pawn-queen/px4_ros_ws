@@ -42,7 +42,12 @@ inline bool path_is_probe_authorized(const Path &path,
       if (domain.map->free.count(k))
         continue;
       const auto cell = snapshot.query_cell(k);
-      if (!cell || !cell->connected_to_observed_free ||
+      // Relaxed connectivity (stage4-r27): own free ray evidence is accepted
+      // when the connectivity search is disabled for this run.
+      const bool predicted_free = cell &&
+          (cell->connected_to_observed_free ||
+           (config.allow_disconnected_free_evidence && cell->free_evidence > 0.));
+      if (!cell || !predicted_free ||
           cell->obstacle_probability > config.cell_threshold)
         return false;
     }

@@ -215,16 +215,16 @@ TEST(SwingScan, SweptBoxCoversOnlyTheActualSwing) {
 }
 
 TEST(SwingScan, SpecForTiltRespectsTheAmplitudeBound) {
-  // 20 deg single-sided fits under the 0.35 m bound (~23 deg cap, stage4-r16);
-  // 30 deg does not (A(20) ~= 0.296 m, A(30) ~= 0.47 m at period 2 s, 3 s).
-  EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 10. * pi / 180.,
-                                       2.0, 3.0, .35));
+  // 40 deg single-sided fits under the 0.75 m bound; 45 deg does not
+  // (A(40) ~= 0.682 m, A(45) ~= 0.813 m at period 2 s, duration 3 s).
   EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 20. * pi / 180.,
-                                       2.0, 3.0, .35));
-  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 30. * pi / 180.,
-                                        2.0, 3.0, .35));
+                                       2.0, 3.0, .75));
+  EXPECT_TRUE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 40. * pi / 180.,
+                                       2.0, 3.0, .75));
+  EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 45. * pi / 180.,
+                                        2.0, 3.0, .75));
   EXPECT_FALSE(swing_scan_spec_for_tilt(Vec3::Zero(), Vec3::UnitX(), 0., 0.,
-                                        2.0, 3.0, .35));
+                                        2.0, 3.0, .75));
 }
 
 TEST(SwingScan, RejectsMalformedSpecs) {

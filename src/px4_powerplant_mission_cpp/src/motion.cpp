@@ -442,7 +442,17 @@ MotionSafetyBox reserve_box_with_margins(Vec3 pmin, Vec3 pmax, Vec3 vmin,
                                           bool admission_margin,
                                           bool stop_margin) {
   MotionSafetyBox out;
-  if (admission_margin) {
+  // Nominal swept envelope (GLOSSARY, stage4-r27): the actual body sweep plus
+  // the measured tracking error only. No tracking/sigma admission margin and no
+  // reaction/braking tail; the caller restricts this to EXPLORE tracking legs.
+  if (l.nominal_swept_envelope) {
+    const Vec3 ep =
+        Vec3::Constant(std::max(0., l.nominal_sweep_margin_m));
+    pmin -= ep;
+    pmax += ep;
+    out.minimum = pmin;
+    out.maximum = pmax;
+  } else if (admission_margin) {
     const Vec3 ep = Vec3::Constant(l.tracking_position_tolerance_m) +
                     l.sigma_multiplier * motion_position_axis_sigma_m(state);
     // The measured velocity itself is supplied in the interval at execution.
@@ -454,7 +464,7 @@ MotionSafetyBox reserve_box_with_margins(Vec3 pmin, Vec3 pmax, Vec3 vmin,
     vmin -= ev;
     vmax += ev;
   }
-  if (stop_margin) {
+  if (stop_margin && !l.nominal_swept_envelope) {
     const double h = l.reaction_time_s + std::max(0.0, additional_latency);
     const Vec3 acceleration(l.max_horizontal_acceleration_mps2,
                              l.max_horizontal_acceleration_mps2,
@@ -1943,7 +1953,8 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
 
   const auto same_region = [](const auto &a, const auto &b) {
     return bool(a) == bool(b) &&
-        (!a || (a->minimum == b->minimum && a->maximum == b->maximum));
+        (!a || (a->minimum == b->minimum && a->maximum == b->maximum &&
+                a->additional == b->additional));
   };
   const auto same_column = [](const auto &a, const auto &b) {
     return bool(a) == bool(b) && (!a ||
@@ -2430,18 +2441,24 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   // swept volume: a nominal body footprint over the reference-vs-measured span,
   // with no reaction-time or braking displacement. The tracking certificate
   // above still bounds divergence; non-swing motion keeps the full stop box.
+  // The nominal swept envelope (GLOSSARY, stage4-r27) applies to a moving
+  // EXPLORE leg only. A HOLD at the resulting station must still carry the
+  // full stop certificate, so clear the flag for every non-tracking mode.
+  MotionLimits box_limits = tracking_limits;
+  if (mode_ != MotionMode::Tracking)
+    box_limits.nominal_swept_envelope = false;
   const auto box = swing_active
       ? reserve_box_with_margins(
             sample_.position_enu.cwiseMin(state.position_enu),
             sample_.position_enu.cwiseMax(state.position_enu),
             sample_.velocity_enu.cwiseMin(state.velocity_enu),
             sample_.velocity_enu.cwiseMax(state.velocity_enu),
-            state, tracking_limits, 0., false, false)
+            state, box_limits, 0., false, false)
       : reserve_box(sample_.position_enu.cwiseMin(state.position_enu),
                     sample_.position_enu.cwiseMax(state.position_enu),
                     sample_.velocity_enu.cwiseMin(state.velocity_enu),
                     sample_.velocity_enu.cwiseMax(state.velocity_enu),
-                    state, tracking_limits, std::max(ros_age, receipt_age));
+                    state, box_limits, std::max(ros_age, receipt_age));
   MotionSafetyDomain stopping_domain = domain;
   // A stale map authorizes no new nominal flight. Its already observed static
   // cells remain available only to finish stopping, with occupied evidence

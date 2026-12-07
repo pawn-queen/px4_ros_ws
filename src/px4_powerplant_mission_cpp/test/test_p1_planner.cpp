@@ -196,6 +196,44 @@ TEST(TaskRoiPlanner, UnseenTaskNeedsAccessAndAccessGainIsNotTaskCoverage) {
   EXPECT_TRUE(access.plan->return_path_xyz.back().isApprox(start));
 }
 
+TEST(TaskRoiPlanner, BottleneckFindsTheReachableBoundaryTowardTheTask) {
+  auto c = config();
+  c.task_roi = TaskRoi{Vec3(20, 1, 1), Vec3(23, 4, 4)};
+  c.roi_mode = TaskRoiMode::Access;
+  const auto bottleneck =
+      roi_access_bottleneck(corridor(), start, start, *c.task_roi, c);
+  ASSERT_TRUE(bottleneck);
+  EXPECT_FALSE(bottleneck->unknown_cells.empty());
+  EXPECT_GT(bottleneck->distance_m, 0);
+  EXPECT_GE(bottleneck->roi_distance_m, 0);
+  EXPECT_TRUE(bottleneck->has_observation_anchor);
+  EXPECT_TRUE(bottleneck->observation_anchor.allFinite());
+  auto view_config = c;
+  view_config.camera_calibrated = true;
+  EXPECT_FALSE(targeted_observation_poses(corridor(), view_config, start, 0.,
+                                          bottleneck->unknown_cells).empty());
+  auto excluded = c;
+  excluded.roi_bottleneck_exclude = bottleneck->unknown_cells;
+  const auto alternative =
+      roi_access_bottleneck(corridor(), start, start, *c.task_roi, excluded);
+  if (alternative)
+    EXPECT_NE(alternative->unknown_cells, bottleneck->unknown_cells);
+}
+TEST(TaskRoiPlanner, MinimumReturnMarginRejectsAThinReserve) {
+  auto c = config();
+  c.task_roi = TaskRoi{Vec3(20, 1, 1), Vec3(23, 4, 4)};
+  c.min_return_margin_s = 1000.;
+  const auto result = plan_frontier_detailed(corridor(), start, start, 200, 0, c);
+  EXPECT_FALSE(result.plan);
+  EXPECT_NE(result.failure, PlanningFailure::None);
+}
+TEST(TaskRoiPlanner, ResolvedUnknownCellsCountsFreeAndOccupied) {
+  auto map = corridor();
+  const Keys cells{{1, 1, 1}, {6, 1, 1}, {7, 1, 1}};
+  EXPECT_EQ(resolved_unknown_cells(map, cells), 1u);
+  map.occupied.insert({6, 1, 1});
+  EXPECT_EQ(resolved_unknown_cells(map, cells), 2u);
+}
 TEST(TaskRoiPlanner, AccessSearchRegionCannotTurnUnseenTaskIntoCompletion) {
   auto c = config();
   c.task_roi = TaskRoi{Vec3(20, 1, 1), Vec3(23, 4, 4)};
