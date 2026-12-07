@@ -141,7 +141,12 @@
    - **问题 1（规划 churn）**：r31 有 10 次 `explore_plan_rejected: stopping_envelope_evidence_changed`。`plan_changes_relevant` 用 `explore_route_evidence->outbound_footprint`（严格停止包络，含制动尾部）判断计划失效；机体接近厂区时，制动尾部内的新 occupied 格不断出现，计划每 5–20 s 作废。修复：任务侧 outbound 证明改用 EXPLORE 名义包络（与执行器 C 一致），返程证明保持严格。**r32：outbound 侧 `stopping_envelope_evidence_changed` 0 次**，selected 19、observed 5、20 段腿、0 fault、0 非预期接触；返程在 home 停稳后落地。
    - **问题 2（bottleneck 观察）**：r29–r32 的 `roi_bottleneck_observation_unavailable`（`observation_candidates:0`、`scan_motion_proofs:0`）。bottleneck 位于 ROI 顶部附近（r32: dist 2.25–2.75 m、centroid z 7.12，ROI z 3.5–7.0），扫描位形围绕其安全接近格生成；接近腿用严格证书，机体扫过贴 ROI 未知格 → 全拒。修复：观察接近腿改用 EXPLORE 名义包络（C），与执行器一致；另在 bottleneck 超出传感器范围时先按已知 free 路径向 anchor 走一段（`roi_bottleneck_anchor_route`，本场景 bottleneck 近，未触发）。**r34：`roi_bottleneck_observation_started` 2 次**（r32 为 0）、`unavailable` 1 次。
    - **r33**：初扫首段偶发失败（planner 10 个候选的返程后段 UNKNOWN，`initial_departure` 为空），未进 EXPLORE——既有偶发问题，与本次改动无关。
-   - **剩余**：r34 仍有 4 次 `stopping_envelope_evidence_changed`，来自**返程 footprint**（保持严格，属安全属性）；站点窗口（30 s）在连续重规划下仍会到期 → 返程；r34 经兜底降落腿在柱体内落地（0 非预期接触）。
+   - **r34**：返程 footprint 仍严格时 4 次 `stopping_envelope_evidence_changed`；站点窗口 30 s 到期 → 返程 → 兜底柱体内落地（0 非预期接触）。
+
+19. **返程 footprint 放宽与整体 SITL（r36，2026-12-08）**
+   - 用户批准放宽返程 footprint。返程证据（`explore_route_evidence->return_footprint`）、首段返程（`first_leg_return`）、扫描位形撤退（观测候选 `back`）、planner 的返程/ROI 接入路径时间（`path_time_s` face=true）统一改用 EXPLORE 名义包络；**实际返程腿仍由执行器在 RETURN 阶段严格重证**（nominal 标志只在 Explore 输入设置），放宽只作用于计划级预检与候选排序。
+   - **r36（`log/issue46/stage4-r36`）**：`stopping_envelope_evidence_changed` **0 次**、`roi_bottleneck_observation_started` **3 次**、`unavailable` 0 次；selected 12、observed 3、12 段腿、0 fault、0 非预期接触；**除 `actual_return_home_stopped_before_landing` 外所有验收检查通过**（3 项 runner 反应预算与 takeoff 悬停检查本轮均通过）。返程在站点期限后转 RETURN，严格返程 30 s 内未认证（地图未知），按兜底降落腿在已确认柱体内落地（设计行为，`return_column_landing`）。
+   - 剩余：站点窗口（30 s）仍会在 ROI 接入规划（7–23 s/次）连续重规划时到期 → 返程；返程 home 严格执行未认证时走柱体兜底。这是站点预算/规划耗时问题，不是 footprint。
 
 ## 二、SITL 证据矩阵
 

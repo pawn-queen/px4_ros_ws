@@ -746,6 +746,22 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         profile.certified_time_cache_hits += certified_memo.hits() - hits_before;
         return proof;
       };
+      // Return-evidence proofs use the nominal swept envelope: the plan's
+      // return footprint is an advisory pre-check (the executor re-proves and
+      // flies the return strictly in the RETURN phase). With the strict stop
+      // envelope every newly observed plant surface inside the return braking
+      // tail invalidated the plan (stage4-r34: 4 stopping_envelope evidence
+      // rejections) and rejected every scan-pose retreat.
+      auto nominal_return_limits = limits;
+      nominal_return_limits.collect_admission_blockage = false;
+      nominal_return_limits.nominal_swept_envelope = true;
+      nominal_return_limits.nominal_sweep_margin_m = nominal_sweep_margin;
+      const auto nominal_return_time = [&](const Path &route, double yaw) {
+        return airborne_route_time(domain, state, route, yaw, yaw, true,
+                                   nominal_return_limits, c.max_local_path_m,
+                                   minimum_leg, settle, cancelled,
+                                   c.rolling_continuation ? -1. : input_age_s);
+      };
       const auto retain_blockage = [&](const Path &route, double initial, double yaw, bool face) {
         if (out.observation || route.size() < 2 || explained_prefixes.size() >= 6 ||
             !explained_prefixes.insert(key(route[1], map.resolution / 2.)).second)
@@ -768,7 +784,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
             ? first_leg_reverse_backup(domain.column, start, departure, home)
             : Path{};
         if (!reverse.empty()) {
-          auto proof = certified_time(reverse, yaw, yaw, true);
+          auto proof = nominal_return_time(reverse, yaw);
           if (proof.duration_s && proof.footprint) {
             ++profile.reverse_backup_adopted;
             return proof;
@@ -777,8 +793,8 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           ++out.admission_rejections["first-leg reverse backup " +
               (proof.failure_reason.empty() ? std::string("unavailable") : proof.failure_reason)];
         }
-        return certified_time(plan_known_free_path(map, departure, home, c, cancelled),
-                              yaw, yaw, true);
+        return nominal_return_time(plan_known_free_path(map, departure, home, c, cancelled),
+                                   yaw);
       };
       if (retry && retry->blocked_route.size() > 1) {
         retry->blocked_route.front() = start;
@@ -804,7 +820,12 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                           const Path &route, double initial, double goal,
                           bool face) -> std::optional<double> {
         if (limits.robust_airborne_admission) {
-          auto proof = certified_time(route, initial, goal, face);
+          // Return-side path times (face=true: the plan's return path and the
+          // ROI access cost path) use the nominal envelope, matching the
+          // relaxed return footprint; the outbound ranking keeps the strict
+          // proof until the EXPLORE hand-off re-proves the leg nominally.
+          auto proof = face ? nominal_return_time(route, goal)
+                            : certified_time(route, initial, goal, false);
           // A single-leg request must be certified all the way to its goal.
           // airborne_route_time shortens a leg that fails admission, and its
           // duration then describes a shorter route than the caller records.
@@ -936,7 +957,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                                         minimum_leg, settle, cancelled, proof_age_s);
           return std::pair(
               std::move(go),
-              certified_time(view.return_path_xyz, view.goal_yaw_rad, view.goal_yaw_rad, true));
+              nominal_return_time(view.return_path_xyz, view.goal_yaw_rad));
         };
         std::optional<std::pair<AirborneRouteTime, AirborneRouteTime>> proofs;
         if (limits.robust_airborne_admission && decision.plan) {
@@ -1230,7 +1251,7 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                                start_home.end());
             }
           }
-          auto back = certified_time(from_scan, pose.yaw_rad, pose.yaw_rad, true);
+          auto back = nominal_return_time(from_scan, pose.yaw_rad);
           const double cost = scan.plan->duration_s + settle + observation_wait;
           if (back.duration_s) {
             ++out.scan_retreat_proofs;
