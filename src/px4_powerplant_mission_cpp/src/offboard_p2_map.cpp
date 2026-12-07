@@ -8,7 +8,18 @@ void OffboardMissionNode::schedule_map_commit() {
     map_committer_.retire(std::move(old));
   maps_.index_clearance_radius_m = d("explore_clearance_radius_m");
   auto request = maps_.make_commit_request(s("map_frame"), ns(), steady_ns());
-  if (!request) return;
+  if (!request) {
+    // A snapshot that exceeds max_publish_points is marked incomplete and is
+    // never adopted; without this diagnostic the map simply stops updating
+    // and the vehicle sees only "map missing or stale" (stage4-r36: the
+    // observed map crossed the 600k cap at 383 s).
+    if (maps_.status && (*maps_.status)["observed_voxels_complete"].isBool() &&
+        !(*maps_.status)["observed_voxels_complete"].asBool())
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "observed voxel snapshot incomplete (map exceeds max_publish_points); "
+          "map will not refresh");
+    return;
+  }
   if (map_job_epoch_ == request->source_epoch &&
       map_job_sequence_ == request->source_sequence &&
       map_job_stamp_ == request->source_stamp &&

@@ -2442,10 +2442,12 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   // with no reaction-time or braking displacement. The tracking certificate
   // above still bounds divergence; non-swing motion keeps the full stop box.
   // The nominal swept envelope (GLOSSARY, stage4-r27) applies to a moving
-  // EXPLORE leg only. A HOLD at the resulting station must still carry the
-  // full stop certificate, so clear the flag for every non-tracking mode.
+  // EXPLORE leg: tracking and the braking that ends it are the same motion,
+  // so a nominal leg must not re-impose the strict stop box while it brakes
+  // (stage4-r38 faulted in Braking on a leg that was admitted nominally). A
+  // HOLD at the resulting station must still carry the full stop certificate.
   MotionLimits box_limits = tracking_limits;
-  if (mode_ != MotionMode::Tracking)
+  if (mode_ == MotionMode::Hold || mode_ == MotionMode::Fault)
     box_limits.nominal_swept_envelope = false;
   const auto box = swing_active
       ? reserve_box_with_margins(

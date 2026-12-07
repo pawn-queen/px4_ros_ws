@@ -184,7 +184,7 @@ powerplant_voxel_mapper:
     - 0.0
     - 0.18
     pointcloud_frame: base_link
-    max_publish_points: 600000
+    max_publish_points: 1200000
     grid_z_min_m: 4.0
     grid_z_max_m: 6.0
     use_flight_height_grid_band: true

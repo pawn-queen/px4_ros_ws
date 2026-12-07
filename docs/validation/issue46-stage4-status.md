@@ -148,6 +148,13 @@
    - **r36（`log/issue46/stage4-r36`）**：`stopping_envelope_evidence_changed` **0 次**、`roi_bottleneck_observation_started` **3 次**、`unavailable` 0 次；selected 12、observed 3、12 段腿、0 fault、0 非预期接触；**除 `actual_return_home_stopped_before_landing` 外所有验收检查通过**（3 项 runner 反应预算与 takeoff 悬停检查本轮均通过）。返程在站点期限后转 RETURN，严格返程 30 s 内未认证（地图未知），按兜底降落腿在已确认柱体内落地（设计行为，`return_column_landing`）。
    - 剩余：站点窗口（30 s）仍会在 ROI 接入规划（7–23 s/次）连续重规划时到期 → 返程；返程 home 严格执行未认证时走柱体兜底。这是站点预算/规划耗时问题，不是 footprint。
 
+20. **观测快照上限与 Braking 名义一致性（r37–r40，2026-12-08）**
+   - **r36 返航根因（不是规划耗时）**：383 s 时 `observed_voxel_count` 从 594457 跳到 631052，越过 SITL 配置的 `max_publish_points: 600000`。`VoxelGrid::snapshot(limit)` 在超限时把 `complete=false`，任务 `make_commit_request()` 对 `!observed_voxels_complete` 静默 `return {}` → 地图永久失鲜（`observed_voxels_age_s` 涨到 34 s）→ safety stop → 返程 → 兜底柱体落地。修复：SITL 两个配置上限提到 1,200,000；`schedule_map_commit()` 增加 5 s 节流诊断 "observed voxel snapshot incomplete"。
+   - **r38 新发现**：EXPLORE 腿在 Braking 阶段用严格停止盒（`mode_ != Tracking` 清 nominal），与 C 的名义腿证明不一致；500.4 s 在一个名义认证的腿末端制动时严格盒扫到未知（box 1.84×1.89 m）→ `MOTION_STOP_CERTIFICATE_INVALID` → 安全落地（0 接触）。修复：Braking 与 Tracking 同属一条名义腿的运动，保留 nominal；仅 Hold/Fault 用完整停止证书。
+   - **r37–r40**：r37/r39 初扫首段偶发失败（`missing=0`、planner 候选返程后段 UNKNOWN、`initial_departure` 为空），未进 EXPLORE；r38 进入 EXPLORE（selected 14、observed 4、15 段腿、0 stale、地图 573k），在 500 s 因上述 Braking 一致性问题 fault（修复前）；r40 进入 EXPLORE（7 视点、6 段腿、地图 593k），366–404 s 反复 `planning known-free 3D return path`，站点期限后既无严格返程也无柱体兜底 → 按配置 PX4 takeover fault。所有运行非预期接触 0。**观测地图未再越过 600k（最高 593k），1.2M 上限的代码路径在 r38/r40 未被触发；r36 的失鲜根因已消除。**
+   - **权衡**：返程 footprint/证据的放宽让计划更常被接纳，但严格执行（返程/制动）在厂区边缘仍可能失败，此时安全网（柱体兜底 / PX4 takeover）接管——安全（0 接触）但任务完成度下降。初扫偶发失败率约 1/2，是进 EXPLORE 的主要不确定源。
+
+
 ## 二、SITL 证据矩阵
 
 所有运行均带 `--prediction-probe-calibration`，日志在 HP `~/px4_ros_ws/log/issue46/`。
