@@ -184,7 +184,7 @@ class ContactEvidence:
         times=[x['mission_status_stamp_ns'] for x in statuses]
         sensors={x['topic']:x for x in self.instrumentation.get('sensors',[])}
         support=set(self.instrumentation.get('support_collision_scopes',[]))
-        positive=0;failure_support=0;positive_samples=[];unsafe=[];unknown=[];excluded=0;counts={};deferred_clock=0
+        positive=0;startup_support=0;failure_support=0;positive_samples=[];unsafe=[];unknown=[];excluded=0;counts={};deferred_clock=0
         received_steps=sorted((r for r in self.world_steps
             if isinstance(r.get('receipt_wall'),(int,float)) and math.isfinite(r['receipt_wall']) and type(r.get('sample_ns')) is int
             and not r.get('paused')),key=lambda r:r['receipt_wall'])
@@ -227,6 +227,11 @@ class ContactEvidence:
             finite=bool(positions) and all(len(p)==3 and all(isinstance(v,(int,float)) and math.isfinite(v) for v in p) for p in positions)
             on_plane=finite and all(abs(p[2]-self.plane_z)<=self.plane_error for p in positions)
             prearm=(phase in ('IDLE','START','SAFE_TAKEOFF') and state.get('arming_state')==1)
+            # stage4-r57: before arming PX4 is still settling on the ground.
+            # A disarmed IDLE/START contact with the surveyed ground plane is
+            # startup support, not an in-flight collision; it is counted
+            # separately and never as positive gear control.
+            prearm_unarmed=(phase in ('IDLE','START') and state.get('arming_state')==0)
             postland=(phase=='COMPLETE' and state.get('arming_state')==1 and state.get('land_detected') is True)
             allowed_phase=prearm or postland or phase=='LANDING' or (phase=='SAFE_TAKEOFF' and (stage in ('GROUND_CONTACT','LIFTOFF_TRANSITION') or
                 (state.get('px4_takeoff_enabled') is True and stage!='AIRBORNE_STRICT')))
@@ -236,6 +241,8 @@ class ContactEvidence:
                 for p in positions))
             safe=(sensor.get('audited_landing_gear') and other in support and on_plane and allowed_phase
                   and (inside_region or phase in ('LANDING','COMPLETE')))
+            startup_ground=(prearm_unarmed and sensor.get('audited_landing_gear')
+                and other in support and on_plane and inside_region)
             # Physical classification only: a still-grounded gear on its
             # surveyed floor during pre-strict failure is expected support.
             # It grants no movement permission and supplies no positive control.
@@ -244,6 +251,8 @@ class ContactEvidence:
             key=f'{phase}/{stage}';counts[key]=counts.get(key,0)+1
             if safe:
                 positive+=1;positive_samples.append(sample)
+            elif startup_ground:
+                startup_support+=1
             elif fault_support:
                 failure_support+=1
             else:unsafe.append({**row,'phase':phase,'stage':stage,'localization_epoch':epoch,
@@ -264,6 +273,7 @@ class ContactEvidence:
                 'all_in_window_contacts_classified':not unknown,
                 'no_contact_record_overflow':self.dropped==0}
         return {'passed':all(checks.values()),'checks':checks,'allowed_support_contact_count':positive,
+                'startup_support_contact_count':startup_support,
                 'deferred_clock_contacts_confirmed':deferred_clock,
                 'prestrict_failure_support_contact_count':failure_support,
                 'unsafe_contact_count':len(unsafe),'unclassified_contact_count':len(unknown),

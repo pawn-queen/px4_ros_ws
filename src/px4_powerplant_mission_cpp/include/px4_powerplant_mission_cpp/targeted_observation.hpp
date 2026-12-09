@@ -139,9 +139,11 @@ struct ObservationStay {
   static constexpr unsigned max_attempts = 2;
   // One admitted motion attempt at a station. The planner can take 8-13 s on
   // the full site map, so a 12 s budget regularly expired before the next
-  // local leg was even ready; 30 s still bounds a stuck station while
-  // covering one slow planning pass plus its execution attempt.
-  static constexpr double max_duration_s = 30;
+  // local leg was even ready. stage4-r40 showed 30 s is too short when a
+  // ROI bottleneck observation takes 17-21 s before the next planning pass;
+  // stage4-r42 A/B relaxation raises it to 60 s, still bounding a stuck
+  // station while covering one observation plus a slow planning pass.
+  static constexpr double max_duration_s = 60;
 
   double remaining_s(int64_t now_ns) const {
     if (started_ns <= 0 || now_ns < started_ns)

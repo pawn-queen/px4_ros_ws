@@ -25,6 +25,11 @@ struct MotionRollingRequest {
   double remaining_s = 0;
   double return_budget_s = 0;
   int64_t submitted_ros_ns = 0;
+  // Prediction evidence for predicted-free successor/seam cells. The strict
+  // moving-start proof is still attempted first; this evidence is used only
+  // when unknown space vetoes it (observed occupied always vetoes).
+  std::shared_ptr<const PredictionSnapshot> prediction;
+  PredictionConfig prediction_config;
 };
 struct MotionRollingStatus {
   uint64_t execution_serial = 0, result_id = 0;
@@ -65,6 +70,9 @@ struct MotionRuntimeInput {
   // against the current map on every cycle.
   std::shared_ptr<const PredictionSnapshot> prediction;
   PredictionConfig prediction_config;
+  // Strict core-stop backup for a ray-kernel probe leg. Must be present and
+  // strictly authorized before such a probe can be adopted.
+  std::optional<MotionPlanResult> probe_backup;
   // The existing target and generation stay committed while this request is
   // being proved. Only the execution loop may consume it.
   std::shared_ptr<const MotionRollingRequest> rolling;

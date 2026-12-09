@@ -24,7 +24,10 @@ MotionPlanResult prepare_airborne_leg(const MotionSafetyDomain &domain,
       continue;
     const Vec3 endpoint = j ? Vec3(hold.position_enu + displacement * (lengths[j] / length)) : goal;
     for (const double scale : {1., 1.25}) {
-      auto timing = limits;
+      // A shortened admission candidate is still a short leg: cap its
+      // reference speed/acceleration before the proof so PX4 deceleration
+      // overshoot stays inside the unchanged tracking certificate.
+      auto timing = cap_short_leg_limits(limits, (endpoint - hold.position_enu).norm());
       timing.reference_duration_scale = scale;
       auto candidate = prepare(domain, hold, Path{hold.position_enu, endpoint}, yaw, timing, cancel);
       if (candidate.plan)

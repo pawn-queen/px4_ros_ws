@@ -903,6 +903,58 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         // full local step, then progressively shorter ones.
         Path step, step_return;
         double out = inf, back = inf;
+        // stage4-r83: retain one bounded probe candidate per view for steps the
+        // planner proof rejects. Shared by the non-known-free branch and the
+        // outbound-envelope branch so the strict winner stays unaffected.
+        bool probe_retained = false;
+        const auto retain_probe = [&](const Path &candidate_step,
+                                      const Path &candidate_return,
+                                      double candidate_out, double candidate_back) {
+          if (probe_retained || candidate_step.size() < 2 ||
+              candidate_return.size() < 2)
+            return;
+          // Retain unknown-only steps for the planner-side probe assessment.
+          // The strict winner is unaffected; occupied cells are never retained.
+          const auto path_has_occupied = [&](const Path &path) {
+            const double step = m.resolution * .5;
+            for (size_t j = 1; j < path.size(); ++j) {
+              const double length = (path[j] - path[j - 1]).norm();
+              const int samples = std::max(1, int(std::ceil(length / step)));
+              for (int s = 0; s <= samples; ++s) {
+                const Vec3 p = path[j - 1] + (path[j] - path[j - 1]) *
+                                                 (double(s) / double(samples));
+                const Key k = key(p, m.resolution);
+                if (m.occupied.count(k))
+                  return true;
+              }
+            }
+            return false;
+          };
+          const double probe_margin =
+              remaining - candidate_out - candidate_back - c.reserve_s;
+          if (probe_margin < 0. ||
+              (c.min_return_margin_s > 0. &&
+               probe_margin < c.min_return_margin_s) ||
+              path_has_occupied(candidate_step) ||
+              path_has_occupied(candidate_return) ||
+              decision.probe_steps.size() >= c.max_probe_steps)
+            return;
+          ExplorationPlan candidate;
+          candidate.goal_xyz = p;
+          candidate.step_xyz = candidate_step.back();
+          candidate.goal_yaw_rad = view.yaw;
+          candidate.local_path_xyz = candidate_step;
+          candidate.full_path_xyz = candidate_step;
+          candidate.return_path_xyz = candidate_return;
+          candidate.frontier_key = *view.frontier;
+          candidate.score = double(view.count) + view.surface;
+          candidate.outbound_time_s = candidate_out;
+          candidate.return_time_s = candidate_back;
+          decision.probe_steps.push_back(
+              ProbeStepCandidate{std::move(candidate), candidate_out,
+                                 candidate_back});
+          probe_retained = true;
+        };
         for (const double fraction : {1.0, .5, .25}) {
           auto candidate_step = straight_local_step(
               full, c.max_local_path_m * fraction,
@@ -911,7 +963,9 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
               (candidate_step.back() - candidate_step.front()).norm() < 1e-6)
             continue;
           const bool strict_step = path_is_known_free(m, candidate_step, c);
-          if (!strict_step && !(c.probe_admits && c.probe_admits(candidate_step)))
+          const bool probe_admit = !strict_step && c.probe_admits &&
+                                   c.probe_admits(candidate_step);
+          if (!strict_step && !probe_admit && !c.retain_probe_steps)
             continue;
           const Key step_key = key(candidate_step.back(), m.resolution);
           if (!homeward.distance.count(step_key))
@@ -931,13 +985,25 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
               c.viewpoint_dwell_s;
           double candidate_back = path_length(candidate_return) / c.return_speed_mps +
                                   candidate_turn_home;
+          if (!strict_step && !probe_admit) {
+            retain_probe(candidate_step, candidate_return, candidate_out,
+                         candidate_back);
+            continue;
+          }
           if (c.path_time_s && strict_step) {
             // A failed outbound proof rejects this step whatever the return
             // proof says, so the return is only proved after the outbound.
             const auto go =
                 c.path_time_s(candidate_step, c.current_yaw_rad, view.yaw, false);
-            if (!go || !std::isfinite(*go) || *go < 0)
+            if (!go || !std::isfinite(*go) || *go < 0) {
+              // stage4-r83: a known-free corridor whose outbound envelope
+              // proof fails still gets one probe candidate, so the directed
+              // scan/observe loop can try to clear the blocking cells.
+              if (c.retain_probe_steps)
+                retain_probe(candidate_step, candidate_return, candidate_out,
+                             candidate_back);
               continue;
+            }
             const auto home_time =
                 c.path_time_s(candidate_return, view.yaw, view.yaw, true);
             if (!home_time || !std::isfinite(*home_time) || *home_time < 0)

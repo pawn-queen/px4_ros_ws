@@ -119,14 +119,25 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("motion_brake_horizontal_mps2", .4);
   n.declare_parameter<double>("motion_brake_vertical_mps2", .25);
   n.declare_parameter<double>("motion_reaction_time_s", .3);
+  n.declare_parameter<double>("motion_navigation_stale_wait_s", 2.0);
   n.declare_parameter<double>("motion_tracking_position_tolerance_m", .2);
   n.declare_parameter<double>("motion_tracking_velocity_tolerance_mps", .25);
+  // Certificate-only tracking relaxation (stage4-r79 decoupling). Widens the
+  // tracking risk bound without enlarging the envelope admission margin.
+  n.declare_parameter<double>("motion_tracking_certificate_margin_m", 0.0);
+  // Navigation-age window for the airborne admission (stage4-r79 decoupling).
+  // Zero keeps the historical behaviour (min(max_state_age, reaction_time)).
+  n.declare_parameter<double>("motion_admission_navigation_age_s", 0.0);
   n.declare_parameter<bool>("motion_tracking_soft_guard_enabled", false);
   n.declare_parameter<bool>("motion_envelope_admission_enabled", false);
   // Prediction probe: default off; enabling still requires the ADR-0005
   // validation gate and is only exposed for the SITL experiment.
   n.declare_parameter<bool>("prediction_probe_enabled", false);
   n.declare_parameter<std::string>("prediction_probe_model", "ray_kernel");
+  // Planner-side probe closed loop. Default off; SITL C-group only.
+  n.declare_parameter<bool>("prediction_probe_selection_enabled", false);
+  n.declare_parameter<int>("prediction_probe_candidate_limit", 8);
+  n.declare_parameter<int>("prediction_probe_scan_attempt_limit", 2);
   n.declare_parameter<double>("prediction_ray_free_bandwidth_voxels", .5);
   n.declare_parameter<double>("prediction_ray_hit_bandwidth_voxels", 1.);
   n.declare_parameter<double>("prediction_ray_view_weight", 8.);
@@ -149,6 +160,14 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   // Stage-1 A/B switch: when false, the old full-coverage scan gate and the
   // planner-only first leg are restored.
   n.declare_parameter<bool>("first_leg_fast_path_enabled", true);
+  // stage4-r45: do not commit to a first exploration leg shorter than this.
+  // r44 committed a 0.48 m leg at a coverage-ok heading and then could not
+  // certify any next step; a failed/too-short probe must retry another heading.
+  n.declare_parameter<double>("first_leg_min_departure_m", 1.0);
+  // A first leg must make horizontal progress toward a frontier; a purely
+  // vertical/short departure does not expose new frontier space (r55:
+  // 0.07 m horizontal + 0.23 m descent, then no plan).
+  n.declare_parameter<double>("first_leg_min_horizontal_m", 0.5);
   n.declare_parameter<bool>("first_leg_in_scan_prediction_enabled", true);
   // First-leg reverse backup (GLOSSARY). An audited A/B switch: enabled it can
   // only accept more plans; disabled restores the pre-r6 known-free return
@@ -449,6 +468,12 @@ inline void declare_offboard_mission_parameters(rclcpp::Node &n) {
   n.declare_parameter<double>("explore_sensor_range_m", 8.0);
   n.declare_parameter<double>("explore_local_path_length_m", 2.0);
   n.declare_parameter<bool>("explore_rolling_continuation_enabled", false);
+  // stage4-r83 A/B: rank EXPLORE outbound candidates with the same nominal
+  // swept envelope the executor proves for tracking legs. Default off keeps
+  // the strict stop envelope for ranking. Applies after the initial scan
+  // (R84: nominal initial-scan ranking selected undepartable first legs); the
+  // initial scan keeps its strict ranking and departure proofs.
+  n.declare_parameter<bool>("explore_nominal_outbound_ranking_enabled", false);
   n.declare_parameter<double>("explore_viewpoint_dwell_s", 0.4);
   n.declare_parameter<double>("explore_view_yaw_rate_radps", 0.6);
   n.declare_parameter<bool>("explore_require_camera_info", true);

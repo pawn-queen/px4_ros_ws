@@ -83,7 +83,7 @@ START 前还必须取得真实 GCS 参数读回，并验证启动微上升高度
 
 ### 原始与 CPU 传感器负载必须分别报告
 
-`--sensor-profile native` 为默认值，直接使用外部 checkout 原始 OakD-Lite 模型，通常为 RGB 1920×1080、深度 640×480、各 30 Hz；最终以本次 `manifest.json` 中读取的实际 SDF 配置为准。
+`--sensor-profile native` 为默认值，直接使用外部 checkout 的 OakD-Lite 模型，通常为 RGB 1920×1080、深度 640×480、SDF 请求 30 Hz；验收以 `--native-expected-camera-hz 10` 记录宿主机实际可达的约 10 Hz 期望，rate 检查在 SITL 中用 advisory 报告。最终以本次 `manifest.json` 中读取的实际 SDF 配置为准。
 
 无 GPU 的本机可以显式选择独立的 CPU 验收负载：
 

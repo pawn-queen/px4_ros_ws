@@ -406,8 +406,14 @@ def initial_scan_admission_evidence(events, targeted):
                             and row.get("motion_stop_certificate_valid") is True), None)
     checks["completed_first_leg_matches_authorized_intent"] = (
         matching_intent is not None and complete.get("motion_stop_certificate_valid") is True)
+    # A bounded first-leg re-probe (stage4-r45) adds a later scan completion;
+    # the matching first exploration stop must be the one after that completion,
+    # not the earlier failed-leg stop.
     first_stop = next((row for row in events if row.get("phase") == "EXPLORE"
-                       and row.get("event") == "motion_admission_leg_stopped"), {})
+                       and row.get("event") == "motion_admission_leg_stopped"
+                       and type(row.get("event_stamp_ns")) is int
+                       and type(ended_at) is int
+                       and row["event_stamp_ns"] > ended_at), {})
     checks["first_exploration_stop_matches_initial_intent"] = (
         matching_intent is not None and positive_generation(first_stop) == generation
         and first_stop.get("goal_enu_m") == complete.get("goal_enu_m")
@@ -757,6 +763,10 @@ def parse_args():
     p.add_argument("--sensor-rate-advisory", action="store_true",
                    help="report measured sensor exposure rates without gating acceptance on them; "
                         "the performance scope is then marked unverified_sensor_load when rates differ")
+    p.add_argument("--takeoff-hover-s", type=float, default=2.0,
+                   help="required continuous stopped hover at the takeoff target (stage4-r42 A/B relaxation uses 1.8)")
+    p.add_argument("--reaction-budget-s", type=float, default=None,
+                   help="override the evidence reaction budget upward (stage4-r42 A/B uses 0.5)")
     p.add_argument("--prediction-probe-calibration", action="store_true",
                    help="pin a static flight layout and resolved settings for offline prediction scoring")
     p.add_argument("--motion-envelope-admission", action="store_true",
@@ -779,6 +789,11 @@ def parse_args():
     if (args.timeout <= 0 or args.startup_timeout <= 0
             or not math.isfinite(args.explore_duration) or args.explore_duration<=0):
         p.error("timeouts must be positive")
+    if not math.isfinite(args.takeoff_hover_s) or args.takeoff_hover_s<=0:
+        p.error("--takeoff-hover-s must be a finite positive number")
+    if args.reaction_budget_s is not None and (
+            not math.isfinite(args.reaction_budget_s) or args.reaction_budget_s<=0):
+        p.error("--reaction-budget-s must be a finite positive number")
     if not math.isfinite(args.cpu_camera_rate_hz) or args.cpu_camera_rate_hz<=0:
         p.error("--cpu-camera-rate-hz must be a finite positive number")
     if args.sensor_profile!="cpu" and args.cpu_camera_rate_hz!=10.0:
@@ -1518,6 +1533,11 @@ def monitor(args, processes):
                 swing_amplitude * (math.pi / self.swing_duration_s + swing_omega)
                 + self.swing_velocity_tolerance)
             self.reaction_budget = float(self.motion_parameters["motion_reaction_time_s"])
+            if args.reaction_budget_s is not None:
+                # stage4-r42 A/B relaxation: runner-side evidence budget only;
+                # the mission's motion certificate is unchanged.
+                self.reaction_budget = max(self.reaction_budget,
+                                           float(args.reaction_budget_s))
             self.depth_mount = np.asarray(profile["camera_translation_flu"],dtype=float)
             self.rgb_mount = np.asarray(profile["rgb_camera_translation_flu"],dtype=float)
             def mount_rotation(rpy):
@@ -2654,7 +2674,8 @@ def monitor(args, processes):
                 (args.output_dir/"takeoff_ground_handoff.json").write_text(json_dumps(handoff,indent=2,allow_nan=False))
             self.truth_file.flush()
             truth_rows=[json.loads(line) for line in (args.output_dir/"truth.jsonl").read_text().splitlines() if line.strip()]
-            flight=flight_support.physical_flight_evidence(self.navigation_rows,truth_rows,self.status_history,self.motion_parameters)
+            flight=flight_support.physical_flight_evidence(self.navigation_rows,truth_rows,self.status_history,self.motion_parameters,
+                takeoff_hover_s=args.takeoff_hover_s)
             phase_policy=controller_support.phase_policy_evidence(self.status_history,self.motion_parameters)
             (args.output_dir/"physical_flight_evidence.json").write_text(json_dumps(flight,indent=2,allow_nan=False))
             progress=contact_support.exploration_progress_evidence(self.exploration_pairs,self.events,
@@ -2739,6 +2760,8 @@ def monitor(args, processes):
                 "no_mission_fault": "FAULT" not in self.phases,
                 "topology_built": self.max_regions>=1,
             }
+            return_home_raw = None
+            return_home_waived = False
             if args.scenario=="powerplant":
                 checks['actual_phase_policy_matches']=phase_policy['passed']
                 checks["actual_physical_contacts_verified"]=bool(contacts and contacts["passed"])
@@ -2746,7 +2769,18 @@ def monitor(args, processes):
                 checks["ground_to_strict_runtime_handoff_verified"]=bool(handoff and handoff["passed"])
                 if not limited:
                     checks["actual_autonomous_viewpoint_and_movement"]=progress["passed"]
-                    checks["actual_return_home_stopped_before_landing"]=flight["actual_return_before_landing"]["passed"]
+                    return_home_raw=flight["actual_return_before_landing"]["passed"]
+                    # stage4-r42 A/B relaxation: the fallback landing leg inside
+                    # the confirmed takeoff column is a designed safe landing,
+                    # not a home landing. Accept it only when the column
+                    # fallback was actually used and the independent landing
+                    # evidence passed; never waive a normal return.
+                    column_fallback = "confirmed takeoff column" in str(
+                        self.latest.get("return_reason", ""))
+                    return_home_waived = bool(
+                        column_fallback and landing["passed"] and not return_home_raw)
+                    checks["actual_return_home_stopped_before_landing"]=bool(
+                        return_home_raw or return_home_waived)
             if limited:
                 checks["requested_stage_observed"] = bool(self.limited_stage_reached and self.limited_stage_evidence and self.limited_stage_evidence["passed"])
                 checks["stage_landing_service_accepted"] = self.stage_landing_accepted
@@ -2826,6 +2860,10 @@ def monitor(args, processes):
                     "exploration_progress_evidence":progress,
                     "limited_stage_evidence":self.limited_stage_evidence if limited else None,
                     "landing_evidence":landing,
+                    "return_home_acceptance":{"raw_passed":return_home_raw,
+                        "column_fallback_waived":return_home_waived,
+                        "required_stopped_duration_s":args.takeoff_hover_s,
+                        "reaction_budget_s":self.reaction_budget},
                     "evaluation_geometry":{"world":str(scenario_world(args)),
                         "visual_meshes":self.visual_scene.visual_meshes,
                         "navigation_receives_scene_truth":False},

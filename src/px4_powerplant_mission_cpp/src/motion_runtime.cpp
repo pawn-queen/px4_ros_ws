@@ -48,6 +48,9 @@ bool same_limits(const MotionLimits &a, const MotionLimits &b) {
   SAME_LIMIT(max_state_age_s);
   SAME_LIMIT(max_control_gap_s);
   SAME_LIMIT(max_clock_stall_s);
+  SAME_LIMIT(navigation_stale_wait_s);
+  SAME_LIMIT(tracking_certificate_margin_m);
+  SAME_LIMIT(admission_navigation_age_s);
   SAME_LIMIT(max_check_voxels);
   SAME_LIMIT(tracking_guard.enabled);
   SAME_LIMIT(tracking_guard.trigger_ratio);
@@ -60,6 +63,10 @@ bool same_limits(const MotionLimits &a, const MotionLimits &b) {
   SAME_LIMIT(robust_airborne_admission);
   SAME_LIMIT(nominal_swept_envelope);
   SAME_LIMIT(nominal_sweep_margin_m);
+  SAME_LIMIT(short_leg_limit_enabled);
+  SAME_LIMIT(short_leg_length_m);
+  SAME_LIMIT(short_leg_max_horizontal_velocity_mps);
+  SAME_LIMIT(short_leg_max_horizontal_acceleration_mps2);
   SAME_LIMIT(reference_duration_scale);
   SAME_LIMIT(policy_id);
   SAME_LIMIT(policy_revision);
@@ -95,6 +102,8 @@ bool same_domain(const MotionSafetyDomain &a, const MotionSafetyDomain &b) {
   return a.map == b.map && a.epoch == b.epoch && a.revision == b.revision &&
          a.map_fresh == b.map_fresh && same_column(a.column, b.column) &&
          same_safe_region(a.safe_region, b.safe_region) &&
+         a.allow_unknown_motion_envelope == b.allow_unknown_motion_envelope &&
+         a.corridor == b.corridor &&
          same_motion_authorization(a,b);
 }
 
@@ -502,9 +511,17 @@ void MotionRuntime::work_loop() {
       } else if (work.kind == WorkKind::Validate) {
         const double elapsed = std::max(
             0., (clock_() - work.validation.start_ros_ns) * 1e-9);
-        result.authorized = motion_plan_is_authorized(
-            work.input->domain, *work.validation.plan, elapsed,
-            work.input->limits, &result.reason, cancelled);
+        if (work.validation.plan->prediction_probe &&
+            work.input->prediction) {
+          result.authorized = motion_plan_is_authorized_probe(
+              work.input->domain, *work.validation.plan, elapsed,
+              clock_(), *work.input->prediction, work.input->prediction_config,
+              work.input->limits, &result.reason, cancelled);
+        } else {
+          result.authorized = motion_plan_is_authorized(
+              work.input->domain, *work.validation.plan, elapsed,
+              work.input->limits, &result.reason, cancelled);
+        }
       } else {
         const auto &request = *work.input->rolling;
         const auto &domain = work.input->domain;
@@ -514,9 +531,18 @@ void MotionRuntime::work_loop() {
             (request.return_path.front() - request.goal).norm() > 1e-9) {
           result.reason = "MOTION_ROLLING_RETURN_INTENT_INVALID";
         } else {
+          // Cap the successor by the actual splice-to-goal distance, not the
+          // route step that produced it. A 2 m local step can join the
+          // moving parent at under 1.5 m, and that short remaining flight is
+          // the one whose PX4 deceleration must stay in the certificate.
+          const double splice_goal_m =
+              (request.goal - work.rolling_anchor->sample.position_enu).norm();
+          const auto rolling_limits =
+              cap_short_leg_limits(work.rolling_limits, splice_goal_m);
           auto next = build_rolling_motion_plan(
               domain, work.anchor, *work.rolling_anchor, request.goal,
-              request.goal_yaw, work.rolling_limits, cancelled);
+              request.goal_yaw, rolling_limits, cancelled,
+              request.prediction.get(), &request.prediction_config);
           if (next.plan) {
             MotionState terminal = work.anchor;
             terminal.position_enu = request.goal;
@@ -823,7 +849,10 @@ void MotionRuntime::run() {
                                         in->domain, in->limits, now, steady,
                                         &adopt_reason, true,
                                         in->prediction.get(),
-                                        &in->prediction_config)) {
+                                        &in->prediction_config,
+                                        in->probe_backup && in->probe_backup->plan
+                                            ? &*in->probe_backup->plan
+                                            : nullptr)) {
             accepted = in->generation;
             ++execution_serial;
             latch_block_ = false;
@@ -879,8 +908,16 @@ void MotionRuntime::run() {
                      (unsigned long long)in->generation, in->reason.c_str());
         executor_.request_stop(in->reason.empty() ? "route transition" : in->reason);
       }
+      // A rolling successor changes the mission's command target and the
+      // observation-derived duration-scale hint without changing the limits,
+      // domain, authorization or epochs that certified it. The successor was
+      // proved by the rolling worker under this same execution generation, so
+      // only suppress the admission-intent clause until the generation moves
+      // on to a newly prepared leg.
+      const bool rolling_successor =
+          rolled_generation && *rolled_generation == in->generation;
       if (accepted_context &&
-          (!same_admission_intent(*accepted_context, *in) ||
+          ((!rolling_successor && !same_admission_intent(*accepted_context, *in)) ||
            !same_limits(accepted_context->limits, in->limits) ||
            !same_column(accepted_context->domain.column, in->domain.column) ||
            !same_safe_region(accepted_context->domain.safe_region, in->domain.safe_region) ||
@@ -896,14 +933,24 @@ void MotionRuntime::run() {
             accepted_context->state.epoch == in->state.epoch &&
             accepted_context->domain.epoch == in->domain.epoch;
         std::fprintf(stderr,
-                     "config_change: intent=%d limits=%d column=%d auth=%d state_epoch=%d domain_epoch=%d gen=%llu\n",
+                     "config_change: intent=%d limits=%d column=%d auth=%d state_epoch=%d domain_epoch=%d gen=%llu a_scale=%s b_scale=%s a_target=[%.3f,%.3f,%.3f] b_target=[%.3f,%.3f,%.3f] a_pre=%d b_pre=%d\n",
                      same_admission_intent(*accepted_context, *in) ? 1 : 0,
                      same_limits(accepted_context->limits, in->limits) ? 1 : 0,
                      same_column(accepted_context->domain.column, in->domain.column) ? 1 : 0,
                      same_motion_authorization(accepted_context->domain, in->domain) ? 1 : 0,
                      accepted_context->state.epoch == in->state.epoch ? 1 : 0,
                      accepted_context->domain.epoch == in->domain.epoch ? 1 : 0,
-                     (unsigned long long)in->generation);
+                     (unsigned long long)in->generation,
+                     accepted_context->admission_duration_scale
+                         ? std::to_string(*accepted_context->admission_duration_scale).c_str()
+                         : "none",
+                     in->admission_duration_scale
+                         ? std::to_string(*in->admission_duration_scale).c_str()
+                         : "none",
+                     accepted_context->target.x(), accepted_context->target.y(),
+                     accepted_context->target.z(), in->target.x(), in->target.y(),
+                     in->target.z(), accepted_context->admission_preflight ? 1 : 0,
+                     in->admission_preflight ? 1 : 0);
         executor_.request_stop("motion configuration changed");
         accepted = std::numeric_limits<uint64_t>::max();
         cancel_work();
@@ -1023,15 +1070,33 @@ void MotionRuntime::run() {
                          request.remaining_s) {
             reason = "MOTION_ROLLING_RETURN_RESERVE";
           } else {
+            bool adopted_probe = false;
+            std::shared_ptr<const MotionPlan> adopted_plan;
             std::lock_guard<std::mutex> lock(mutex_);
             if (input_ && reset_serial_ == observed_reset &&
                 publication_context_matches(*in, *input_) && work_matches(proof) &&
                 input_->rolling == proof.input->rolling) {
               adopted = executor_.accept_rolling_plan(
                   *proof.rolling_anchor, next_plan, proof.anchor, checked_state,
-                  proof.input->domain, in->domain, now, steady, &reason);
+                  proof.input->domain, in->domain, now, steady, &reason,
+                  request.prediction.get(), &request.prediction_config,
+                  &adopted_probe, &adopted_plan);
             } else {
               reason = "MOTION_ROLLING_INPUT_CHANGED";
+            }
+            if (adopted) {
+              // A probe rolling successor is tracked like any probe leg: it
+              // keeps the prediction evidence for per-cycle contradiction and
+              // stopping-envelope checks, and it ends the rolling chain (the
+              // executor refuses to splice from a probe parent).
+              if (adopted_probe && request.prediction) {
+                accepted_probe_plan_ = std::move(adopted_plan);
+                accepted_prediction_ = request.prediction;
+                accepted_prediction_config_ = request.prediction_config;
+              } else {
+                accepted_probe_plan_.reset();
+                accepted_prediction_.reset();
+              }
             }
           }
           if (adopted) {
@@ -1039,8 +1104,19 @@ void MotionRuntime::run() {
             rolled_generation = in->generation;
             accepted_start = proof.rolling_anchor->sample.position_enu;
             accepted_goal = next_plan->route.back();
+            // The executor now tracks the successor endpoint, while this input
+            // still names the parent's command target. Store the accepted
+            // context against the successor so the mission's next input (which
+            // moves command_goal to the splice endpoint) is not mistaken for a
+            // changed admission intent and stopped (stage4-r65/r66 "motion
+            // configuration changed" immediately after every splice).
+            auto rolling_context = std::make_shared<MotionRuntimeInput>(*in);
+            rolling_context->target = next_plan->route.back();
+            rolling_context->target_yaw = next_plan->goal_yaw_rad;
+            rolling_context->admission_duration_scale.reset();
+            rolling_context->admission_preflight = false;
             retire_input(accepted_context);
-            accepted_context = in;
+            accepted_context = std::move(rolling_context);
             accepted_position_sigma = proof.anchor.position_sigma_m;
             accepted_velocity_sigma = proof.anchor.velocity_sigma_mps;
             accepted_position_axes = motion_position_axis_sigma_m(proof.anchor);
@@ -1240,14 +1316,22 @@ void MotionRuntime::run() {
                   result->work.input->prepared_state
                       ? *result->work.input->prepared_state
                       : result->work.anchor;
+              const auto &source = *result->work.input;
               adopted = executor_.accept_prepared(
-                  *result->prepared.plan, certified,
-                  result->work.input->state, result->work.input->domain,
-                  in->limits, now, steady, &reason, true);
+                  *result->prepared.plan, certified, source.state,
+                  source.domain, in->limits, now, steady, &reason, true,
+                  source.prediction.get(), &source.prediction_config,
+                  source.probe_backup && source.probe_backup->plan
+                      ? &*source.probe_backup->plan
+                      : nullptr);
             } else {
               adopted = executor_.accept_prepared(
                   *result->prepared.plan, result->work.anchor, checked_state,
-                  in->domain, in->limits, now, steady, &reason);
+                  in->domain, in->limits, now, steady, &reason, true,
+                  in->prediction.get(), &in->prediction_config,
+                  in->probe_backup && in->probe_backup->plan
+                      ? &*in->probe_backup->plan
+                      : nullptr);
             }
           }
         }

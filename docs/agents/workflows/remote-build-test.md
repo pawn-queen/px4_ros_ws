@@ -62,19 +62,29 @@ ssh ... 'cd ~/px4_ros_ws && source /opt/ros/jazzy/setup.bash && source install/s
 
 ## SITL / 验收
 
-在 HP 的 `~/px4_ros_ws` 里执行；一次只跑一个 SITL：
+在 HP 的 `~/px4_ros_ws` 里执行；一次只跑一个 SITL。默认完整参数固化在
+`scripts/sitl/issue46_stage4.sh`（stage4-r83..r95 使用的同一套）：
 
 ```bash
-ssh ... 'cd ~/px4_ros_ws && source /opt/ros/jazzy/setup.bash && source install/setup.bash && \
-  setsid nohup python3 validation/sitl/run_acceptance.py \
-    --scenario powerplant --detection-mode none --sensor-profile native \
-    --native-expected-camera-hz 30 --native-expected-lidar-hz 15 \
-    --config-file src/px4_powerplant_mission/config/sitl_native_acceptance.yaml \
-    --px4-position-takeoff --takeoff-region-radius-m 3.0 --takeoff-region-height-m 6.2 \
-    --stop-after mission --explore-duration 600 --timeout 1800 --startup-timeout 900 \
-    --px4-root $HOME/drone-simulation --output-dir log/issue46/<run> \
-    --motion-envelope-admission --render-context egl \
-    > /tmp/<run>.log 2>&1 < /dev/null & echo started'
+ssh ... 'cd ~/px4_ros_ws && bash scripts/sitl/issue46_stage4.sh --run stage4-r96'
+# 等价的显式命令（脚本内容）：
+#   --scenario powerplant --detection-mode none --sensor-profile native
+#   --native-expected-camera-hz 10 --native-expected-lidar-hz 15
+#   --config-file src/px4_powerplant_mission/config/sitl_native_acceptance.yaml
+#   --motion-profile src/px4_powerplant_mission/config/stage4_probe_loop.yaml
+#   --px4-position-takeoff --takeoff-region-radius-m 3.0 --takeoff-region-height-m 6.2
+#   --takeoff-hover-s 1.8 --reaction-budget-s 0.5
+#   --stop-after mission --explore-duration 600 --timeout 1800 --startup-timeout 900
+#   --px4-root $HOME/drone-simulation --output-dir log/issue46/<run>
+#   --motion-envelope-admission --render-context egl
+```
+
+GUI 演示（Gazebo GUI + RViz；使用 `sitl_native_acceptance_gui.yaml`，仅
+`max_vehicle_status_age_s: 5.0`，**不是验收配置**）：
+
+```bash
+ssh ... 'export DISPLAY=:0; export XAUTHORITY=$(ls /run/user/1000/.mutter-Xwaylandauth.* | head -1); \
+  cd ~/px4_ros_ws && bash scripts/sitl/issue46_stage4.sh --gui --rviz --run stage4-r97-gui'
 ```
 
 - 参数 profile 放 `src/px4_powerplant_mission/config/` 或 HP 的 `/tmp`；日志与验收产物写 `log/issue46/<run>/`；

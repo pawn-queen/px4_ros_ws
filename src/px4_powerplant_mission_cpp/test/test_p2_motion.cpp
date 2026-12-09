@@ -793,6 +793,79 @@ TEST(P2Motion, InitialUnauthorizedHoldWaitsWithoutPublishingOrInventingDomain) {
   EXPECT_TRUE(update.stopped);
 }
 
+// stage4-r59: a transient navigation gap while already holding is waited out
+// for a bounded interval; it is not an immediate fault (r58).
+TEST(P2Motion, HoldingWaitsBoundedlyThroughNavigationStale) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  auto update = update_at(executor, state, domain, .02);
+  ASSERT_TRUE(update.valid) << update.reason;
+  const int64_t ros_now = state.sample_stamp_ns + 600000000;
+  const int64_t steady_now = state.receipt_steady_ns + 600000000;
+  update = executor.update(state, domain, ros_now, steady_now);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_NE(update.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  update = executor.update(state, domain, ros_now + 1400000000,
+                           steady_now + 1400000000);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_NE(update.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  update = executor.update(state, domain, ros_now + 2100000000,
+                           steady_now + 2100000000);
+  EXPECT_EQ(update.mode, MotionMode::Fault);
+  EXPECT_EQ(update.reason, "MOTION_NAVIGATION_STALE");
+}
+
+// stage4-r60: the bounded stale wait is an early return; it must keep the
+// control-loop timestamps current, otherwise the first fresh update sees the
+// whole wait as MOTION_CONTROL_DEADLINE_MISSED.
+TEST(P2Motion, StaleWaitDoesNotCreateControlDeadlineAfterRecovery) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
+  const int64_t ros_now = state.sample_stamp_ns + 600000000;
+  const int64_t steady_now = state.receipt_steady_ns + 600000000;
+  const auto waiting = executor.update(state, domain, ros_now, steady_now);
+  EXPECT_EQ(waiting.mode, MotionMode::Hold);
+  EXPECT_NE(waiting.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  const auto recovered = update_at(executor, state, domain, .7);
+  EXPECT_EQ(recovered.mode, MotionMode::Hold);
+  EXPECT_TRUE(recovered.valid) << recovered.reason;
+  EXPECT_EQ(recovered.reason.find("MOTION_CONTROL_DEADLINE_MISSED"),
+            std::string::npos);
+}
+
+// stage4-r61: an unhealthy-but-finite navigation sample while holding is
+// waited out boundedly; the next healthy sample resumes without a fault.
+TEST(P2Motion, HoldingWaitsBoundedlyThroughUnhealthyFiniteNavigation) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
+  state.healthy = false;
+  const auto waiting = update_at(executor, state, domain, .1);
+  EXPECT_EQ(waiting.mode, MotionMode::Hold);
+  EXPECT_NE(waiting.reason.find("MOTION_NAVIGATION_INVALID_WAIT"),
+            std::string::npos);
+  state.healthy = true;
+  const auto recovered = update_at(executor, state, domain, .2);
+  EXPECT_EQ(recovered.mode, MotionMode::Hold);
+  EXPECT_TRUE(recovered.valid) << recovered.reason;
+}
+
 TEST(P2Motion, UnissuedInitialHoldCanRecoverAfterMeasurementDrift) {
   auto state = state_at();
   MotionExecutor executor;
@@ -1138,6 +1211,10 @@ TEST(P2Motion, EpochClockAndNavigationFailuresLatchUntilExplicitReset) {
   ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
   state.healthy = false;
   update = update_at(executor, state, domain, .04);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_EQ(update.reason, "MOTION_NAVIGATION_INVALID_WAIT");
+  update = update_at(executor, state, domain, 2.14);
+  EXPECT_EQ(update.mode, MotionMode::Fault);
   EXPECT_EQ(update.reason, "MOTION_NAVIGATION_INVALID");
   executor.reset(state_at());
   state = state_at();
@@ -2739,11 +2816,11 @@ TEST(P2MotionAdmission, ObservationRanksVisibleUnknownAndKeepsTheStationDeadline
   EXPECT_FALSE(stay.can_try(start_ros, 20., 10., 9., 2.));
   EXPECT_TRUE(stay.can_try(start_ros, 30., 10., 9., 2.));
   stay.record_result(true);
-  // 1.5 s of station budget remains at 28.5 s.
-  EXPECT_FALSE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 2.));
-  EXPECT_TRUE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
+  // 1.5 s of the 60 s station budget remains at 58.5 s.
+  EXPECT_FALSE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 1.));
   stay.record_result(false);
-  EXPECT_FALSE(stay.can_try(start_ros + 28500000000LL, 30., 10., 9., 1.));
+  EXPECT_FALSE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 1.));
 }
 
 TEST(P2Motion, ProbePlanAdmitsConnectedPredictedCells) {
@@ -3443,4 +3520,38 @@ TEST(P2Motion, NominalSweptEnvelopeCertifiesTheBodySweepOnly) {
   nominal.nominal_sweep_margin_m = .05;
   const auto plan = build_motion_plan(domain, state, path, 0., nominal);
   ASSERT_TRUE(plan.plan) << plan.reason;
+}
+
+// stage4-r43: a 0.78 m EXPLORE step must use the slower reference so PX4's
+// deceleration overshoot stays inside the unchanged 0.1 m tracking certificate.
+TEST(P2Motion, ShortExploreLegCapsReferenceSpeedAndAcceleration) {
+  MotionLimits limits;
+  // The cap is opt-in and does not affect other phases or long legs.
+  EXPECT_FALSE(limits.short_leg_limit_enabled);
+  const auto off = cap_short_leg_limits(limits, .783);
+  EXPECT_DOUBLE_EQ(off.max_horizontal_velocity_mps,
+                   limits.max_horizontal_velocity_mps);
+  limits.short_leg_limit_enabled = true;
+  const auto short_leg = cap_short_leg_limits(limits, .783);
+  EXPECT_DOUBLE_EQ(short_leg.max_horizontal_velocity_mps,
+                   limits.short_leg_max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(short_leg.max_horizontal_acceleration_mps2,
+                   limits.short_leg_max_horizontal_acceleration_mps2);
+  EXPECT_LE(short_leg.brake_horizontal_mps2,
+            short_leg.max_horizontal_acceleration_mps2);
+  EXPECT_LE(short_leg.brake_vertical_mps2,
+            short_leg.max_vertical_acceleration_mps2);
+  // The r45 first leg was 1.30 m and also needs the cap.
+  const auto medium_leg = cap_short_leg_limits(limits, 1.3);
+  EXPECT_DOUBLE_EQ(medium_leg.max_horizontal_velocity_mps,
+                   limits.short_leg_max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(medium_leg.max_horizontal_acceleration_mps2,
+                   limits.short_leg_max_horizontal_acceleration_mps2);
+  EXPECT_LE(medium_leg.brake_horizontal_mps2,
+            medium_leg.max_horizontal_acceleration_mps2);
+  const auto long_leg = cap_short_leg_limits(limits, 2.0);
+  EXPECT_DOUBLE_EQ(long_leg.max_horizontal_velocity_mps,
+                   limits.max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(long_leg.max_horizontal_acceleration_mps2,
+                   limits.max_horizontal_acceleration_mps2);
 }

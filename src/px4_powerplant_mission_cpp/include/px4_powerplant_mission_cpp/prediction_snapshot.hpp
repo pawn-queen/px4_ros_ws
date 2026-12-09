@@ -299,18 +299,21 @@ inline PredictionSnapshot build_legacy_prediction_snapshot(
 struct ProbeAuthorization {
   bool authorized = false;
   std::string reason;
-  size_t observed_free_cells = 0, predicted_cells = 0, checked_cells = 0;
+  size_t observed_free_cells = 0, predicted_cells = 0, checked_cells = 0,
+         tolerated_cells = 0;
   // First cell that caused a rejection, for diagnostics.
   Key failed_key{};
   Keys predicted_keys;
   std::optional<PredictionCell> failed_prediction;
+  // Earliest expiry over the predicted cells that authorized this envelope.
+  int64_t evidence_expires_at_ns = 0;
 };
 
 inline ProbeAuthorization authorize_probe_box(
     const MotionSafetyDomain &domain, const PredictionSnapshot &snapshot,
     const MotionSafetyBox &box, const PredictionConfig &c,
     size_t max_cells = 20000, bool collect_predicted_keys = false,
-    double evidence_horizon_s = 0.) {
+    double evidence_horizon_s = 0., const Keys *tolerated_blind = nullptr) {
   ProbeAuthorization out;
   if (!domain.map) {
     out.reason = "INVALID_PROBE_MAP";
@@ -378,6 +381,13 @@ inline ProbeAuthorization authorize_probe_box(
           ++out.observed_free_cells;
           continue;
         }
+        // A previously directed-scanned margin-shell blind cell may be
+        // tolerated; the caller is responsible for proving it is outside the
+        // body/stop/retreat core. Occupied cells were vetoed above.
+        if (tolerated_blind && tolerated_blind->count(k)) {
+          ++out.tolerated_cells;
+          continue;
+        }
         if (snapshot.model == PredictionModel::RayKernel &&
             (snapshot.ray_epoch != domain.epoch || snapshot.resolution != resolution)) {
           out.reason = "UNPREDICTED_PROBE_ENVELOPE";
@@ -417,6 +427,10 @@ inline ProbeAuthorization authorize_probe_box(
         }
         if (collect_predicted_keys)
           out.predicted_keys.insert(k);
+        if (cell->valid_until_ns > 0 &&
+            (out.evidence_expires_at_ns == 0 ||
+             cell->valid_until_ns < out.evidence_expires_at_ns))
+          out.evidence_expires_at_ns = cell->valid_until_ns;
         ++out.predicted_cells;
       }
   out.authorized = true;

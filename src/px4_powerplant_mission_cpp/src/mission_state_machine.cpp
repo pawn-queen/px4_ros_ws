@@ -366,10 +366,32 @@ void OffboardMissionNode::tick() {
   }
   auto health_reason = motion_health_reason();
   if (!health_reason.empty()) {
+    // stage4-r59: do not fault on the first stale navigation sample while the
+    // executor is already holding/braking. The mission waits boundedly and
+    // plans nothing; after the wait, the original fault is raised. The executor
+    // has the same bounded wait (MOTION_NAVIGATION_STALE_WAIT).
+    const bool navigation_stale =
+        health_reason == "navigation pose stale or position/attitude quality invalid";
+    const auto motion_report = motion_ ? motion_->report() : MotionUpdate{};
+    const bool holding = motion_report.valid &&
+        (motion_report.mode == MotionMode::Hold ||
+         motion_report.mode == MotionMode::Braking);
+    const double wait_s = d("motion_navigation_stale_wait_s");
+    if (navigation_stale && holding && wait_s > 0.) {
+      if (!navigation_stale_since_steady_ns_)
+        navigation_stale_since_steady_ns_ = steady_ns();
+      if ((steady_ns() - navigation_stale_since_steady_ns_) * 1e-9 <= wait_s) {
+        command_wait_ = "waiting for navigation to recover";
+        publish_status();
+        return;
+      }
+    }
+    navigation_stale_since_steady_ns_ = 0;
     fault(health_reason);
     publish_status();
     return;
   }
+  navigation_stale_since_steady_ns_ = 0;
   // Remember mode entry before arm confirmation too: losing Offboard in the
   // interval between the mode and arm acknowledgements must not retake control.
   if (vehicle_.nav_state == Status::NAVIGATION_STATE_OFFBOARD)
@@ -536,7 +558,16 @@ void OffboardMissionNode::reset_scan() {
   scan_anchor_.reset();
   initial_scan_attempted_.clear();
   initial_scan_probe_used_ = false;
+  initial_scan_probe_retries_ = 0;
   initial_scan_probe_fallback_used_ = false;
+  explore_viewpoints_selected_ = 0;
+  explore_reprobe_attempts_ = 0;
+  explore_frontier_anchor_attempts_ = 0;
+  explore_station_restarts_ = 0;
+  explore_force_probe_ = false;
+  explore_widened_search_ = false;
+  navigation_stale_since_steady_ns_ = 0;
+  return_corridor_.reset();
   scan_.reset();
   scan_entered_ = hover_since_ = 0;
   rotating_ = false;

@@ -99,6 +99,28 @@
 
 安全含义：探索腿不再保证“从最坏点能停住”，跟踪发散由执行器逐周期跟踪证书（0.1 m / 0.34 m/s）约束；HOLD（站点证书）仍严格。**两项叠加只作用于 EXPLORE 的移动腿**。
 
+### 第八次修订（Issue #46 stage4-r82/r83）：排序口径对齐名义扫过包络 + probe 候选扩展
+
+背景：R82 首次进入 EXPLORE 并触发 `explore_outbound_blockage` 归因（每次 8 个失败候选）：outbound first-leg `UNKNOWN_MOTION_ENVELOPE` 中 margin 壳层占 89–91%（4564/6697），nominal 机体扫过 527/618，制动尾段 43/40。规划器候选排序仍用严格完整包络（`c.path_time_s` 的 outbound 分支 → `certified_time`），而选点后的 `evidence()` 与执行器都用名义包络，导致 margin 类候选被排序误拒；同时 probe 候选只在走廊 `path_is_known_free` 失败时保留，走廊 free、仅包络失败的候选被丢弃，R82 `explore_probe_candidate_evaluated=0`。
+
+决策（两项）：
+
+1. **排序口径对齐**：`explore_nominal_outbound_ranking_enabled`（默认 false，SITL profile 开启）使 EXPLORE（初扫之后）的 outbound 候选排序使用与 `evidence()`/执行器相同的名义包络；初扫排序、初扫 departure 严格短段证书（retry/prefix/no-route/fast path）与 `certified_time` 本身保持不变。安全含义：排序只决定候选与预算，实际起步仍由严格的 departure 证明与执行器 prepare 复证。R84：名义初扫排序会选中水平进展不足、不可 departure 的 frontier，故初扫回退严格排序。
+2. **probe 候选扩展**：`plan_frontier_detailed` 在走廊 free 但 outbound 包络证明失败时，同样保留一个有界 probe 候选（occupied 一票否决、预算与 `max_probe_steps` 上限不变；每 view 至多一条）。mission 侧定向扫描 → 容忍 margin → 严格 core-stop 备份的闭环因此接通。
+
+验证指标：`explore_plan_rejected` 与 `outbound first-leg UNKNOWN_MOTION_ENVELOPE` 显著下降；失败轮也输出 `explore_outbound_blockage`；`explore_probe_candidate_evaluated > 0` 且出现 Observe/Probe；0 unsafe contact。
+
+### 第九次修订（Issue #46 stage4-r88/r89）：返航复用已飞走廊 + HOLD 导航等待
+
+背景：R88 名义探索跑满 600 s（selected 16 / observed 9、位移 16.57 m），返航阶段严格 known-free 路径不存在：`return_route_choice` 的 planner/corridor 路径点均为 0，`return_path_unavailable` 每 ~13 s 一次，规划器单次 14.1 s（682k voxel 地图）。返航结果消费在单线程 executor 上重建 `planning_map()` 并做长路径校验，阻塞 odom 回调超过执行器 HOLD 的 `motion_navigation_stale_wait_s=2 s`，最终 `MOTION_NAVIGATION_STALE` fault。mapper（1 Hz、最大间隔 0.84 s、complete）与导航源（最大间隔 0.05 s）本身健康。
+
+决策：
+
+1. **返航复用已飞走廊**：`corridor_path_authorized` 在任务侧镜像执行器的走廊豁免——occupied 一票否决；free 通过；unknown 仅当落在已记录的 nominal swept box 内通过。`corridor_return_path` 不再要求整条路径严格 known-free，也不在任务线程上跑 A* 连接（>2 s 阻塞）；`update_return` 在提交严格返航规划器**之前**先尝试该走廊，避免 14 s 规划阻塞。
+2. **HOLD 导航等待**：SITL profile 把 `motion_navigation_stale_wait_s` 2→20 s，仅在 Hold/Braking 生效，覆盖走廊不可用时的严格返航规划块。执行器仍逐腿用走廊盒重新授权，occupied 仍然否决。
+
+验证指标：`return_corridor_ready` 出现且返航不停留在路径不可用循环；`return_path_unavailable`/`MOTION_NAVIGATION_STALE` 消失；`actual_return_before_landing=true`；0 unsafe contact。
+
 ## 阶段 1 的第一个完成条件
 
 在一个**首段确实被未知格挡住**的场景中，HP 记录必须能串起同一条时间线：扫描运动中预测更新 → 选中能看到该格的动作 → 获得新实测证据 → 同一计划编号的首段实际起步并停稳。该条件用于定位失败发生在观测、预测、控制发布还是交接，是阶段 1 的退出门槛。

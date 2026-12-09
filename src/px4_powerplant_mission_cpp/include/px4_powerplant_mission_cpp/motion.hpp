@@ -1,6 +1,8 @@
 #pragma once
 
 #include "px4_powerplant_mission_cpp/core.hpp"
+#include <algorithm>
+#include <cmath>
 #include <deque>
 #include <vector>
 #include <mutex>
@@ -9,6 +11,7 @@ namespace powerplant {
 
 struct PredictionSnapshot;
 struct PredictionConfig;
+struct ReturnCorridor;
 
 enum class MotionMode { Hold, Tracking, Braking, Fault };
 const char *motion_mode_name(MotionMode);
@@ -67,13 +70,28 @@ struct MotionLimits {
   double reaction_time_s = .3;
   double tracking_position_tolerance_m = .2;
   double tracking_velocity_tolerance_mps = .25;
+  // Certificate-only tracking relaxation (stage4-r79 decoupling): this margin
+  // widens the tracking risk bound and the per-cycle tracking gate, but never
+  // the envelope admission margin in reserve_box / add_tracking_bounds. Keeping
+  // the envelope strict avoids enlarging the outbound first-leg proof (r78/r79
+  // broke the initial-scan first leg by reusing tracking_position_tolerance_m
+  // as both the certificate bound and the envelope margin).
+  double tracking_certificate_margin_m = 0.;
   double sigma_multiplier = 2, map_margin_m = .05;
   // This world-aligned body envelope must contain the real aircraft throughout
   // its authorized attitude range; it is not inferred from a collision mesh.
   double body_radius_m = .35, body_z_min_m = -.1, body_z_max_m = .4;
   double stop_speed_mps = .1, stop_yaw_rate_radps = .12;
   double max_state_age_s = .5, max_control_gap_s = .3;
+  // Navigation-age window for the airborne admission (stage4-r79 decoupling).
+  // Zero means "use reaction_time_s" (the historical behaviour). A positive
+  // value widens only the admission age, not the reaction/braking envelope.
+  double admission_navigation_age_s = 0.;
   double max_clock_stall_s = .2;
+  // stage4-r59: a transient navigation gap while already holding must not
+  // fault immediately. The executor keeps the certified HOLD for at most this
+  // long; Tracking and expired waits still fault.
+  double navigation_stale_wait_s = 2.0;
   size_t max_check_voxels = 20000;
   MotionTrackingGuardPolicy tracking_guard;
   bool rounded_envelope = false;
@@ -86,6 +104,14 @@ struct MotionLimits {
   // other phase keep the full stop certificate.
   bool nominal_swept_envelope = false;
   double nominal_sweep_margin_m = .05;
+  // Short EXPLORE legs (stage4-r43/r45): PX4 deceleration overshoot on a
+  // 0.5-1.5 m step can exceed the tracking certificate even when the reference
+  // is valid. Cap the reference speed/acceleration for short legs only; the
+  // motion certificate, stopping envelope and map clearance are unchanged.
+  bool short_leg_limit_enabled = false;
+  double short_leg_length_m = 1.5;
+  double short_leg_max_horizontal_velocity_mps = .30;
+  double short_leg_max_horizontal_acceleration_mps2 = .25;
   // Candidate ranking may skip the explanation of an already rejected plan.
   bool collect_admission_blockage = true;
   // Fixed at plan adoption, never a runtime trajectory-clock multiplier.
@@ -93,6 +119,35 @@ struct MotionLimits {
   std::string policy_id = "strict";
   uint64_t policy_revision = 0;
 };
+
+// Apply the short-leg reference cap to a single candidate length. The cap is
+// opt-in (EXPLORE legs) and only lowers the reference speed/acceleration; it
+// never relaxes the tracking certificate or the stopping envelope.
+inline MotionLimits cap_short_leg_limits(const MotionLimits &limits,
+                                         double length) {
+  MotionLimits out = limits;
+  if (!out.short_leg_limit_enabled || !std::isfinite(length) || length <= 0. ||
+      length >= out.short_leg_length_m)
+    return out;
+  if (out.short_leg_max_horizontal_velocity_mps > 0.)
+    out.max_horizontal_velocity_mps =
+        std::min(out.max_horizontal_velocity_mps,
+                 out.short_leg_max_horizontal_velocity_mps);
+  if (out.short_leg_max_horizontal_acceleration_mps2 > 0.)
+    out.max_horizontal_acceleration_mps2 =
+        std::min(out.max_horizontal_acceleration_mps2,
+                 out.short_leg_max_horizontal_acceleration_mps2);
+  // validate_limits requires brake <= max acceleration. Lowering the max
+  // acceleration without lowering the brake made every short EXPLORE leg
+  // throw "invalid motion body, brake or checking limits" (stage4-r62:
+  // max=0.25, brake=0.4, 3194+534 rejected candidates).
+  out.brake_horizontal_mps2 =
+      std::min(out.brake_horizontal_mps2, out.max_horizontal_acceleration_mps2);
+  out.brake_vertical_mps2 =
+      std::min(out.brake_vertical_mps2, out.max_vertical_acceleration_mps2);
+  return out;
+}
+
 MotionLimits takeoff_transition_limits(const MotionLimits &, const std::string &);
 
 struct ConfirmedColumn {
@@ -160,6 +215,16 @@ struct MotionSafetyDomain {
   MotionCertificateKind certificate_kind = MotionCertificateKind::AirborneStrict;
   uint64_t authorization_revision = 0;
   std::optional<GroundSupportAuthorization> ground_support;
+  // stage4-r58: planning-only relaxation for the initial-scan first-leg RETURN
+  // evidence. Unknown cells inside the return box are treated as admissible;
+  // observed occupied cells still veto. The executor and RETURN phase never
+  // receive this flag; they keep the strict envelope.
+  bool allow_unknown_motion_envelope = false;
+  // stage4-r64: outbound corridor recorded from executed EXPLORE legs. In a
+  // RETURN phase, unknown cells fully inside one of these nominal swept boxes
+  // are admissible; known occupied cells still veto. The final home/column
+  // landing phase does not carry the corridor.
+  std::shared_ptr<const ReturnCorridor> corridor;
 };
 
 struct MotionSample {
@@ -175,6 +240,25 @@ struct MotionSafetyBox {
   bool rounded = false;
   Vec3 reference_minimum = Vec3::Zero(), reference_maximum = Vec3::Zero();
   double horizontal_radius_m = 0;
+};
+
+// Outbound EXPLORE corridor: the executed route home -> current plus the
+// nominal swept box of every executed leg. RETURN may treat unknown cells
+// inside a recorded box as admissible; occupied cells are always vetoed by
+// authorize_box. This is evidence reuse, not a blanket unknown permission.
+struct ReturnCorridor {
+  Path route;
+  std::vector<MotionSafetyBox> boxes;
+  uint64_t map_epoch = 0;
+  int64_t map_revision = -1;
+
+  bool contains(const Vec3 &cell_min, const Vec3 &cell_max) const {
+    for (const auto &box : boxes)
+      if ((cell_min.array() >= box.minimum.array()).all() &&
+          (cell_max.array() <= box.maximum.array()).all())
+        return true;
+    return false;
+  }
 };
 
 // Horizontal-only footprint test for the first-leg column-top alignment. That
@@ -273,6 +357,14 @@ struct MotionPlan {
   // PredictionSnapshot. The executor must revalidate those cells with the
   // probe authorizer against the current map.
   bool prediction_probe = false;
+  // Absolute ROS expiry and the horizon used when the ray evidence was frozen.
+  int64_t prediction_evidence_expires_ns = 0;
+  double prediction_evidence_horizon_s = 0.;
+  Keys prediction_keys;
+  Keys tolerated_blind_keys;
+  // Strict core-stop envelopes, one per safety box. The executor can always
+  // brake without relying on prediction or tolerated margin blindness.
+  std::vector<MotionSafetyBox> core_stop_boxes;
 };
 
 struct MotionPlanBlockage {
@@ -295,6 +387,10 @@ struct MotionPlanResult {
   std::string reason;
   std::optional<MotionPlanBlockage> blockage;
   std::shared_ptr<const PredictionSnapshot> prediction_evidence;
+  int64_t prediction_evidence_expires_ns = 0;
+  double prediction_evidence_horizon_s = 0.;
+  Keys observation_keys;
+  bool needs_observation = false;
 };
 
 struct MotionValidationRequest {
@@ -441,7 +537,9 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &,
                                   double input_age_s = -1.);
 MotionPlanResult build_rolling_motion_plan(const MotionSafetyDomain &,
     const MotionState &, const MotionRollingAnchor &, const Vec3 &goal,
-    double goal_yaw, const MotionLimits &, const Cancel &cancel = {});
+    double goal_yaw, const MotionLimits &, const Cancel &cancel = {},
+    const PredictionSnapshot *prediction = nullptr,
+    const PredictionConfig *prediction_config = nullptr);
 // Nominal-age callable for std::function/prepare seams that predate the
 // actual-age precheck.
 inline MotionPlanResult build_motion_plan_nominal(
@@ -498,7 +596,11 @@ public:
       std::shared_ptr<const MotionPlan>, const MotionState &proof_state,
       const MotionState &, const MotionSafetyDomain &proof_domain,
       const MotionSafetyDomain &, int64_t ros_now_ns, int64_t steady_now_ns,
-      std::string *reason = nullptr);
+      std::string *reason = nullptr,
+      const PredictionSnapshot *prediction = nullptr,
+      const PredictionConfig *prediction_config = nullptr,
+      bool *probe_active = nullptr,
+      std::shared_ptr<const MotionPlan> *accepted_plan = nullptr);
   // The runtime validates future geometry off-thread. Until that result is
   // ready, the current stopping envelope is still checked on every update;
   // the first pending deadline is never refreshed by newer map revisions.
@@ -531,7 +633,8 @@ private:
                        int64_t steady_now_ns, std::string *reason,
                        bool revalidate_geometry = false,
                        const PredictionSnapshot *prediction = nullptr,
-                       const PredictionConfig *prediction_config = nullptr);
+                       const PredictionConfig *prediction_config = nullptr,
+                       const MotionPlan *strict_backup = nullptr);
   mutable std::mutex mutex_;
   MotionMode mode_ = MotionMode::Hold;
   MotionLimits limits_;
@@ -565,6 +668,7 @@ private:
   SeamOffset seam_;
   MotionSample apply_seam_offset(MotionSample, int64_t sample_ns) const;
   uint64_t tracking_soft_stop_serial_ = 0;
+  int64_t navigation_stale_since_steady_ns_ = 0;
   std::optional<MotionSafetyBox> stopping_envelope_;
   std::optional<double> stop_margin_lower_bound_m_;
   // Exact reference episodes, without maps. Delayed navigation must be
@@ -584,6 +688,8 @@ private:
   std::unique_ptr<PredictionSnapshot> prediction_;
   std::unique_ptr<PredictionConfig> prediction_config_;
   bool probe_active_ = false;
+  std::shared_ptr<const MotionPlan> strict_backup_plan_;
+  int64_t probe_evidence_expires_ns_ = 0;
   void begin_reference_phase(MotionMode, int64_t ros_ns,
                              const MotionSample &,
                              std::shared_ptr<const MotionPlan> = {});

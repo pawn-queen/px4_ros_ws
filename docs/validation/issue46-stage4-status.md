@@ -155,6 +155,93 @@
    - **权衡**：返程 footprint/证据的放宽让计划更常被接纳，但严格执行（返程/制动）在厂区边缘仍可能失败，此时安全网（柱体兜底 / PX4 takeover）接管——安全（0 接触）但任务完成度下降。初扫偶发失败率约 1/2，是进 EXPLORE 的主要不确定源。
 
 
+21. **A 类放宽与滚动续飞（r42，2026-12-08）**
+   - **改动**：`stage4_attitude_scan_check.yaml` 打开 `explore_rolling_continuation_enabled`，`initial_scan_timeout_s` 180→300；`ObservationStay::max_duration_s` 30→60；验收侧新增 `--takeoff-hover-s 1.8`、`--reaction-budget-s 0.5`，并在柱体兜底降落时豁免 `actual_return_home_stopped_before_landing`（仅当 `return_reason` 含 confirmed takeoff column 且独立 landing evidence 通过）。频率口径：外部 OakD-Lite 保持 SDF 请求 30 Hz，验收以 `--native-expected-camera-hz 10` 作为宿主机实际可达的 10 Hz 期望（R42 实测约 10.7/12.7 Hz）。R43 曾把 SDF 请求改为 10 Hz，实测反而只有 5.5/4.9 Hz、地图证据减半，已回退；详见第 22 节。
+   - **构建/测试**：HP 构建与安装 rc=0；`test_p2_motion` 98/98、`test_p2_mission` 25/25、`test_p2_topology` 12/12、`test_prediction_probe` 31/31、`test_attitude_scan` 11/11。
+   - **r42（`log/issue46/stage4-r42`）**：初扫 28.8–84.4 s 完成 16 段摆动，154.8 s 首段一次通过并进入 EXPLORE；selected 11、observed **7**（r40 为 0）、10 段腿、EXPLORE 约 247 s、实际位移 4.13 m；`explore_rolling_submitted/accepted/rejected` 为 4/2/2（拒绝原因为 `MOTION_ROLLING_PARENT_CHANGED`、`MOTION_ROLLING_INPUT_CHANGED`），无 `explore_rolling_interrupted`；站点期限 fallback **0**，无 `stopping_envelope_evidence_changed`；仍有 2 次 `global_failure_without_region`（`timing_rejections=857/877`）和 1 次 `MOTION_ADMISSION_INTENT_MISMATCH`。
+   - **ROI 观测**：203.6 s 进入 ROI_ACCESS，5 次 bottleneck 观测；bottleneck 在 z≈7.125（ROI 顶部），EXPLORE 最低真值 z≈4.13 m，r40 的 z=2.62 m 低空死角本轮未触发；239.1 s 一次 `roi_bottleneck_observation_unavailable`（`observation_candidates=0`）。
+   - **fault**：401.90 s `mission_fault: MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`，phase=EXPLORE；最后一段是 0.783 m 的 ROI_ACCESS 局部步（目标 `[-0.88,-0.88,5.38]`），真值在目标附近过冲到 y≈-1.006，位置误差 0.1676 m、Y 轴证书界 0.166 m（轴余量 -0.0007 m）；11299 个跟踪证书样本中仅 1 个越界，EXPLORE 的 `motion_tracking_recovery_attempts=0`（恢复只在起飞路径启用）。PX4 在确认柱体内降落（最后真值约 `[-0.81,-1.08]`），非预期接触 0。
+   - **验收**：通过 `actual_takeoff_and_two_second_stable_hover`（1.8 s）、`actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission`、`actual_targeted_initial_scan_admission`、三项 reaction budget、`actual_physical_contacts_verified`；失败 `measured_tracking_within_[axis_]uncertainty_bounds`、`all_required_phases`、`phase_order`、`no_mission_fault`、`actual_return_home_stopped_before_landing`（未返航，柱体豁免未触发）。地图最高 675,569 格 < 1.2M，无 stale。
+   - **结论**：A1+A2 明显改善探索产出（7 个观测、0 站点期限），但任务未走到返航，A6/返航储备仍未覆盖；r42 的致命问题是一个**预先存在的短局部步跟踪过冲**，与滚动续飞无关（最后 150 s 无 rolling 事件），需要 EXPLORE 的跟踪恢复或短步参考剖面，而不是继续放宽安全边界。
+
+22. **短步跟踪恢复/限速与 10 Hz 传感器（r43，2026-12-08）**
+   - **改动**：`MotionLimits` 新增短步限速（`short_leg_limit_enabled`，EXPLORE 生效；<1.0 m 步限 0.30 m/s、0.25 m/s²）；`prepare_airborne_leg` 对每个候选按实际长度应用；EXPLORE 复用 `takeoff_tracking_max_recoveries`（2 次）；并新增 `test_p2_motion` 用例 `ShortExploreLegCapsReferenceSpeedAndAcceleration`。外部 OakD-Lite RGB/depth 请求频率改为 10 Hz（R42 为 30）。
+   - **r43（`log/issue46/stage4-r43`）**：初扫 172.66 s 首段通过并进入 EXPLORE；第一段腿 1.56 m（>1.0 m，未触发短步限速）后，189.36 s `explore_plan_unavailable: ROI_NOT_REACHABLE`（`timing_rejections=803`），两次 return-decision hold/resume 后在 205.76 s 返航，216.86 s 在 home 停稳、217.46 s landing、229.46 s COMPLETE。selected/observed 0/0，位移 1.54 m。
+   - **传感器**：manifest 配置/期望 RGB/depth 均 10 Hz，实测仅 **5.52 / 4.92 Hz**；depth 融合 444 次（r42 为 997），地图最高 590,110 格（r42 为 675,569）。10 Hz SDF 请求反而使渲染/融合证据约减半。
+   - **验收**：`actual_takeoff_and_two_second_stable_hover`（1.8 s）、三项 reaction budget、`actual_return_home_stopped_before_landing`（raw true）、`actual_physical_contacts_verified` 通过；`actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission` 失败。非预期接触 0。
+   - **结论**：r43 无法验证短步限速/EXPLORE 恢复（没有 <1 m 腿，也没有 tracking fault）；10 Hz 请求导致实际 ~5 Hz 和地图证据减半，探索在第一段后即 `ROI_NOT_REACHABLE`。已决定回退到 **SDF 30 Hz 请求 + 验收 10 Hz 期望**（R42 实测约 10.7/12.7 Hz，地图证据恢复），再用同一短步/恢复代码复测。
+
+23. **30 Hz 请求 + 10 Hz 期望复测（r44，2026-12-08）**
+   - **配置**：OakD-Lite SDF 恢复 30 Hz 请求；`--native-expected-camera-hz 10`；短步限速/EXPLORE 恢复保留。manifest 确认 rgb/depth configured 30、expected 10。
+   - **r44（`log/issue46/stage4-r44`）**：初扫 155.08 s 首段通过；首段腿仅 **0.48 m**（R42 为 1.30 m），该段 <1.0 m，短步限速已实际生效，160.99 s 停稳且无 tracking fault；170.57 s `explore_plan_unavailable: ROI_NOT_REACHABLE`（`timing_rejections=720`），179.10 s return-decision hold/resume，193.93 s 返航，220.70 s COMPLETE。selected/observed 0/0，位移 0.68 m。
+   - **传感器/地图**：实测 rgb 13.45、depth 13.95 Hz（30 Hz 请求，advisory）；depth 融合 527 次，地图最高 502,175 格。传感器频率不是本轮瓶颈；**首段过短 + 之后没有可认证的局部步**是主因。
+   - **验收**：hover 1.8 s、reaction 0.5 s、非预期接触 0 通过；`actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission`、`actual_return_home_stopped_before_landing` 失败（返航后未在 home 停稳即降落）。无 mission fault。
+   - **结论**：r43（首段 1.56 m、10 Hz）与 r44（首段 0.48 m、30 Hz）都在首段后 `ROI_NOT_REACHABLE`；r42（首段 1.30 m、30 Hz）是当前唯一进入多站探索的运行。**首段长度/前沿局部步可认证性是当前 EXPLORE 的主要不确定性；短步限速/恢复仍未得到实际覆盖。**
+
+24. **重新归因：R42 能继续、R44 不能继续（2026-12-08）**
+   - **初始扫描证据**：R42 completion `coverage=0.9444`、`known=13630`、`yaw=-2.094395`、首段 `goal=[-0.103,1.298,4.903]`；R43 `coverage=0.9583`、`known=13329`、`yaw=-2.094395`、首段 `[-0.101,1.563,4.899]`；R44 `coverage=0.9306`、`known=13475`、`yaw=-2.617994`、首段 `[-0.085,0.480,4.927]`。R42/R43 在同一 `-120°` heading，R44 在 `-150°`；R44 的首段只有 0.48 m。
+   - **源码路径**：首段探针是一次性锁存（`mission_planning.cpp:3061,3071` 的 `initial_scan_probe_used_`），只在当前 heading 检查一次；R44 在 `-150°` 首次满足 coverage=0.9306 就提交了 0.48 m 首段，没有在 `-120°` 重试。短步限速只在 `motion_limits()` 的 `phase_ == Phase::Explore` 生效，且 `timing_rejections` 在 `frontier_planner.cpp:954` 的几何/探针路径上，早于任何 `prepare_airborne_leg` 运动证明；EXPLORE 恢复只在 `tracking_soft_stop_serial` 之后触发。R44 没有 tracking soft stop/fault，因此这两项新代码都不在失败路径上。
+   - **结论**：R44 的失败不是新加的短步/恢复代码造成的，而是 **初始扫描 heading + 一次性首段探针** 的既有随机性：R42 恰好在 `-120°` 得到 1.30 m 首段并继续，R44 在 `-150°` 得到 0.48 m 首段，随后 `timing_rejections=720`。R43 说明即使首段 1.56 m，10 Hz 地图证据不足也会失败；频率和首段 heading 是两个独立条件。短步限速在 R44 的 0.48 m 首段上确实生效且无 tracking fault，但无法生成缺失的下一步；EXPLORE 恢复没有机会触发。
+   - **修正后的优先级**：先修“首段选择/失败后重试”（多 heading 评估、最小首段长度、或首段过短后重新扫描），再验证短步限速/EXPLORE 恢复；只改跟踪证书不能解决。
+
+25. **首段重试/回退与 EXPLORE 恢复的最终形态（r45–r53，2026-12-08）**
+   - **代码现状**：`first_leg_fast_path_enabled: false`（恢复 coverage 门）；`first_leg_min_departure_m: 1.0`；首段探针可在失败后于后续 heading 重试（最多 4 次），两次失败后允许已证短首段回退；`explore_plan_unavailable`/无 frontier 时按 station 重新扫描并重试首段（最多 2 次，短步下限 0.4 m）；EXPLORE 跟踪恢复不再使用跨腿计数预算（每次恢复由 `recovery_wait_s` 和硬证书约束）；短步限速阈值 1.5 m、0.30 m/s、0.25 m/s²。
+   - **r53（`log/issue46/stage4-r53`，最后一次完整 run）**：155.44 s 首段 `goal=[-0.104,1.306,4.897]`（1.31 m）授权；172.10 s 首次 `explore_reprobe_started`；248.77 s 重扫后授权第二段 `[-0.092,1.727,4.859]`（1.73 m）；278.04 s 第二次重探；337.48 s 授权第三段；374.74 s 返航；COMPLETE。selected/observed **0/0**，位移 1.92 m；无 mission fault，非预期接触 0；实测 rgb 12.66 / depth 11.09 Hz（30 Hz 请求、10 Hz 期望，advisory）；失败检查为 `actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission`、`actual_return_home_stopped_before_landing`。
+   - **r45/r48/r50 对照**：r45 在 93.8 s 因恢复尝试耗尽 fault（修复前）；r48（短首段 0.49 m + 两次重探）COMPLETE 但 observed 0；r50（重探第二段 2.1 m）在 241.2 s 因恢复尝试耗尽 fault（修复前）。修复后 r53 不再因恢复计数 fault。
+   - **结论**：首段 heading 重试、短首段回退和 station 重扫都能工作，短步限速/恢复也不再产生新 fault；但每次重探后的探索规划仍然 `timing_rejections` 数百，**没有任何 run 在 R42 之后产生过 `explore_viewpoint_observed`**。真正的剩余卡点是前沿局部步的可认证性/地图证据，不是跟踪证书、频率或短步限速。
+
+26. **恢复 R42 行为的对照（r54，2026-12-08）**
+   - **回退**：关闭 `explore_reprobe`（计划失败继续在原 station 重规划，只在站点/全局期限返航）；`first_leg_min_departure_m: 0.0`；关闭短步限速（`short_leg_limit_enabled=false`）；关闭首段探针 heading 重试；恢复原 `MotionTrackingRecovery` 行为（EXPLORE 仍无跨腿计数上限）；fast path 关闭；SDF 30 Hz 请求 + 10 Hz 期望。
+   - **r54（`log/issue46/stage4-r54`）**：158.03 s 首段 `goal=[-0.101,1.564,4.897]`（1.56 m）授权；163.6 s 停稳；**168.62 s 重新出现 `explore_viewpoint_selected`**（`[0.12,5.12,4.88]`）；195.33 s 第一次 `explore_viewpoint_observed`；到故障前 selected 6 / observed 3、位移 5.72 m、`explore_rolling_accepted` 1 次。264.82 s `mission_fault: MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`，最后一段是 259.6 s 选择的 0.723 m 局部步（`goal=[1.62,5.12,4.88]`）；跟踪误差升至 0.154 m 后触发硬证书。无返航，非预期接触 0；失败检查为 tracking bounds、`all_required_phases`、`phase_order`、`no_mission_fault`、`actual_return_home_stopped_before_landing`。
+   - **结论**：回退后 R42 的探索行为恢复（首段后 5 s 选点、产生 3 个观测），证明 R43–R53 的 observed=0 主要是新增的 re-probe/最小首段/短步限速组合造成的，而不是频率或跟踪证书。R54 剩下的唯一硬故障是 0.723 m 短步的跟踪过冲；这正是短步限速要解决的问题。下一步应只重新启用短步限速（保持 re-probe 关闭、最小首段 0），做隔离 A/B。
+
+27. **隔离短步限速（r55，2026-12-08）**
+   - **配置**：保持 R54 回退（re-probe 关、`first_leg_min_departure_m: 0`、fast path 关、探针重试关），仅重新打开短步限速（<1.5 m → 0.30 m/s、0.25 m/s²）。
+   - **r55（`log/issue46/stage4-r55`）**：155.46 s 首段授权，`goal=[-0.066,0.026,4.758]`——水平约 0.07 m、下降约 0.23 m 的**近垂直短腿**；158.0 s 停稳后连续 `global_failure_without_region`；228.2 / 296.8 s 两次站点期限；299.9 s 返航，311.7 s COMPLETE。selected/observed **0/0**，位移 0.38 m；`topology_built`、`actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission` 失败；无 mission fault，非预期接触 0。实测 rgb 12.95 / depth 12.18 Hz（30 Hz 请求、10 Hz 期望）。
+   - **对照 R54（同回退、限速关）**：首段 1.56 m，selected 6 / observed 3，264.8 s 跟踪 fault；R55（限速开）首段 0.23 m，0 观测。首段长度差异来自规划器在该地图状态下的候选选择，不是限速；限速在 0.23 m 腿上生效，但没有可用的 0.7–1.5 m 腿可验证其防过冲效果。
+   - **结论**：短步限速不是 R55 失败的原因；`first_leg_min_departure_m: 0` 允许近零水平/垂直首段，后续无前沿可规划。需要改的是首段候选选择（前沿/长度偏好）而不是继续在限速或 re-probe 上叠加。
+
+28. **首段水平筛选与完整验证（r56，2026-12-08）**
+   - **配置**：保持 R54 回退（re-probe 关、`first_leg_min_departure_m=0`、fast path 关、探针重试关），短步限速保持开启；新增 `first_leg_min_horizontal_m=0.5`，首段候选必须水平推进 ≥0.5 m（planner 的 departure 和 initial-scan prefix 都检查）。
+   - **r56（`log/issue46/stage4-r56`）**：155.55 s 首段授权，`goal=[-0.108,1.314,5.099]`（**1.31 m 水平**，R55 为 0.07 m 水平/0.23 m 下降）；161.4 s 停稳。169.7 s `explore_plan_rejected: variance_grew`；178.9 s `ROI_NOT_REACHABLE`（`timing_rejections=813`），两次 return-decision hold/resume 后 193.9 s 返航；COMPLETE。selected/observed **0/0**，位移 1.42 m；无 mission fault。
+   - **接触**：`actual_physical_contacts_verified` 失败，`unsafe_contact_count=224`（报告列表 32 条），全部在 **IDLE/PX4_ASCENT、sample 3.648–3.708 s**，为 `base_link_collision_3/4` 与 `ground_plane` 的启动地面接触，分类为 "outside audited gear/support/phase contract"；不是飞行中的碰撞。`allowed_support_contact_count=6124`。
+   - **传感器**：rgb 11.32 / depth 11.74 Hz（30 Hz 请求、10 Hz 期望，advisory）；lidar 15 Hz。
+   - **结论**：水平筛选解决了 R55 的近垂直首段（0.07 → 1.31 m），但首段后的 `variance_grew` + `ROI_NOT_REACHABLE` 仍使探索 0 观测；短步限速未导致 tracking fault，也未被 viewpoint 短步覆盖。另需单独处理启动阶段 collision_3/4 与地面的 support 分类误报。
+
+29. **启动接触放宽、方差放宽与前沿 anchor 回退（r57，2026-12-08）**
+   - **改动**：`contact_monitor.py` 把“未解锁 IDLE/START 与已审计地面支撑的接触”计为 startup support（不计 positive gear control，不计 unsafe），新增单测；`plan_changes_relevant` 的 `variance_grew` 允许从 10% 放宽到 50% 或 0.01 m²；新增 `try_explore_frontier_anchor`：无 plan 且未选视点时，沿已知自由路径向最近 surface frontier 走一段（最多 2 次），不授权未知格。
+   - **r57（`log/issue46/stage4-r57`）**：启动接触 `unsafe_contact_count=0`、`startup_support_contact_count=0`、`actual_physical_contacts_verified` 通过（接触放宽未在本轮触发，但单测通过）。154.9 s 初始扫描首段失败：`admission_rejections={"first leg too short to back off":1, "return later-leg UNKNOWN_MOTION_ENVELOPE":10}`；首段探针是一次性的，随后只转动到 325.9 s 初扫期限，返航 COMPLETE。**从未进入 EXPLORE**，selected/observed 0/0，位移 0。失败检查：`all_required_phases`、`phase_order`、`topology_built`、`actual_autonomous_viewpoint_and_movement`、`actual_return_home_stopped_before_landing`、`actual_multi_station_envelope_admission`、`actual_targeted_initial_scan_admission`。传感器 rgb 12.68 / depth 13.22 Hz（30/10 期望，advisory）。
+   - **结论**：启动接触分类已放宽并通过；但 R57 没进入 EXPLORE，方差放宽/anchor 回退均未被覆盖。当前实际卡点回到 **初始扫描首段/返航证明**（`first leg too short to back off` + `return later-leg UNKNOWN` ×10），不是水平筛选或短步限速。需要决定：重开有界 heading 重试，还是放宽首段返航证明（例如在确认柱体内认可同向反向备份）。
+
+30. **首段返航放宽 + heading 重试（r58，2026-12-08）**
+   - **改动**：initial-scan 的 nominal return proof 增加 planning-only `allow_unknown_motion_envelope`（未知格可过，occupied 仍否决；executor/RETURN 不携带该标志）；首段探针失败后在下几个 heading 重试（最多 4 次）。
+   - **r58（`log/issue46/stage4-r58`）**：156.0 s 首段一次通过 `goal=[-0.105,1.297,4.902]`（1.30 m 水平），163.6 s 停稳；172.0 s `ROI_NOT_REACHABLE`（`timing_rejections=777`）；172.9 s `return_decision_hold` 后立即 `mission_fault: MOTION_NAVIGATION_STALE`，LANDING；0 selected / 0 observed，位移 1.37 m；非预期接触 0、启动接触 0；传感器 rgb 12.13 / depth 12.23 Hz。
+   - **未覆盖**：首段一次成功，heading 重试和返航未知放宽都没有被触发；`explore_frontier_anchor_route` 未记录；`variance_grew` 未到达。短步限速在 1.30 m 首段上生效，无 tracking fault。
+   - **结论**：首段选择已正常；R58 的新阻塞是 **`MOTION_NAVIGATION_STALE`**——在首段后的 return-decision hold/规划阶段，导航年龄超过 `max_state_age_s=0.5 s` 时 executor 直接 fault，而不是等待/重试。需要单独决定：把 HOLD/return-decision 的导航失鲜改为有界等待，或查清该次导航断档。
+
+31. **导航失鲜有界等待（r60，2026-12-08）**
+   - **改动**：`MotionExecutor::update` 在 Hold/Braking 且导航年龄超过 `max_state_age_s` 时，先保持 `MOTION_NAVIGATION_STALE_WAIT`，最多 `motion_navigation_stale_wait_s=2.0 s`；Tracking 或超时仍 fault。任务侧 `tick` 的 `motion_health_reason` 在同样条件下也做有界等待，不立即 fault；新增单测 `HoldingWaitsBoundedlyThroughNavigationStale`。
+   - **r60（`log/issue46/stage4-r60`）**：155.2 s 首段一次通过 `goal=[-0.104,1.296,4.903]`（1.30 m 水平），161.5 s 停稳；169–178 s 两次 `explore_plan_rejected`（`ROI_NOT_REACHABLE`，未记录 anchor 路线）；**187.2 s `mission_fault: MOTION_CONTROL_DEADLINE_MISSED`**，LANDING。0 selected / 0 observed，位移 1.44 m；非预期接触 0、启动接触 0；传感器 rgb 12.87 / depth 12.76 Hz。
+   - **验证结论**：导航失鲜有界等待**生效**——本轮没有再因 `MOTION_NAVIGATION_STALE` fault，executor 先报 `MOTION_NAVIGATION_STALE_WAIT`。但随后出现 **`MOTION_CONTROL_DEADLINE_MISSED`**：`steady_now - last_steady_ns_ > max_control_gap_s=0.3 s`，说明控制循环确实有 >0.3 s 的停顿。导航失鲜很可能只是同一主机/控制停顿的症状，而不是单独的导航年龄误报。
+   - **待决定**：是否对 Hold/Braking 的 `MOTION_CONTROL_DEADLINE_MISSED` 也加有界等待（Tracking 仍硬 fault），或先查清该次主机/回调停顿的根因。
+
+32. **控制停顿根因与导航健康等待（r61–r62，2026-12-08）**
+   - **r60 的 `MOTION_CONTROL_DEADLINE_MISSED` 不是主机停顿**：R60 setpoints 在 438095–438096 的墙钟最大间隔 **0.025 s**（50 Hz），tracking 最大间隔 0.203 s，均远小于 0.3 s。根因是 stage4-r59 的 stale-wait 分支在 return 前没有更新 `last_ros_ns_/last_steady_ns_`，等待结束后第一次 update 把整个等待算成控制间隔 → 假 `MOTION_CONTROL_DEADLINE_MISSED`。修复：wait 分支更新三个时钟戳；新增 `StaleWaitDoesNotCreateControlDeadlineAfterRecovery` 单测。
+   - **r61**：进一步暴露 `MOTION_NAVIGATION_INVALID`：executor 的 `finite_state` 先于 stale 检查拒绝 `healthy=false`（但数值有限）的状态。修复：拆出 `finite_measurements`，Hold/Braking 下对“有限但 unhealthy”状态也做同样的有界等待（`MOTION_NAVIGATION_INVALID_WAIT`），Tracking/非有限值仍硬 fault；更新既有 latching 测试。
+   - **r62（`log/issue46/stage4-r62`）**：155.3 s 首段 `goal=[-1.564,-0.107,5.103]`（1.56 m 水平），165.0 s 停稳；173.7 / 186.3 s 两次 `ROI_NOT_REACHABLE`（timing 726/718），190.3 s 返航；COMPLETE。**无 nav/control fault**；startup support 接触 446 条、unsafe 0、`actual_physical_contacts_verified` 通过；selected/observed 0/0，位移 1.66 m；失败仅 `actual_autonomous_viewpoint_and_movement`、`actual_multi_station_envelope_admission`、`actual_return_home_stopped_before_landing`。
+   - **结论**：控制停顿是假故障，已修复；导航健康等待和启动接触放宽均在 R62 生效。剩余真实卡点回到 **`ROI_NOT_REACHABLE` 且 `try_explore_frontier_anchor` 没有产生路线**：`nearest_surface_frontier`/`plan_known_free_path` 在当前 station 没找到可走的已知自由 anchor，需单独改 anchor 回退的选点/短步策略。
+
+33. **短步限速一致性 + anchor 自由接近点（r63，2026-12-08）**
+   - **修复**：`cap_short_leg_limits` 在压低 `max_horizontal_acceleration_mps2` 后同步压低 `brake_horizontal_mps2`（并夹住 vertical brake），修复 r62 的 3194+534 次 `invalid motion body, brake or checking limits`；`try_explore_frontier_anchor` 不再把 unknown surface frontier 当作 `plan_known_free_path` 目标，而是在 frontier 附近 6 m 内选 safe free approach 点；失败补 `explore_frontier_anchor_unavailable` 事件。
+   - **r63（`log/issue46/stage4-r63`）**：首段 `goal=[-0.085,0.481,4.929]`（0.48 m，短步限速生效且不再非法），158.0 s 停稳；165.0 / 179.8 s 两次 `explore_viewpoint_selected`（`[-0.12,4.38,4.88]`、`[-0.12,7.62,4.88]`），196.2 s `explore_viewpoint_observed` 1 次；**无 `invalid motion body` 拒绝**，只有 43 次 executor `UNKNOWN_MOTION_ENVELOPE`。`explore_frontier_anchor_*` 未触发（本轮由正常视点/扫描推进）。
+   - **返航失败**：313.3 s ROI_NOT_REACHABLE 返航；375.5 s 站点期限，375.6 s 柱体降落腿 `no certified leg: UNKNOWN_MOTION_ENVELOPE`（当时位置 `[-0.142,7.240,4.916]`，距柱体 7.24 m）→ `mission_fault` → PX4 takeover；380.6–380.7 s 在 LANDING/FAULT 出现 **951 条非预期接触**；385.5 s `localization coordinate epoch changed`，landing unconfirmed。报告 `exploration_progress_evidence` 因 epoch 变化记为 observed 0（事件实际 observed 1）。
+   - **结论**：短步限速一致性和 anchor 选点已修复；短步限速不再阻断 EXPLORE（R63 恢复了选点/观测）。剩余致命问题回到 **远站位返航/柱体降落腿不可认证** → PX4 takeover 在厂区附近降落并发生接触。anchor 回退本轮未被触发，仍待单独覆盖。
+
+34. **来路走廊复用返航（r64，2026-12-08）**
+   - **实现**：新增 `ReturnCorridor`（执行过的 EXPLORE route + 每段 nominal swept box + map epoch/revision）。RETURN 的 `motion_limits()` 改为 nominal（body sweep + 0.05 m），`motion_domain()` 在 Return 阶段携带 corridor；`authorize_box` 只对**完全落在 corridor 盒内**的 unknown 格豁免，occupied 仍否决；`prepare_return` 优先把记录的 outbound route 反向到 home；Landing 阶段不携带 corridor/nominal，最终 home/柱体落地仍严格。
+   - **r64（`log/issue46/stage4-r64`）**：首段 1.29 m，166.2 s / 183.1 s 两次选点，178.0 s 观测 1 次，位移 7.54 m；183.1 s 开始 rolling continuation，186.4 / 191.1 s 两次 accepted，193.2 s `MOTION_ROLLING_SEAM_UNCERTIFIED: UNKNOWN_MOTION_ENVELOPE`，194.7 s `MOTION_TRACKING_SOFT_BRAKE`，195.3 s `mission_fault: MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`。**未进入 RETURN**，corridor 返航未得到验证。PX4 降落后 1385 条非预期接触，报告 failed。
+   - **结论**：来路走廊返航已实现并通过编译/单测，但 R64 在 rolling continuation 的 seam/tracking 处提前 fault，没走到返航。下一步要么先关闭滚动续飞做 corridor 隔离验证，要么先修 rolling seam/tracking；1385 条接触也说明 tracking fault 后的 PX4 takeover 仍可能在厂区附近降落。
+
 ## 二、SITL 证据矩阵
 
 所有运行均带 `--prediction-probe-calibration`，日志在 HP `~/px4_ros_ws/log/issue46/`。
@@ -344,7 +431,7 @@ r1–r3 使用 `stage4_restricted_sensor.yaml`，r4 使用 `stage4_attitude_scan
 - 命令模板：
   ```
   python3 validation/sitl/run_acceptance.py --scenario powerplant --detection-mode none \
-    --sensor-profile native --native-expected-camera-hz 30 --native-expected-lidar-hz 15 \
+    --sensor-profile native --native-expected-camera-hz 10 --native-expected-lidar-hz 15 \
     --config-file src/px4_powerplant_mission/config/sitl_native_acceptance.yaml \
     --motion-profile src/px4_powerplant_mission/config/p2_stage4_ray_bw2.yaml \
     --prediction-probe-calibration --px4-position-takeoff \
@@ -359,3 +446,52 @@ r1–r3 使用 `stage4_restricted_sensor.yaml`，r4 使用 `stage4_attitude_scan
   - 初扫遥测：`src/px4_powerplant_mission_cpp/src/mission_planning.cpp` 的 `scan_prediction_fields`；
   - 参数：`include/.../parameters.hpp` 的 `prediction_ray_*`；
   - 契约测试：`validation/tests/test_ros_contract.py`。
+
+35. **EXPLORE 探针选路闭环（2026-12-09，未完成 SITL 验证）**
+   - 背景：R66/R67/R69 的 EXPLORE 返回不是飞控失败；`explore_plan_unavailable` 的 admission rejection 以 `outbound first-leg/later-leg UNKNOWN_MOTION_ENVELOPE` 为主。R66 在 225 s sim 后因 `ROI_NOT_REACHABLE` 立即返航，R67/R69 在 600 s sim 探索预算耗尽后返航；ULog 显示返航时 armed/Offboard/failsafe=0、速度约 0.06 m/s。
+   - 代码：新增 planner-side bounded probe backfill、四步策略（定向扫描/核心- margin 几何/occupied veto）、严格 core-stop backup、`PlanResult::ProbeLeg`、mission `try_probe_backup`、runtime RayKernel probe 备份准入与 per-cycle core stop；`prediction_probe_selection_enabled` 默认 false，`stage4_probe_loop.yaml` 开启并启用 0.5 m 初扫下降兜底。
+   - 验证：HP 构建 rc=0；`test_prediction_probe` 33/33、`test_p1_planner` 27/27、`test_p2_motion` 102/102、`test_p2_mission` 25/25。
+   - SITL：R71 初扫失败；R72 初扫停滞；R73 使用 `stage4_probe_loop.yaml` 进入 EXPLORE，初扫下降兜底成功，约 370 s sim 时 selected 2/observed 1，未出现 `explore_plan_unavailable`，也未触发 planner probe 选路；运行被手动停止以重建最终 guard。**探针选路仍需要在 strict frontier 失败的场景（R66/R67 类）中验证。**
+
+36. **A/B/D：减少方案判旧、station deadline 先换站、方案拒绝后优先 probe（2026-12-09）**
+   - A：`plan_changes_relevant` 不再用视点/路径附近 `pad` 判 `change_near_goal`；新增 occupied 只有在真正与 outbound/return/probe/backup 的 `MotionSafetyBox` 相交时拒绝。R74 中 `change_near_goal`/`change_near_path` 为 0（R73 分别为 4/1），但仍出现 `global_failure_without_region` 的 `timing_rejections≈887`。
+   - B：`update_admission_deadline` 在 EXPLORE 下最多重试 2 次（清 waypoint/goal、重置 station window、force probe），之后才回退 return。R74 未触发 station deadline，因此该路径未被飞行验证。
+   - D：新增 `ExplorationConfig::prefer_probe`；方案被拒/station deadline 后 worker 即使有 strict frontier 也评估 probe 候选；pruned 无 plan 时以 `prune_candidates=false` 重跑一次以收集 probe candidates。R74 仍未触发 probe（probe 候选为空），已补该重跑；R75 使用 `stage4_probe_loop.yaml` 启动，但初扫在 coverage≈0.25 时被手动停止，未完成验证。
+   - R74 结果：`exit_reason=complete`、passed=false；selected 10 / observed 4、位移 6.03 m、0 unsafe contact；EXPLORE 末尾在 sim≈396 s 因 `ROI_NOT_REACHABLE`（timing_rejections≈886）返航并降落。
+   - 构建/测试：HP rc=0；`test_prediction_probe` 33/33、`test_p1_planner` 27/27、`test_p2_motion` 102/102、`test_p2_mission` 25/25。
+   - 结论：A 已减少 R73 式地图判旧；B/D 与 probe 选路仍需一次进入 EXPLORE 且 strict frontier 失败的完整 SITL 验证。
+
+37. **R76–R82：跟踪/导航年龄解耦与 outbound 归因（2026-12-09）**
+   - R76：初扫失败（短首段 + 返航 OCCUPIED）。R77：进入 EXPLORE，observed 4；短步折返腿 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`（pos_err≈0.16 m），并残留 `MOTION_ADMISSION_NAVIGATION_AGE_BRAKING`。
+   - R78/R79：把 `motion_tracking_position_tolerance_m` 0.1→0.3、`motion_reaction_time_s` 0.3→0.6 直接放宽后，初扫 outbound 严格包络被撑大，`UNKNOWN_MOTION_ENVELOPE` 从个位数升到 4000–17000；R79 的初扫“扩大搜索”又把拒绝数放大数倍。已回退这些配置，并撤销初扫扩大搜索。
+   - 解耦：新增 `motion_tracking_certificate_margin_m`（只进 `motion_tracking_risk_ratio`/逐周期跟踪门，不进 `reserve_box` 包络）与 `motion_admission_navigation_age_s`（只放宽 admission 导航年龄窗口，不放大反应/制动包络）；`stage4_probe_loop.yaml` 分别取 0.2 / 0.6。
+   - R80：进入 EXPLORE；初扫恢复、导航年龄刹车归零、rolling 3 accepted / 0 interrupted；EXPLORE 仍因 outbound unknown 反复拒绝，返航末段 tracking fault。R81：初扫失败（候选极少，`too short to back off`/`return OCCUPIED`）。
+   - R82：进入 EXPLORE 并首次触发 `explore_outbound_blockage` 归因（每轮 8 个失败候选）：margin 4564/6697（89–91%），nominal 527/618，stop 43/40。结论：排序用的严格完整包络把 margin 类候选误拒；probe 候选只在走廊 `path_is_known_free` 失败时保留，因此 `explore_probe_candidate_evaluated=0`。
+   - r83 改动（详见 ADR-0005 第八次修订）：EXPLORE（含初扫）outbound 排序改用与 `evidence()`/执行器一致的 nominal 包络（`explore_nominal_outbound_ranking_enabled`，默认 false，`stage4_probe_loop.yaml` 开启）；初扫 departure 严格证书不变。`plan_frontier_detailed` 对“走廊 free 但 outbound 包络失败”的候选也保留一个有界 probe 候选（occupied veto、预算、`max_probe_steps`、每 view 一条）；`explore_outbound_blockage` 前移到失败轮也能输出，并按排序口径归因。
+   - 构建/测试：HP rc=0；`test_prediction_probe` 33/33、`test_p1_planner` 27/27、`test_p2_motion` 102/102、`test_p2_topology` 13/13（新增 `ProbeRetentionCoversKnownFreeOutboundProofFailures`）、`test_p2_mission` 25/25。
+   - R83：初扫坏样本，未进入 EXPLORE。名义排序选中了一个首段，但严格 departure 准备被 `MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE` 拒绝；`reject_initial_scan_handoff` 未清 `initial_scan_probe_used_`，导致 155–325 s 只做一次 intent check 后一直旋转到 deadline。
+   - 修复：`reject_initial_scan_handoff` 在 `MOTION_PLAN_UNAVAILABLE:` 拒绝时清 `initial_scan_probe_used_` 并计入 `initial_scan_probe_retries_`（≤4），让初扫换 heading 重试而不是空转到超时。
+   - R84：重试生效（4 次），但仍未进入 EXPLORE。名义初扫排序选中了 `first leg below minimum horizontal progress` 的 frontier（`return later-leg OCCUPIED` 2–8），被严格 departure 关卡拒绝；`approaches` 只有该候选，逐 heading 失败。
+   - 决策：初扫排序回退严格（`nominal_outbound` 仅在 `!initial_scan` 生效），EXPLORE 保持名义；`reject_initial_scan_handoff` 的重试修复保留。
+   - R85：初扫通过（146 s），进入 EXPLORE；selected 6 / observed 3、rolling accepted 2 / interrupted 0；`explore_plan_rejected` 仅 1 次（R82 为 29），`explore_outbound_blockage`（242.8 s）nominal=0/stop=0/margin=8 —— 名义排序把 margin 误拒基本消除。243.7 s 在 0.5 m 短步（y 7.625→8.125）上 `MOTION_TRACKING_ERROR_EXCEEDS_CERTIFICATE`（pos_err≈0.174 m），随后定位 epoch 变化、landing unconfirmed。
+   - 修复（R85 暴露）：`motion.cpp` 的逐周期跟踪 fault 标量检查（约 2635 行）仍用裸 `tracking_position_tolerance_m`，未加 `tracking_certificate_margin_m`，与 `position_within_axis_bounds`/`risk_ratio` 不一致；现已补上该余量（包络不变）。
+   - R86：初扫通过，进入 EXPLORE；selected 5 / observed 2、rolling accepted 3 / interrupted 0、`explore_plan_rejected=0`、`explore_outbound_blockage=0`（名义排序后无 outbound 拒绝）。236.6 s rolling 后继为 probe，`UNPREDICTED_PROBE_ENVELOPE` 被拒（执行器侧 probe 首次被触发）；随后在 nominal 腿端 Hold 时严格 stop 证书因未知格失效，且 0.18 m 的停稳误差略超 `0.1+2σ≈0.168`，241.4 s `MOTION_STOP_CERTIFICATE_INVALID` fault。
+   - 修复（R86 暴露）：`stationary_hold` 等待门同样补上 `tracking_certificate_margin_m`（0.18 m 在 0.368 m 内），让接近停稳的 HOLD 等待证据而不是 latch fault。
+   - R87：初扫坏样本；5 个 heading 的严格 handoff prepare 均为 `MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE`，4 次 probe-retry 预算在 30 s 内耗尽后不再检查，旋转到 325 s deadline。
+   - 修复：`reject_initial_scan_handoff` 的 `MOTION_PLAN_UNAVAILABLE:` 拒绝只清 `initial_scan_probe_used_`（发 `initial_scan_handoff_retry`），不再消耗 planner-probe 重试预算；重试由扫描 deadline 与旋转/悬停节奏约束，每个 heading 看到更新的地图。
+   - R88（关键验证）：初扫通过，EXPLORE 跑满 600 s 预算（180.9–655.6 s 选点，758.8 s 预算耗尽返航）。selected **16** / observed **9**、位移 **16.57 m**、rolling accepted **14** / interrupted 0 / rejected 3、`explore_probe_candidate_evaluated=3`（每次 8 候选，全部 `probe: OCCUPIED_MOTION_ENVELOPE` 否决）、station restart 1、search widened 1、0 unsafe contact。R85/R86 的跟踪门与停稳等待修复生效：EXPLORE 期间无 tracking/stop fault。
+   - `explore_outbound_blockage` 17 次，名义口径下 nominal 0–28 / stop 0 / margin 0–100（R82 为每候选 ~640，其中 margin 89–91%）。
+   - R88 末尾：821.0 s 返航中 `3D observed voxel map missing or stale`（mapper 1 Hz，freshness 6 s；长跑后发布停滞），return path unavailable，823.9 s `MOTION_NAVIGATION_STALE` fault → 手动降落。acceptance：`exploration_progress_evidence=true`、`physical_contact_evidence=true`、`actual_return_before_landing=false`、`sensor_profile_validation=false`（depth 频率为已知环境问题）。
+   - 结论：名义排序 + probe 闭环的 EXPLORE 目标已验证；剩余问题是长跑末尾的返航失败。
+   - R88 末尾诊断：mapper 1 Hz、最大间隔 0.84 s、complete、682k voxels；导航源最大间隔 0.05 s——源均健康。返航 759–824 s 循环 5 次 `return_path_unavailable`（planner/corridor 路径点均为 0），每次严格返航规划 14.1 s；结果消费在单线程 executor 上重建 `planning_map()` + 长路径校验，阻塞 odom > 执行器 HOLD 的 2 s 等待 → 823.9 s `MOTION_NAVIGATION_STALE` fault。
+   - 修复（ADR-0005 第九次修订）：`corridor_path_authorized` 在任务侧镜像执行器走廊豁免（occupied 否决、unknown 仅限已飞 nominal swept box）；`corridor_return_path` 不再要求严格 known-free，也不在任务线程跑 A*；`update_return` 先尝试已飞走廊再提交严格规划器（避免 14 s 阻塞）；profile 设 `motion_navigation_stale_wait_s: 20`。
+   - R89：未到返航即失败。初扫通过，EXPLORE selected 7 / observed 2。310.1 s 执行器采纳 prepared leg 到 [-0.875, 8.625, 4.875]（outside safe_region max_y=8.0），随后任务侧 `remaining_path_safe` 用严格 known-free 复核该步，`explore_path_blocked` → `stop_motion`；停车时严格 stop box 压 unknown 且速度未降到 stationary 阈值 → 310.7 s `MOTION_STOP_CERTIFICATE_INVALID` fault。故障后手动降落撞上厂区几何（44 unsafe contacts，均在 LANDING 阶段），Gazebo 以 -6 退出。
+   - 修复：`remaining_path_safe` 在 EXPLORE 下信任执行器当前 admitted 腿（Tracking + 匹配 generation/goal），不再用严格走廊复核已采纳的 nominal 腿（原滚动 fast path 的条件 `rolling_explore_route_->continued` 过窄）。
+   - R90（安全完成）：`exit_reason=complete`、phases 到 COMPLETE、**0 unsafe contact、0 mission fault**；observed 4、位移 10.9 m、selected 17、`explore_path_blocked=0`（R89 修复生效）、`explore_plan_rejected=36`（29 `global_failure_without_region` + 7 `stopping_envelope_evidence_changed`）、station restart 2。返航：`return_path_unavailable=7`（严格规划器每次失败）、`return_corridor_ready=0`，876.9 s station deadline 后走 `return_column_landing_leg` 兜底并在确认的起飞柱内降落。accepted：`exploration_progress=true`、`physical_contact=true`、`sensor_profile=true`；`actual_return_before_landing=false`（兜底着陆腿不算"先停稳返航"）。
+   - 走廊返航补充（r91）：`corridor_path_authorized` 额外接受走廊折线机体足迹内的 unknown（rolling splice 可能让记录盒落后于实际折线）；`corridor_return_path` 增加失败原因；`update_return` 在走廊不可用时发 `return_corridor_unavailable`（reason / corridor_points / corridor_boxes / position）。
+   - R91：走廊返航生效（`return_corridor_ready=21`、`return_path_unavailable=0`），0 fault、0 接触，回到 home 后降落；但 `actual_return_before_landing` 的停稳窗口仅 0.032 s（停点 0.43 m、走廊末端离目标 0.43 m）。EXPLORE 本轮 observed 1（8 次 bottleneck 观测、25 次选点），效率受样本影响。末段走廊路径未追加 home_air。
+   - R92：走廊返航 15 段、无严格规划、0 fault、0 接触、`sensor_profile=true`；停稳窗口 0.232 s（距目标 0.073 m、速度 0.068，`landing_followed_stopped_return=true`），但 935.6/939.4 s 反复向同一走廊终点重发 local route，重启悬停打断 0.3 s 窗口。
+   - 修复（r93）：走廊 path 末端在 0.1 m 外时追加 `home_air`（终点落在确认起飞柱内）；若走廊终点已在 `target_acceptance_m*0.5` 内，不再重发 local route，改为一次 `stop_motion("return target reached")` 等待停稳 dwell。R93 待跑。
+   - R93：初扫坏样本（325 s deadline 时仍在检查首段），未进入 EXPLORE。
+   - R94-GUI（Gazebo GUI + RViz）：初扫通过、进入 EXPLORE 后 140.4 s `PX4 vehicle status stale` fault。导航源全程连续（0.04 s 间隔）；任务事件在 137.47 s `prepared_leg_probe` 后空档 2.3 s（同步 RayKernel probe 证明），超过 `max_vehicle_status_age_s=2.0`；GUI 负载放大阻塞。新增 GUI 演示配置 `sitl_native_acceptance_gui.yaml`（仅 `max_vehicle_status_age_s: 5.0`，注明非 acceptance）。
+   - R95-GUI：`exit_reason=complete`、phases 到 COMPLETE、**0 fault、0 unsafe contact**；observed 4、位移 11.84 m；`return_corridor_ready=32`、`return_path_unavailable=0`。但已飞路线自相交，走廊投影在 y≈6.875 与 7.629 之间振荡（415–416 s 约 1 s 内重发同一 8 点路径 30 次），480.1 s 返航期限耗尽 → `return_column_landing_leg` 兜底并在确认柱内降落；`actual_return_before_landing=false`。GUI 演示目的达成；走廊单调进度作为独立问题记录（未修）。

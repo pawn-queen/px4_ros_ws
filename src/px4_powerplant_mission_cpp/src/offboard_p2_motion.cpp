@@ -557,6 +557,8 @@ MotionLimits OffboardMissionNode::strict_motion_limits() const {
   l.tracking_position_tolerance_m = d("motion_tracking_position_tolerance_m");
   l.tracking_velocity_tolerance_mps =
       d("motion_tracking_velocity_tolerance_mps");
+  l.tracking_certificate_margin_m = d("motion_tracking_certificate_margin_m");
+  l.admission_navigation_age_s = d("motion_admission_navigation_age_s");
   l.sigma_multiplier = d("motion_sigma_multiplier");
   l.map_margin_m = d("motion_map_margin_m");
   l.body_radius_m = d("motion_airborne_body_radius_m");
@@ -571,6 +573,7 @@ MotionLimits OffboardMissionNode::strict_motion_limits() const {
   l.stop_speed_mps = d("motion_settle_speed_mps");
   l.max_state_age_s = std::min(d("max_localization_age_s"),d("motion_input_timeout_s"));
   l.max_control_gap_s = d("motion_reaction_time_s");
+  l.navigation_stale_wait_s = d("motion_navigation_stale_wait_s");
   l.max_check_voxels = size_t(std::max(1, i("motion_max_check_voxels")));
   l.rounded_envelope = b("motion_rounded_envelope_enabled");
   if (s("takeoff_transition_policy_id") != "legacy") {
@@ -594,6 +597,18 @@ MotionLimits OffboardMissionNode::motion_limits() const {
        (b("takeoff_ground_support_enabled") &&
         takeoff_safety_stage_ == MotionCertificateKind::LiftoffTransition)))
     l.minimum_leg_duration_s = d("motion_takeoff_bootstrap_duration_s");
+  // stage4-r55 isolated A/B: keep the R54 rollback (no re-probe, no minimum
+  // first leg, fast path off) and re-enable ONLY the short-leg speed/accel
+  // cap. R54/R42 both faulted on a 0.72-0.78 m step at the full 0.6 m/s /
+  // 0.5 m/s^2 reference.
+  l.short_leg_limit_enabled = phase_ == Phase::Explore;
+  // stage4-r64: RETURN uses the same nominal swept-envelope certificate as
+  // EXPLORE (body sweep + 0.05 m). Corridor evidence supplies the unknown
+  // exemption; Landing keeps the strict certificate.
+  if (phase_ == Phase::Return) {
+    l.nominal_swept_envelope = true;
+    l.nominal_sweep_margin_m = d("motion_nominal_sweep_margin_m");
+  }
   return l;
 }
 MotionState OffboardMissionNode::motion_state() const {
@@ -647,6 +662,11 @@ MotionSafetyDomain OffboardMissionNode::motion_domain() const {
   out.map_fresh = map_fresh();
   out.epoch = maps_.map_epoch;
   out.revision = maps_.observation_revision;
+  // stage4-r64: RETURN reuses the executed EXPLORE corridor for unknown-cell
+  // admissibility. Landing does not carry it, so the final descent remains
+  // strict.
+  if (phase_ == Phase::Return && return_corridor_)
+    out.corridor = return_corridor_;
   if (home_ && b("takeoff_region_confirmed")) {
     ConfirmedColumn c;
     c.center_enu = *home_;
@@ -733,8 +753,27 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
     command_target = rolling_route->command_goal;
     command_yaw = rolling_route->command_yaw;
   }
-  if (permit && rolling_route)
+  // The opening leg keeps its exact admission intent. After a rolling splice
+  // the physical endpoint has moved past that intent; keeping the old
+  // duration scale while the commanded target advances made the runtime see
+  // a changed admission intent and stop the freshly adopted successor
+  // (stage4-r65 "motion configuration changed"). Continued successors are
+  // already proved by the rolling worker, so no exact intent lock is needed.
+  if (permit && rolling_route && !rolling_route->continued)
     duration_scale = rolling_route->command_duration_scale;
+  // Keep the exact admission intent stable for the whole commanded leg. The
+  // observation/scan lock that supplied a duration scale can expire while the
+  // executor is still tracking the same target; dropping the scale then made
+  // the runtime stop the accepted plan ("motion configuration changed").
+  const bool same_commanded_intent =
+      (command_target - motion_target_).norm() <= 1e-6 &&
+      std::abs(wrap_pi(command_yaw - motion_target_yaw_)) <= .02 &&
+      permit == motion_permit_;
+  if (!duration_scale && same_commanded_intent &&
+      (phase_ == Phase::Explore || phase_ == Phase::Return) &&
+      !(rolling_route && rolling_route->continued))
+    duration_scale = motion_duration_scale_;
+  motion_duration_scale_ = duration_scale;
 
   if ((command_target - motion_target_).norm() > 1e-6 ||
       std::abs(wrap_pi(command_yaw - motion_target_yaw_)) > .02 ||
@@ -767,12 +806,19 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   if (motion_) {
     const auto report = motion_->report();
     const bool contradiction_now =
-        report.reason.rfind("PREDICTION_CONTRADICTION", 0) == 0;
+        report.reason.rfind("PREDICTION_CONTRADICTION", 0) == 0 ||
+        report.reason.rfind("PREDICTION_EVIDENCE_EXPIRED", 0) == 0;
     if (contradiction_now && !prediction_contradiction_active_) {
       ++prediction_contradictions_;
       prediction_disabled_station_ = true;
       motion_brake_requested_ = true;
+      if (explore_probe_leg_) {
+        probe_backup_pending_ = *explore_probe_leg_;
+        explore_probe_leg_.reset();
+        committed_leg_.reset();
+      }
       prepared_leg_.reset();
+      prepared_leg_backup_.reset();
       prepared_leg_state_.reset();
       prepared_leg_prediction_.reset();
       auto fields = object();
@@ -817,7 +863,7 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
   // Nominal swept envelope for EXPLORE tracking legs (GLOSSARY, stage4-r27):
   // the mission's own planning proofs stay strict (motion_limits() is
   // unchanged); only the executor's leg plan and per-cycle tracking box use it.
-  if (phase_ == Phase::Explore) {
+  if (phase_ == Phase::Explore || phase_ == Phase::Return) {
     in.limits.nominal_swept_envelope = true;
     in.limits.nominal_sweep_margin_m = d("motion_nominal_sweep_margin_m");
   }
@@ -888,11 +934,37 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         (tracking_leg || (anchor_matches && prepared_leg_built_ns_ > 0 &&
                           ns() - prepared_leg_built_ns_ < 1000000000LL));
     if (!cache_hit) {
+      // A leg can only be adopted from a stopped strict HOLD. Building the
+      // strict/probe proof while the hold is still settling (or the executor is
+      // Tracking/Braking during a rolling chain) is wasted synchronous work on
+      // the single-threaded executor: it delays the odom callback, which makes
+      // receipt_age cross the airborne-admission window and the runtime brake
+      // with MOTION_ADMISSION_NAVIGATION_AGE (stage4-r74). Keep the cached plan
+      // for a matching target and only (re)prove once a stopped hold is ready.
+      const bool hold_ready = hold.valid && hold.stopped &&
+          hold.mode == MotionMode::Hold;
+      if (!hold_ready) {
+        if (prepared_leg_ && !matching_target) {
+          prepared_leg_.reset();
+          prepared_leg_backup_.reset();
+          prepared_leg_state_.reset();
+        }
+        auto fields = object();
+        fields["built"] = prepared_leg_ ? true : false;
+        fields["reason"] = "hold not stopped";
+        fields["target_enu_m"] = vector_json(in.target, 6);
+        fields["hold_valid"] = hold.valid;
+        fields["hold_stopped"] = hold.stopped;
+        fields["hold_mode"] = integer(int64_t(hold.mode));
+        event("prepared_leg_probe", fields);
+        // Fall through to the ordinary input publication below; no proof runs.
+      } else {
       prepared_leg_.reset();
+      prepared_leg_backup_.reset();
       prepared_leg_state_.reset();
       prepared_leg_revision_ = -1;
       std::string prepared_reason = "hold unavailable";
-      if (hold.valid && hold.mode == MotionMode::Hold) {
+      if (hold.valid && hold.stopped && hold.mode == MotionMode::Hold) {
         MotionState certified = in.state;
         certified.position_enu = hold.sample.position_enu;
         certified.velocity_enu = hold.sample.velocity_enu;
@@ -961,6 +1033,32 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
           prepared_reason = prepared.plan ? "route shortened" : prepared.reason;
         }
       }
+      // Ray-kernel probe plans need an independent strict core-stop backup
+      // before the runtime may adopt them.
+      prepared_leg_backup_.reset();
+      if (prepared_leg_ && prepared_leg_->plan &&
+          prepared_leg_->plan->prediction_probe && prepared_leg_prediction_ &&
+          prepared_leg_state_ &&
+          prepared_leg_prediction_config_.model == PredictionModel::RayKernel) {
+        MotionState terminal = *prepared_leg_state_;
+        terminal.position_enu = prepared_leg_->plan->route.back();
+        terminal.velocity_enu.setZero();
+        terminal.yaw_rad = prepared_leg_->plan->goal_yaw_rad;
+        terminal.yaw_rate_radps = 0.;
+        auto backup = build_core_stop_plan(
+            in.domain, terminal,
+            {terminal.position_enu, prepared_leg_state_->position_enu},
+            prepared_leg_->plan->goal_yaw_rad, in.limits);
+        if (backup.plan) {
+          prepared_leg_backup_ = std::move(backup);
+        } else {
+          prepared_reason = "probe strict backup unavailable: " +
+                            backup.reason;
+          prepared_leg_.reset();
+          prepared_leg_state_.reset();
+          prepared_leg_prediction_.reset();
+        }
+      }
       auto fields = object();
       fields["built"] = prepared_leg_ ? true : false;
       fields["reason"] = prepared_reason;
@@ -1014,6 +1112,7 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       }
       fields["probe_predicted_keys"] = predicted_keys;
       event("prepared_leg_probe", fields);
+      }  // hold_ready (settled strict HOLD) proof path
     }
     if (prepared_leg_ && prepared_leg_state_ &&
         prepared_attach_logged_generation_ != int64_t(motion_generation_)) {
@@ -1027,7 +1126,33 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
                    prepared_leg_->plan ? prepared_leg_->plan->route.back().z() : 0.,
                    waypoints_.size(), waypoint_);
     }
-    if (prepared_leg_ && prepared_leg_state_) {
+    if (explore_probe_leg_ && explore_probe_leg_->probe.plan &&
+        (in.target - explore_probe_leg_->probe.plan->route.back()).norm() <= 1e-6 &&
+        std::abs(wrap_pi(in.target_yaw -
+                         explore_probe_leg_->probe.plan->goal_yaw_rad)) <= 1e-6) {
+      // Planner-proved probe leg: hand over the exact plan, frozen evidence
+      // and strict core-stop backup together.
+      in.prepared = explore_probe_leg_->probe;
+      in.prepared_state = in.state;
+      in.prediction = explore_probe_leg_->prediction;
+      in.prediction_config = explore_probe_leg_->config;
+      in.probe_backup = explore_probe_leg_->backup;
+      CommittedLegEvidence evidence;
+      evidence.route = explore_probe_leg_->probe.plan->route;
+      evidence.origin = route_origin_.allFinite() ? route_origin_
+                                                   : in.state.position_enu;
+      evidence.probe = true;
+      evidence.prediction = explore_probe_leg_->prediction;
+      evidence.config = explore_probe_leg_->config;
+      evidence.evidence_expires_ns = explore_probe_leg_->evidence_expires_ns;
+      evidence.map_epoch = explore_probe_leg_->map_epoch;
+      evidence.map_revision = explore_probe_leg_->map_revision;
+      evidence.backup_route = explore_probe_leg_->backup_route;
+      evidence.backup_stop = explore_probe_leg_->backup_stop;
+      evidence.prediction_keys = explore_probe_leg_->predicted_keys;
+      evidence.tolerated_keys = explore_probe_leg_->tolerated_keys;
+      committed_leg_ = std::move(evidence);
+    } else if (prepared_leg_ && prepared_leg_state_) {
       // The plan was proved from this exact anchor; re-deriving it from the
       // current hold sample a tick later changed the anchor and made
       // accept_prepared reject the plan (MOTION_PREPARED_ANCHOR_CHANGED).
@@ -1049,6 +1174,25 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
       if (prepared_leg_->plan && prepared_leg_->plan->prediction_probe) {
         in.prediction = prepared_leg_prediction_;
         in.prediction_config = prepared_leg_prediction_config_;
+        in.probe_backup = prepared_leg_backup_;
+        if (prepared_leg_backup_ && prepared_leg_backup_->plan) {
+          ProbeStepPlan probe;
+          probe.probe = *prepared_leg_;
+          probe.backup = *prepared_leg_backup_;
+          probe.backup_route = prepared_leg_backup_->plan->route;
+          probe.backup_stop = prepared_leg_backup_->plan->route.back();
+          probe.prediction = prepared_leg_prediction_;
+          probe.config = prepared_leg_prediction_config_;
+          probe.predicted_keys = prepared_leg_->plan->prediction_keys;
+          probe.tolerated_keys = prepared_leg_->plan->tolerated_blind_keys;
+          probe.evidence_expires_ns =
+              prepared_leg_->plan->prediction_evidence_expires_ns;
+          probe.evidence_horizon_s =
+              prepared_leg_->plan->prediction_evidence_horizon_s;
+          probe.map_epoch = in.domain.epoch;
+          probe.map_revision = in.domain.revision;
+          explore_probe_leg_ = std::move(probe);
+        }
       }
       if (prepared_leg_->plan) {
         CommittedLegEvidence evidence;
@@ -1058,6 +1202,14 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
         evidence.probe = prepared_leg_->plan->prediction_probe;
         evidence.prediction = prepared_leg_prediction_;
         evidence.config = prepared_leg_prediction_config_;
+        evidence.evidence_expires_ns =
+            prepared_leg_->plan->prediction_evidence_expires_ns;
+        evidence.prediction_keys = prepared_leg_->plan->prediction_keys;
+        evidence.tolerated_keys = prepared_leg_->plan->tolerated_blind_keys;
+        if (prepared_leg_backup_ && prepared_leg_backup_->plan) {
+          evidence.backup_route = prepared_leg_backup_->plan->route;
+          evidence.backup_stop = prepared_leg_backup_->plan->route.back();
+        }
         committed_leg_ = std::move(evidence);
       }
     }
@@ -1072,6 +1224,11 @@ void OffboardMissionNode::update_motion_input(const Vec3 &target,
                             d("motion_swing_scan_position_tolerance_m"),
                             d("motion_swing_scan_velocity_tolerance_mps")};
   in.request_strict_promotion = takeoff_strict_requested_;
+  // stage4-r43/r51: EXPLORE gets the soft-brake -> settled HOLD -> replan
+  // recovery, but no lifetime attempt count. A count budget shared across legs
+  // exhausted on a later re-probe leg and faulted the mission (r45/r50); each
+  // individual recovery is still bounded by recovery_wait_s and the hard
+  // tracking certificate.
   if (phase_ == Phase::Takeoff &&
       takeoff_safety_stage_ != MotionCertificateKind::AirborneStrict)
     in.max_tracking_recovery_attempts = uint32_t(i("takeoff_tracking_max_recoveries"));

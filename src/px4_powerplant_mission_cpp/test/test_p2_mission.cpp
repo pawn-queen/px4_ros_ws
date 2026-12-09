@@ -718,7 +718,7 @@ struct P2MissionTestAccess {
     node.home_ = Vec3(0, 0, .1);
     node.return_goal_ = Vec3(0, 0, 5.1);
     node.position_ = Vec3(5, 0, 4.5);
-    node.admission_stay_.started_ns = node.ns() - int64_t(31e9);
+    node.admission_stay_.started_ns = node.ns() - int64_t(61e9);
     ASSERT_TRUE(node.airborne_admission_enabled());
     MotionUpdate braking;
     braking.valid = true;

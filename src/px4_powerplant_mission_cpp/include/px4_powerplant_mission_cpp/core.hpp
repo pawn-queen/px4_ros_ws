@@ -272,6 +272,17 @@ struct ExplorationConfig {
   // only path_time_s side effects on rejected candidates are skipped, so the
   // caller must leave this off when it consumes those side effects.
   bool prune_candidates = false;
+  // Bounded probe backfill: retain unknown-only steps that the strict planner
+  // rejected, for the planner-side ray-kernel probe assessment. The legacy
+  // `probe_admits` predicate above is intentionally unchanged.
+  bool retain_probe_steps = false;
+  // Mission-side request to prefer a probe frontier after a rejected plan.
+  bool prefer_probe = false;
+  size_t max_probe_steps = 8;
+  // Directed-scan counts for probe failed cells, captured by the worker.
+  KeyMap<unsigned> probe_scan_attempts;
+  // A conservative per-key failed-cell budget shared with the admission path.
+  KeyMap<int> failed_cell_counts;
   double information_weight = 3, surface_weight = 2, travel_time_weight = .12,
          clearance_weight = .5, localization_weight = .5, reserve_weight = .5;
 };
@@ -356,6 +367,10 @@ enum class PlanningFailure {
   RoiUnknownRemaining
 };
 const char *planning_failure_name(PlanningFailure failure);
+struct ProbeStepCandidate {
+  ExplorationPlan plan;
+  double outbound_heuristic_s = 0, return_heuristic_s = 0;
+};
 struct FrontierDecision {
   std::optional<ExplorationPlan> plan;
   PlanningFailure failure = PlanningFailure::None;
@@ -364,6 +379,9 @@ struct FrontierDecision {
   std::string detail;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   size_t roi_unknown_remaining = 0;
+  // Unknown-only steps retained for the planner-side probe assessment. These
+  // never participate in strict selection.
+  std::vector<ProbeStepCandidate> probe_steps;
 };
 // First reachable known-free/unknown boundary toward the task ROI. It is
 // evidence for P2 active observation; it never grants motion authorization.

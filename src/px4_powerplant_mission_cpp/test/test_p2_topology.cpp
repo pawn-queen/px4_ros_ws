@@ -406,3 +406,32 @@ TEST(P2Topology, FailedOutboundProofSkipsTheReturnProof) {
   EXPECT_EQ(returns, 0u);
   EXPECT_NE(result.detail.find("timing_rejections="), std::string::npos);
 }
+
+TEST(P2Topology, ProbeRetentionCoversKnownFreeOutboundProofFailures) {
+  // stage4-r83: a known-free corridor whose outbound envelope proof fails must
+  // still yield a bounded probe candidate for the directed scan/observe loop.
+  auto m = corridor();
+  auto c = corridor_config();
+  c.retain_probe_steps = true;
+  c.max_probe_steps = 8;
+  size_t returns = 0;
+  c.path_time_s = [&](const Path &, double, double, bool face) -> std::optional<double> {
+    if (face) ++returns;
+    return std::nullopt;  // every outbound proof fails
+  };
+  const auto result = plan_frontier_detailed(m, {.5, .5, .5}, {.5, .5, .5}, 100, 0, c);
+  EXPECT_FALSE(result.plan);
+  EXPECT_EQ(returns, 0u);  // the return proof is never reached
+  ASSERT_FALSE(result.probe_steps.empty());
+  EXPECT_LE(result.probe_steps.size(), c.max_probe_steps);
+  for (const auto &candidate : result.probe_steps) {
+    EXPECT_GE(candidate.plan.local_path_xyz.size(), 2u);
+    EXPECT_GE(candidate.plan.return_path_xyz.size(), 2u);
+    EXPECT_TRUE(path_is_known_free(m, candidate.plan.local_path_xyz, c));
+    EXPECT_TRUE(path_is_known_free(m, candidate.plan.return_path_xyz, c));
+    EXPECT_TRUE(std::isfinite(candidate.outbound_heuristic_s));
+    EXPECT_TRUE(std::isfinite(candidate.return_heuristic_s));
+    EXPECT_GE(candidate.outbound_heuristic_s, 0.);
+    EXPECT_GE(candidate.return_heuristic_s, 0.);
+  }
+}

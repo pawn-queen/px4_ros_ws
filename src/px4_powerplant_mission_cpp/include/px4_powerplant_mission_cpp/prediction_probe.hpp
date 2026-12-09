@@ -4,6 +4,66 @@
 
 namespace powerplant {
 
+// Planner/runtime probe closed-loop evidence. The core (nominal body sweep +
+// reaction/braking) is always strictly authorized; prediction and tolerated
+// blindness are confined to the admission-margin shell.
+struct ProbeBlindness {
+  Keys body, stop, retreat, margin, occupied_veto;
+};
+
+enum class ProbeStepOutcome { Strict, Probe, Observe, Reject };
+
+struct ProbeStepPlan {
+  MotionPlanResult probe;
+  MotionPlanResult backup;
+  Path backup_route;
+  Vec3 backup_stop = Vec3::Zero();
+  std::shared_ptr<const PredictionSnapshot> prediction;
+  PredictionConfig config;
+  Keys predicted_keys;
+  Keys tolerated_keys;
+  int64_t evidence_expires_ns = 0;
+  double evidence_horizon_s = 0.;
+  int64_t map_epoch = 0, map_revision = 0;
+};
+
+struct ProbeStepAssessment {
+  ProbeStepOutcome outcome = ProbeStepOutcome::Reject;
+  MotionPlanResult strict;
+  ProbeStepPlan probe;
+  ProbeBlindness outbound, retreat;
+  Keys observation_missing;
+  std::string reason;
+};
+
+// Strict core-stop plan: body + nominal sweep margin + reaction/braking, no
+// tracking/sigma admission margin and no prediction.
+MotionPlanResult build_core_stop_plan(
+    const MotionSafetyDomain &domain, const MotionState &state, const Path &path,
+    double goal_yaw, const MotionLimits &limits, const Cancel &cancel = {},
+    double input_age_s = -1.);
+
+// Planner-side closed-loop assessment for one retained unknown-only step.
+ProbeStepAssessment assess_probe_step(
+    const MotionSafetyDomain &domain, const MotionState &state,
+    const ProbeStepCandidate &candidate, const MotionLimits &probe_limits,
+    const Path &retreat_route, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, const KeyMap<unsigned> &scan_attempts,
+    const KeyMap<int> &failed_cell_counts, const Cancel &cancel = {},
+    double input_age_s = -1.);
+
+bool probe_plan_evidence_valid(
+    const MotionPlan &plan, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, int64_t now_ns,
+    double required_horizon_s, std::string *reason = nullptr);
+
+// Probe-aware plan validation for the async runtime pass.
+bool motion_plan_is_authorized_probe(
+    const MotionSafetyDomain &domain, const MotionPlan &plan, double elapsed_s,
+    int64_t now_ns, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, const MotionLimits &limits,
+    std::string *reason = nullptr, const Cancel &cancel = {});
+
 // Builds a single-leg probe plan for a short local step. The cells covered by
 // the certified envelopes are admitted by observed-free evidence or by a
 // connected predicted-free cell below the configured threshold; observed

@@ -145,6 +145,18 @@ OffboardMissionNode::OffboardMissionNode()
     throw std::invalid_argument("return_decision_hold_s must be finite and nonnegative");
   if (!std::isfinite(d("return_deadline_s")) || d("return_deadline_s") <= 0)
     throw std::invalid_argument("return_deadline_s must be finite and positive");
+  if (!std::isfinite(d("first_leg_min_departure_m")) ||
+      d("first_leg_min_departure_m") < 0)
+    throw std::invalid_argument(
+        "first_leg_min_departure_m must be finite and nonnegative");
+  if (!std::isfinite(d("first_leg_min_horizontal_m")) ||
+      d("first_leg_min_horizontal_m") < 0)
+    throw std::invalid_argument(
+        "first_leg_min_horizontal_m must be finite and nonnegative");
+  if (!std::isfinite(d("motion_navigation_stale_wait_s")) ||
+      d("motion_navigation_stale_wait_s") < 0)
+    throw std::invalid_argument(
+        "motion_navigation_stale_wait_s must be finite and nonnegative");
   active_ = b("auto_start");
   phase_ = active_ ? Phase::Start : Phase::Idle;
   roi_parameter_callback_ = add_on_set_parameters_callback(
@@ -156,6 +168,7 @@ OffboardMissionNode::OffboardMissionNode()
           if (parameter.get_name().rfind("takeoff_", 0) == 0 ||
               parameter.get_name().rfind("px4_takeoff_", 0) == 0 ||
               parameter.get_name().rfind("motion_", 0) == 0 ||
+              parameter.get_name().rfind("first_leg_", 0) == 0 ||
               parameter.get_name() == "sitl_controller_profile_id" ||
               parameter.get_name() == "px4_timestamp_domain") {
             ground_changed = true;

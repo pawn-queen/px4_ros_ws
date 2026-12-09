@@ -1,6 +1,7 @@
 #include "px4_powerplant_mission_cpp/input_validation.hpp"
 #include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/mission_motion_proof.hpp"
+#include "px4_powerplant_mission_cpp/planning_index.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
 #include "px4_powerplant_mission_cpp/offboard.hpp"
 #include "px4_powerplant_mission_cpp/surface_frontier.hpp"
@@ -480,8 +481,12 @@ bool OffboardMissionNode::remaining_path_safe() const {
   // content, so an occupied cell still vetoes.
   if ((!map_fresh() && !return_retreat_to_column_) || !position_)
     return false;
-  if (phase_ == Phase::Explore && rolling_explore_route_ &&
-      rolling_explore_route_->continued && !waypoints_.empty() && motion_) {
+  if (phase_ == Phase::Explore && !waypoints_.empty() && motion_) {
+    // The executor's live admitted leg is authoritative: it was authorized
+    // with the EXPLORE nominal swept envelope and is re-checked every cycle.
+    // Re-applying the strict known-free corridor here contradicted that
+    // certificate after a prepared-leg adoption (R89: adopted step to y=8.625,
+    // mission declared the route blocked, stop certificate failed mid-leg).
     const auto report = motion_->report();
     if (report.valid && report.mode == MotionMode::Tracking &&
         report.admission_generation == motion_generation_ &&
@@ -502,7 +507,8 @@ bool OffboardMissionNode::remaining_path_safe() const {
     path.push_back(committed_leg_->origin);
     const auto domain = motion_domain();
     return path_is_probe_authorized(path, domain, *committed_leg_->prediction,
-                                    committed_leg_->config);
+                                    committed_leg_->config,
+                                    &committed_leg_->tolerated_keys);
   }
   return path_is_known_free(planning_domain_map(), path, config());
 }
@@ -553,6 +559,17 @@ bool OffboardMissionNode::set_local_route(const Path &path, double limit) {
     fields["local_head_enu_m"] = head;
     event("explore_local_route", fields);
   }
+  if (phase_ == Phase::Return) {
+    auto fields = object();
+    fields["path_points"] = integer(int64_t(actual.size()));
+    fields["local_points"] = integer(int64_t(local.size()));
+    fields["step_m"] = number((local.back() - local.front()).norm(), 3);
+    auto head = array();
+    for (size_t i = 0; i < local.size() && i < 4; ++i)
+      head.append(vector_json(local[i], 3));
+    fields["local_head_enu_m"] = head;
+    event("return_local_route", fields);
+  }
   route_origin_ = *position_;
 
   if (local.size() > 1)
@@ -580,6 +597,13 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   if (phase == Phase::Explore && explore_global_search_)
     c.max_search_radius_m = std::max(
         c.max_search_radius_m, (double(map.free.size()) + 1) * map.resolution);
+  if (phase == Phase::Explore && explore_widened_search_) {
+    // A blocked frontier must not look like "ROI unreachable": widen the
+    // candidate cap and radius once before returning (stage4-r74).
+    c.max_search_radius_m = std::max(
+        c.max_search_radius_m, (double(map.free.size()) + 1) * map.resolution);
+    c.max_candidates = std::max<int>(c.max_candidates, 384);
+  }
   Vec3 start = *position_, home = home_air().value_or(start);
   if (b("explore_progress_enabled")) {
     if (phase == Phase::Explore) {
@@ -652,7 +676,24 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   auto limits = motion_limits();
   limits.robust_airborne_admission = airborne_admission_enabled() || initial_scan;
   const double nominal_sweep_margin = d("motion_nominal_sweep_margin_m");
+  // stage4-r83: read on the mission thread; the planner job cannot access ROS
+  // parameters. Applies to EXPLORE (including initial-scan) ranking only.
+  const bool explore_nominal_outbound_ranking =
+      b("explore_nominal_outbound_ranking_enabled");
   const double minimum_leg = d("target_acceptance_m") + map.resolution;
+  // The initial scan requires a meaningful first leg; a bounded re-probe after
+  // a failed exploration plan may accept a shorter recovery step (r46 stalled
+  // when no >=1.0 m candidate existed at the post-first-leg station).
+  // Prefer a >=1.0 m first leg; after two failed headings accept the proved
+  // shorter departure rather than waiting out the scan with no exploration at
+  // all (r52 had only a below-minimum candidate plus UNKNOWN returns).
+  const bool allow_first_leg_short_fallback =
+      explore_reprobe_attempts_ > 0 || initial_scan_probe_retries_ >= 2;
+  const double first_leg_min_departure =
+      allow_first_leg_short_fallback
+          ? std::min(.4, d("first_leg_min_departure_m"))
+          : d("first_leg_min_departure_m");
+  const double first_leg_min_horizontal = d("first_leg_min_horizontal_m");
   const double settle = d("motion_settle_dwell_s");
   const double observation_wait = c.viewpoint_dwell_s + d("initial_scan_heading_timeout_s");
   auto retry = std::exchange(admission_retry_, std::nullopt);
@@ -661,6 +702,15 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
   const bool prediction_probe = b("prediction_probe_enabled");
   const bool reverse_backup_enabled = b("first_leg_reverse_backup_enabled");
   const auto pc = prediction_config();
+  if (prediction_probe && !initial_scan &&
+      pc.model == PredictionModel::RayKernel &&
+      b("prediction_probe_selection_enabled")) {
+    c.retain_probe_steps = true;
+    c.prefer_probe = explore_force_probe_;
+    c.max_probe_steps = size_t(std::max(1, i("prediction_probe_candidate_limit")));
+    c.probe_scan_attempts = probe_scan_attempts_;
+    c.failed_cell_counts = failed_cell_counts_;
+  }
   const bool use_ray_evidence =
       !initial_scan || b("first_leg_in_scan_prediction_enabled");
   const auto rays = domain.map_fresh && use_ray_evidence ? maps_.ray_evidence() : nullptr;
@@ -674,8 +724,11 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
                    surfaces = std::move(surfaces), goals, ids, guide,
                    rebuild_topology, previous_topology, inspection_session,
                    rgb_camera, domain, state, limits,
-                   capture_cost, domain_revision, roi_revision, minimum_leg, settle, observation_wait,
-                   nominal_sweep_margin,
+                   capture_cost, domain_revision, roi_revision, minimum_leg,
+                   first_leg_min_departure, first_leg_min_horizontal,
+                   allow_first_leg_short_fallback,
+                   settle, observation_wait,
+                   nominal_sweep_margin, explore_nominal_outbound_ranking,
                    retry = std::move(retry), initial_scan, initial_anchor, attempted_scan_poses,
                    scan_yaw_rate, reverse_backup_enabled,
                    access_available, prediction_probe, pc, rays](const auto &token) mutable {
@@ -752,13 +805,32 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
       // envelope every newly observed plant surface inside the return braking
       // tail invalidated the plan (stage4-r34: 4 stopping_envelope evidence
       // rejections) and rejected every scan-pose retreat.
-      auto nominal_return_limits = limits;
-      nominal_return_limits.collect_admission_blockage = false;
-      nominal_return_limits.nominal_swept_envelope = true;
-      nominal_return_limits.nominal_sweep_margin_m = nominal_sweep_margin;
+      // One nominal-limits value shared by the outbound ranking proof, the
+      // return proof, and the post-selection evidence, so they cannot drift.
+      auto nominal_sweep_limits = limits;
+      nominal_sweep_limits.collect_admission_blockage = false;
+      nominal_sweep_limits.nominal_swept_envelope = true;
+      nominal_sweep_limits.nominal_sweep_margin_m = nominal_sweep_margin;
+      auto nominal_return_limits = nominal_sweep_limits;
+      // stage4-r58: the initial-scan first-leg return evidence may cross
+      // unknown air near the takeoff hover; r57 rejected all 10 candidate
+      // returns with UNKNOWN_MOTION_ENVELOPE. Occupied cells still veto.
+      MotionSafetyDomain return_domain = domain;
+      return_domain.allow_unknown_motion_envelope = initial_scan;
       const auto nominal_return_time = [&](const Path &route, double yaw) {
-        return airborne_route_time(domain, state, route, yaw, yaw, true,
+        return airborne_route_time(return_domain, state, route, yaw, yaw, true,
                                    nominal_return_limits, c.max_local_path_m,
+                                   minimum_leg, settle, cancelled,
+                                   c.rolling_continuation ? -1. : input_age_s);
+      };
+      // stage4-r83: the EXPLORE outbound ranking proof uses the same nominal
+      // swept envelope as evidence() and the executor's tracking legs. The
+      // strict proofs that gate the actual departure (retry, initial-scan
+      // prefix, no-route first leg, fast path) keep using certified_time.
+      const auto nominal_outbound_time = [&](const Path &route, double initial,
+                                             double goal) {
+        return airborne_route_time(domain, state, route, initial, goal, false,
+                                   nominal_sweep_limits, c.max_local_path_m,
                                    minimum_leg, settle, cancelled,
                                    c.rolling_continuation ? -1. : input_age_s);
       };
@@ -822,10 +894,20 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         if (limits.robust_airborne_admission) {
           // Return-side path times (face=true: the plan's return path and the
           // ROI access cost path) use the nominal envelope, matching the
-          // relaxed return footprint; the outbound ranking keeps the strict
-          // proof until the EXPLORE hand-off re-proves the leg nominally.
+          // relaxed return footprint. stage4-r83: EXPLORE outbound ranking
+          // uses the same nominal swept envelope as evidence() and the
+          // executor; the strict proofs that gate the actual departure are
+          // separate call sites and stay strict. The initial scan keeps the
+          // strict ranking: its departure certificate is strict, and a
+          // nominally ranked frontier can be undepartable (R84: selected first
+          // leg below the horizontal-progress gate).
+          const bool nominal_outbound =
+              !face && phase == Phase::Explore && !initial_scan &&
+              explore_nominal_outbound_ranking;
           auto proof = face ? nominal_return_time(route, goal)
-                            : certified_time(route, initial, goal, false);
+                            : nominal_outbound
+                                  ? nominal_outbound_time(route, initial, goal)
+                                  : certified_time(route, initial, goal, false);
           // A single-leg request must be certified all the way to its goal.
           // airborne_route_time shortens a leg that fails admission, and its
           // duration then describes a shorter route than the caller records.
@@ -836,6 +918,33 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
             const std::string category = proof.first_leg ? "later-leg " : "first-leg ";
             const std::string direction = face ? "return " : "outbound ";
             ++out.admission_rejections[direction + category + proof.failure_reason];
+            // stage4-r80 diagnostic: attribute an outbound first-leg UNKNOWN
+            // rejection to nominal body sweep / braking stop / admission margin.
+            // The ranking proof above has collect_admission_blockage off, so a
+            // bounded second proof with it on supplies the nominal/stop/margin
+            // split for a few failed candidates.
+            if (!face && proof.failure_reason == "UNKNOWN_MOTION_ENVELOPE" &&
+                !proof.first_leg && out.outbound_diagnostic_samples < 8 &&
+                route.size() >= 2) {
+              // Attribute with the same envelope as the ranking proof so the
+              // nominal/stop/margin counts match the rejection category.
+              auto diag_limits =
+                  nominal_outbound ? nominal_sweep_limits : limits;
+              diag_limits.collect_admission_blockage = true;
+              auto diag = airborne_route_time(
+                  domain, state, route, initial, goal, face, diag_limits,
+                  c.max_local_path_m, minimum_leg, settle, cancelled,
+                  c.rolling_continuation ? -1. : input_age_s);
+              if (diag.first_leg_blockage) {
+                out.outbound_nominal_unknown +=
+                    diag.first_leg_blockage->nominal_unknown_keys.size();
+                out.outbound_stop_unknown +=
+                    diag.first_leg_blockage->stop_unknown_keys.size();
+                out.outbound_margin_unknown +=
+                    diag.first_leg_blockage->margin_unknown_keys.size();
+                ++out.outbound_diagnostic_samples;
+              }
+            }
           }
           const bool outbound = !route.empty() && (route.front() - start).norm() <= 1e-6 && !face;
           if (!proof.duration_s && outbound && approaches.size() < 6) {
@@ -937,6 +1046,14 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           return decision;
         };
         auto decision = select(pruned);
+        // A pruned no-plan result may have discarded exactly the unknown-only
+        // candidates the probe path needs. Re-run once without pruning so the
+        // bounded probe backfill sees them.
+        if (!initial_scan && c.retain_probe_steps && !decision.plan) {
+          auto unpruned = select(false);
+          if (unpruned.plan || !unpruned.probe_steps.empty())
+            decision = std::move(unpruned);
+        }
         profile.frontier_s = since(stage_ns) - profile.access_s;
         const auto evidence = [&](const ExplorationPlan &view) {
           // The outbound certificate is the EXPLORE tracking-leg nominal
@@ -946,14 +1063,12 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
           // braking tail invalidated the plan (stage4-r31: 10
           // stopping_envelope evidence rejections). The return proof stays
           // strict.
-          auto nominal_limits = limits;
-          nominal_limits.nominal_swept_envelope = true;
-          nominal_limits.nominal_sweep_margin_m = nominal_sweep_margin;
-          nominal_limits.collect_admission_blockage = false;
+          // The same nominal-limits value the outbound ranking uses
+          // (stage4-r83), so ranking and evidence cannot drift.
           const double proof_age_s = c.rolling_continuation ? -1. : input_age_s;
           auto go = airborne_route_time(domain, state, view.full_path_xyz,
                                         state.yaw_rad, view.goal_yaw_rad, false,
-                                        nominal_limits, c.max_local_path_m,
+                                        nominal_sweep_limits, c.max_local_path_m,
                                         minimum_leg, settle, cancelled, proof_age_s);
           return std::pair(
               std::move(go),
@@ -1005,6 +1120,77 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
               approaches.insert(approaches.begin(), *go.first_leg);
           } else
             out.frontier.reset();
+        }
+        // Planner-side ray-kernel probe closed loop. This is additive: with
+        // the flag off, probe_steps is empty and the strict path above is
+        // unchanged. Probe candidates are only evaluated when no strict
+        // frontier survived.
+        if ((!out.frontier || c.prefer_probe) && !initial_scan &&
+            c.retain_probe_steps && prediction_probe &&
+            pc.model == PredictionModel::RayKernel && rays &&
+            !decision.probe_steps.empty()) {
+          const auto snapshot = std::make_shared<const PredictionSnapshot>(
+              build_prediction_snapshot(map, start, pc, revision, cancelled,
+                                        rays, submit_ros_ns));
+          std::optional<PlanResult::Observation> observation;
+          size_t evaluated = 0, rejected = 0;
+          size_t nominal_blind = 0, stop_blind = 0, margin_blind = 0;
+          for (const auto &candidate : decision.probe_steps) {
+            if (cancelled())
+              break;
+            ++evaluated;
+            ProbeStepAssessment assessment = assess_probe_step(
+                domain, state, candidate, limits,
+                {candidate.plan.step_xyz, start}, *snapshot, pc,
+                c.probe_scan_attempts, c.failed_cell_counts, cancelled,
+                input_age_s);
+            if (assessment.strict.blockage) {
+              nominal_blind +=
+                  assessment.strict.blockage->nominal_unknown_keys.size();
+              stop_blind += assessment.strict.blockage->stop_unknown_keys.size();
+              margin_blind +=
+                  assessment.strict.blockage->margin_unknown_keys.size();
+            }
+            if (assessment.outcome == ProbeStepOutcome::Probe) {
+              out.frontier = candidate.plan;
+              out.rolling_departure.reset();
+              out.failure = PlanningFailure::None;
+              out.detail.clear();
+              out.explore_route_evidence = PlanResult::RouteEvidence{
+                  assessment.probe.probe.plan->duration_s,
+                  assessment.probe.backup.plan->duration_s, std::nullopt,
+                  std::nullopt};
+              PlanResult::ProbeLeg leg;
+              leg.step = std::move(assessment.probe);
+              leg.observation_missing = std::move(assessment.observation_missing);
+              leg.blindness = std::move(assessment.outbound);
+              leg.candidates_evaluated = evaluated;
+              leg.candidates_rejected = rejected;
+              out.probe_leg = std::move(leg);
+              break;
+            }
+            if (assessment.outcome == ProbeStepOutcome::Observe &&
+                !observation) {
+              PlanResult::Observation obs;
+              obs.blocked_route = {start, candidate.plan.step_xyz};
+              obs.yaw_rad = candidate.plan.goal_yaw_rad;
+              obs.missing = assessment.observation_missing;
+              observation = std::move(obs);
+            } else if (assessment.outcome == ProbeStepOutcome::Reject) {
+              ++rejected;
+              out.admission_rejections["probe: " + assessment.reason]++;
+            }
+          }
+          if (!out.frontier && !out.probe_leg && observation)
+            out.observation = std::move(observation);
+          if (out.probe_leg)
+            out.probe_leg->candidates_rejected = rejected;
+          out.probe_candidates_total = decision.probe_steps.size();
+          out.probe_candidates_evaluated = evaluated;
+          out.probe_candidates_rejected = rejected;
+          out.probe_nominal_blind = nominal_blind;
+          out.probe_stop_blind = stop_blind;
+          out.probe_margin_blind = margin_blind;
         }
       } else if (phase == Phase::Return) {
         out.path = plan_known_free_path(map, start, home, c, cancelled);
@@ -1061,7 +1247,10 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         const auto &view = *out.frontier;
         const auto prefix = local_segment(view.full_path_xyz,
                                           std::min(c.max_local_path_m, minimum_leg + map.resolution));
-        if (prefix.size() > 1) {
+        if (prefix.size() > 1 &&
+            (prefix.back() - start).norm() >= first_leg_min_departure &&
+            (prefix.back() - start).head<2>().norm() >=
+                first_leg_min_horizontal) {
           const auto local = certified_time({start, prefix.back()}, state.yaw_rad,
                                             view.goal_yaw_rad, false);
           if (local.first_leg && (local.first_leg->goal - start).norm() >= map.resolution)
@@ -1103,11 +1292,31 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         // own certificate covers observed-free cells, so it is retained as a
         // fallback and a column-contained return always wins.
         std::optional<PlanResult::Approach> fallback;
+        std::optional<PlanResult::Approach> short_fallback;
         for (const auto &approach : approaches) {
           const auto departure = first_leg_departure_goal(
               start, approach.goal, backoff, map.resolution);
           if (!departure) {
             ++out.admission_rejections["first leg too short to back off"];
+            continue;
+          }
+          // stage4-r56: a frontier first leg must make horizontal progress.
+          // A purely vertical approach (r55: 0.07 m horizontal, 0.23 m down)
+          // is a valid 3D departure but exposes no new frontier space, so the
+          // next plan immediately fails. Reject it and try another approach.
+          if ((*departure - start).head<2>().norm() < first_leg_min_horizontal) {
+            ++out.admission_rejections[
+                "first leg below minimum horizontal progress"];
+            continue;
+          }
+          // stage4-r45: prefer a departure at or above the configured minimum;
+          // keep a proved shorter departure only as a fallback so a station
+          // that admits nothing longer does not wait out the scan deadline
+          // with no plan at all (r47).
+          const bool below_min =
+              (*departure - start).norm() < first_leg_min_departure;
+          if (below_min && !allow_first_leg_short_fallback) {
+            ++out.admission_rejections["first leg below minimum departure"];
             continue;
           }
           // The short outbound leg is proved first; its failure rejects the
@@ -1131,6 +1340,12 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
               *outbound.duration_s + *back.duration_s + c.reserve_s, back.footprint,
               outbound.first_leg->duration_scale, outbound.footprint,
               outbound.first_leg_footprint};
+          if (below_min) {
+            ++out.admission_rejections["first leg below minimum departure"];
+            if (!short_fallback)
+              short_fallback = candidate;
+            continue;
+          }
           if (first_leg_return_preferred(domain, back)) {
             out.approach = candidate;
             break;
@@ -1141,6 +1356,10 @@ void OffboardMissionNode::submit_plan(Phase phase, const Path &goals,
         if (!out.approach && fallback) {
           ++out.admission_rejections["return leaves surveyed column"];
           out.approach = fallback;
+        }
+        if (!out.approach && short_fallback) {
+          ++out.admission_rejections["first leg below minimum departure (fallback)"];
+          out.approach = short_fallback;
         }
       }
       if (initial_scan && out.approach)
@@ -1298,8 +1517,11 @@ bool OffboardMissionNode::plan_changes_relevant(
   // The snapshot variance bounds the risk estimate; it is not an equality
   // constraint. Requiring no growth at all rejected every plan while the EKF
   // covariance jittered, which a multi-second plan on a slower host makes
-  // certain. Allow a meaningful margin before treating the plan as stale.
-  if (xy_variance_ > result.variance + std::max(1e-4, .1 * result.variance))
+  // certain. stage4-r57 A/B relaxation: planning takes 5-10 s and the executor
+  // re-checks the current sigma/admission; allow 50% (or 0.01 m^2) growth
+  // before discarding an otherwise valid plan. r56 discarded its first post-
+  // first-leg plan on a 10% excursion and then found no replacement.
+  if (xy_variance_ > result.variance + std::max(0.01, .5 * result.variance))
     return reject("variance_grew");
   if (result.variance_growth !=
       std::max(0.0, d("explore_localization_variance_growth_m2_per_m")))
@@ -1355,6 +1577,22 @@ bool OffboardMissionNode::plan_changes_relevant(
   const auto &plan = *result.frontier;
   const double pad =
       c.clearance_radius_m + std::sqrt(3.0) * maps_.map.resolution;
+  // Invalidate only when a new occupied cell actually intersects the proved
+  // outbound/return (or probe/backup) safety envelopes. A padded point near
+  // the far viewpoint or route is not itself a collision and caused R73's
+  // change_near_goal/change_near_path replan loop.
+  std::vector<MotionSafetyBox> outbound_boxes, return_boxes;
+  if (result.probe_leg) {
+    if (result.probe_leg->step.probe.plan)
+      outbound_boxes = result.probe_leg->step.probe.plan->safety_boxes;
+    if (result.probe_leg->step.backup.plan)
+      return_boxes = result.probe_leg->step.backup.plan->safety_boxes;
+  } else if (result.explore_route_evidence) {
+    if (result.explore_route_evidence->outbound_footprint)
+      outbound_boxes.push_back(*result.explore_route_evidence->outbound_footprint);
+    if (result.explore_route_evidence->return_footprint)
+      return_boxes.push_back(*result.explore_route_evidence->return_footprint);
+  }
   auto near_path = [&](const Vec3 &point, const Path &path) {
     for (size_t i = 1; i < path.size(); ++i) {
       const Vec3 delta = path[i] - path[i - 1];
@@ -1368,6 +1606,17 @@ bool OffboardMissionNode::plan_changes_relevant(
     }
     return false;
   };
+  const double resolution = maps_.map.resolution;
+  const double epsilon = 1e-9 * std::max(1.0, resolution);
+  const auto hits = [&](const Key &k, const std::vector<MotionSafetyBox> &boxes) {
+    const Vec3 lo =
+        Vec3(double(k[0]), double(k[1]), double(k[2])) * resolution;
+    const Vec3 hi = lo + Vec3::Constant(resolution);
+    for (const auto &box : boxes)
+      if (motion_box_intersects_cell(box, lo, hi, epsilon))
+        return true;
+    return false;
+  };
   for (const auto &k : changed) {
     // A newly-observed FREE cell only adds corridor/goal evidence: the map is
     // monotonic (unknown -> free or unknown -> occupied), so only a newly
@@ -1377,12 +1626,16 @@ bool OffboardMissionNode::plan_changes_relevant(
     // change_near_goal rejections caused by free-cell updates alone.
     if (maps_.map.free.count(k) && !maps_.map.occupied.count(k))
       continue;
-    const Vec3 point = center(k, maps_.map.resolution);
-    // Only the goal's own clearance region matters: a surface update metres
-    // away from the viewpoint does not make it a worse observation target, but
-    // a change where the vehicle would hold position does.
-    if ((point - plan.goal_xyz).norm() <= pad)
-      return reject("change_near_goal");
+    const Vec3 point = center(k, resolution);
+    if (!outbound_boxes.empty() || !return_boxes.empty()) {
+      if (hits(k, outbound_boxes))
+        return reject("change_near_path");
+      if (hits(k, return_boxes))
+        return reject("change_near_return_path");
+      continue;
+    }
+    // Fallback for a legacy plan without proved footprints: keep the old
+    // padded local-path check, but never reject on the far viewpoint alone.
     if (near_path(point, plan.full_path_xyz))
       return reject("change_near_path");
     if (near_path(point, plan.return_path_xyz))
@@ -1471,6 +1724,17 @@ bool OffboardMissionNode::update_rolling_explore() {
       route.continued = true;
       route.onward = std::move(route.pending_onward);
       route.return_path = route.pending->return_path;
+      // The runtime has already spliced onto this physical endpoint. Move the
+      // mission's commanded identity with it so later diagnostics and the
+      // next prepared plan target the endpoint actually being flown. Keep
+      // motion_target_ in step as well: the rolling chain stays under the
+      // generation of its parent leg, and incrementing the generation here
+      // would stop the runtime reporting admission for the successor.
+      route.command_goal = progress.goal;
+      route.command_yaw = route.pending->goal_yaw;
+      route.command_duration_scale = 1.;
+      motion_target_ = route.command_goal;
+      motion_target_yaw_ = route.command_yaw;
       route_origin_ = waypoints_.back();
       waypoints_ = {progress.goal};
       waypoint_ = 0;
@@ -1552,6 +1816,22 @@ bool OffboardMissionNode::update_rolling_explore() {
     return route.continued;
   request->return_budget_s = *return_budget;
   request->remaining_s = remaining_flight() - planning.reserve_s;
+  // Carry fresh prediction evidence with the successor. The runtime still
+  // tries the strict moving-start proof first; this evidence is consulted
+  // only when unknown space vetoes the successor or its measured seam.
+  if (b("prediction_probe_enabled") && !prediction_disabled_station_ &&
+      map_fresh() && position_) {
+    const auto &map = planning_domain_map();
+    if (map.resolution > 0) {
+      const auto pc = prediction_config();
+      const auto rays = pc.model == PredictionModel::RayKernel
+                            ? maps_.ray_evidence() : nullptr;
+      request->prediction = std::make_shared<const PredictionSnapshot>(
+          build_prediction_snapshot(map, *position_, pc,
+                                    maps_.observation_revision, {}, rays, ns()));
+      request->prediction_config = pc;
+    }
+  }
   route.pending_onward = std::move(split->suffix);
   route.pending = request;
   auto fields = object();
@@ -1560,6 +1840,129 @@ bool OffboardMissionNode::update_rolling_explore() {
   fields["goal_enu_m"] = vector_json(request->goal, 6);
   event("explore_rolling_submitted", fields);
   return true;
+}
+
+bool OffboardMissionNode::try_explore_reprobe(const PlanResult &result) {
+  // stage4-r45: r44 committed to a 0.48 m first leg at the first coverage-ok
+  // scan heading, then could not certify any next step. Before giving up,
+  // return to the scan at the current station and evaluate first-leg
+  // candidates again (the fast path covers all headings). Bounded: only
+  // before any viewpoint was selected and at most twice per mission.
+  constexpr unsigned kMaxExploreReprobes = 2;
+  if (explore_viewpoints_selected_ != 0 ||
+      explore_reprobe_attempts_ >= kMaxExploreReprobes || !position_ ||
+      !motion_ || !motion_stopped() || !map_fresh() || !takeoff_strict_ready())
+    return false;
+  auto fields = object();
+  fields["reason"] = planning_failure_name(result.failure);
+  fields["detail"] = result.detail;
+  fields["attempt"] = integer(int64_t(explore_reprobe_attempts_ + 1));
+  fields["station_enu_m"] = vector_json(*position_, 6);
+  ++explore_reprobe_attempts_;
+  waypoints_.clear();
+  waypoint_ = 0;
+  explore_goal_.reset();
+  initial_scan_handoff_.reset();
+  return_decision_.reset();
+  admission_stay_ = {};
+  admission_budget_goal_.reset();
+  last_admission_scan_pose_.reset();
+  enter_scan(*position_);
+  event("explore_reprobe_started", fields);
+  return phase_ == Phase::Scan;
+}
+
+bool OffboardMissionNode::try_explore_frontier_anchor(const PlanResult &result) {
+  // stage4-r57/r63: move along a known-free path toward an observed surface
+  // frontier when the planner finds no certifiable local step. The surface
+  // frontier returned by nearest_surface_frontier() is an UNKNOWN cell, so it
+  // cannot be the goal of plan_known_free_path(); pick a safe FREE approach
+  // cell near it instead. This does not authorize unknown cells.
+  constexpr unsigned kMaxAnchorSteps = 2;
+  const auto unavailable = [&](const char *why,
+                               const std::optional<Vec3> &anchor = std::nullopt) {
+    auto fields = object();
+    fields["reason"] = why;
+    fields["plan_failure"] = planning_failure_name(result.failure);
+    if (anchor)
+      fields["anchor_enu_m"] = vector_json(*anchor, 6);
+    if (position_)
+      fields["position_enu_m"] = vector_json(*position_, 6);
+    event("explore_frontier_anchor_unavailable", fields);
+    return false;
+  };
+  if (explore_frontier_anchor_attempts_ >= kMaxAnchorSteps)
+    return unavailable("attempts exhausted");
+  if (!position_ || !motion_)
+    return unavailable("no state");
+  if (!motion_stopped())
+    return unavailable("not stopped");
+  if (!map_fresh())
+    return unavailable("map stale");
+  if (!takeoff_strict_ready())
+    return unavailable("not strict");
+  const auto map = planning_domain_map();
+  const auto c = config();
+  const auto anchor = nearest_surface_frontier(map, task_roi(), *position_, 1.5);
+  if (!anchor)
+    return unavailable("no surface frontier");
+  if (!anchor->allFinite())
+    return unavailable("invalid surface frontier", anchor);
+  // The anchor is unknown. Collect safe FREE cells around it; the nearest
+  // safe free cell is the approach point that a known-free path can reach.
+  struct Approach {
+    double to_anchor = 0., to_current = 0.;
+    Vec3 point = Vec3::Zero();
+  };
+  std::vector<Approach> approaches;
+  const double max_range = std::max(1.0, std::min(6.0, c.sensor_range_m));
+  const double max_range2 = max_range * max_range;
+  const auto safe_key = [&](const Key &k) {
+    if (!map.free.count(k) || map.occupied.count(k) || !inside(k, map.bounds))
+      return false;
+    if (map.index && map.index->matches(map.resolution, c.clearance_radius_m))
+      return map.index->is_safe(k, map.bounds);
+    const Vec3 p = center(k, map.resolution);
+    return path_is_known_free(map, {p, p}, c);
+  };
+  for (const auto &k : map.free) {
+    const Vec3 p = center(k, map.resolution);
+    const double d2 = (p - *anchor).squaredNorm();
+    if (d2 > max_range2 || !safe_key(k))
+      continue;
+    approaches.push_back({std::sqrt(d2), (p - *position_).norm(), p});
+  }
+  if (approaches.empty())
+    return unavailable("no safe free approach cell", anchor);
+  std::sort(approaches.begin(), approaches.end(),
+            [](const Approach &a, const Approach &b) {
+              if (a.to_anchor != b.to_anchor)
+                return a.to_anchor < b.to_anchor;
+              return a.to_current < b.to_current;
+            });
+  const size_t tries = std::min<size_t>(approaches.size(), 6);
+  for (size_t i = 0; i < tries; ++i) {
+    const auto &approach = approaches[i];
+    auto path = plan_known_free_path(map, *position_, approach.point, c);
+    if (path.size() < 2)
+      continue;
+    if (!set_local_route(path, c.max_local_path_m))
+      continue;
+    ++explore_frontier_anchor_attempts_;
+    explore_yaw_ = yaw_;
+    explore_goal_.reset();
+    auto fields = object();
+    fields["reason"] = planning_failure_name(result.failure);
+    fields["anchor_enu_m"] = vector_json(*anchor, 6);
+    fields["approach_enu_m"] = vector_json(approach.point, 6);
+    fields["anchor_distance_m"] = number(approach.to_anchor, 3);
+    fields["distance_m"] = number((approach.point - *position_).norm(), 3);
+    fields["step_m"] = number((waypoints_.back() - *position_).norm(), 3);
+    fields["attempt"] = integer(int64_t(explore_frontier_anchor_attempts_));
+    event("explore_frontier_anchor_route", fields);
+    return true;
+  }
+  return unavailable("no known-free approach path", anchor);
 }
 
 void OffboardMissionNode::prepare_explore() {
@@ -1616,6 +2019,10 @@ void OffboardMissionNode::prepare_explore() {
     enter_return("return reserve reached");
     return;
   }
+  // A probe switch-point/contradiction/expiry stop schedules a strict
+  // core-stop backup. Dispatch it before any other replanning path.
+  if (probe_backup_pending_ && try_probe_backup())
+    return;
   // The executor owns live swept-volume checks for this short trajectory.
   // A task-level centreline test must not revoke a separately proved splice.
   if (update_rolling_explore())
@@ -1679,7 +2086,10 @@ void OffboardMissionNode::prepare_explore() {
         event("probe_switch_point_stop", fields);
         explore_wait_ = "probe switch point reached without observation";
         waypoints_.clear();
+        if (committed_leg_ && committed_leg_->probe && explore_probe_leg_)
+          probe_backup_pending_ = *explore_probe_leg_;
         committed_leg_.reset();
+        explore_probe_leg_.reset();
         stop_motion(explore_wait_);
         return;
       }
@@ -1843,12 +2253,27 @@ void OffboardMissionNode::prepare_explore() {
       }
       event("roi_bottleneck_plan_result", fields);
     }
+    // stage4-r83: emit the outbound blockage attribution before the rejected
+    // plan early return so failing planning turns also report it.
+    if (result->outbound_diagnostic_samples > 0) {
+      auto diag = object();
+      diag["samples"] = integer(int64_t(result->outbound_diagnostic_samples));
+      diag["nominal_unknown"] = integer(int64_t(result->outbound_nominal_unknown));
+      diag["stop_unknown"] = integer(int64_t(result->outbound_stop_unknown));
+      diag["margin_unknown"] = integer(int64_t(result->outbound_margin_unknown));
+      event("explore_outbound_blockage", diag);
+    }
     std::string reject_reason;
     if (!result->frontier && !result->approach)
       note_airborne_blockage();
     if (plan_changes_relevant(*result, &reject_reason)) {
       ++rejected_plan_results_;
       explore_plan_stamp_ = 0;
+      waypoints_.clear();
+      rolling_explore_route_.reset();
+      // A rejected strict plan is exactly when the planner-side probe should
+      // get a chance: force the next planning pass to prefer a probe frontier.
+      explore_force_probe_ = true;
       explore_wait_ = "planning dependencies changed; recomputing viewpoint";
       auto fields = object();
       fields["reason"] = reject_reason;
@@ -1875,6 +2300,21 @@ void OffboardMissionNode::prepare_explore() {
       topology_built_ = ns();
     }
     record_probe_shadow(*result);
+    if (result->probe_candidates_evaluated > 0) {
+      auto probe_fields = object();
+      probe_fields["candidates"] =
+          integer(int64_t(result->probe_candidates_total));
+      probe_fields["evaluated"] =
+          integer(int64_t(result->probe_candidates_evaluated));
+      probe_fields["rejected"] =
+          integer(int64_t(result->probe_candidates_rejected));
+      probe_fields["probe_selected"] = result->probe_leg.has_value();
+      probe_fields["nominal_blind"] = integer(int64_t(result->probe_nominal_blind));
+      probe_fields["stop_blind"] = integer(int64_t(result->probe_stop_blind));
+      probe_fields["margin_blind"] = integer(int64_t(result->probe_margin_blind));
+      event("explore_probe_candidate_evaluated", probe_fields);
+    }
+    explore_force_probe_ = false;
     explore_revision_ = maps_.observation_revision;
     if (!result->frontier) {
       if (begin_airborne_approach(*result))
@@ -2003,10 +2443,38 @@ void OffboardMissionNode::prepare_explore() {
             "no local view; retrying the full permitted known-free component";
         return;
       }
+      // stage4-r57: when there is no plan at all, a bounded known-free step
+      // toward the nearest surface frontier is a safer recovery than returning
+      // or re-scanning. It is still the R54 replan-at-station policy; it only
+      // changes where the next plan starts if the current cell is a dead end.
+      if (!result->frontier && explore_viewpoints_selected_ == 0 &&
+          result->failure != PlanningFailure::FrontierExhausted &&
+          result->failure != PlanningFailure::ReturnReserveLow &&
+          try_explore_frontier_anchor(*result))
+        return;
+      // stage4-r54 control: restore the R42 behaviour. A failed plan is
+      // retried at the same station; only the station/global deadline may
+      // return. Do not re-enter HOVER_SCAN on the first failure: r42 recovered
+      // from plan rejections by replanning in place, while r53's re-probe
+      // replaced that with a ~70 s rescan and never selected a viewpoint.
       if (result->failure == PlanningFailure::FrontierExhausted)
         enter_return("local task ROI has no remaining unknown voxels");
-      else if (result->failure == PlanningFailure::RoiNotReachable ||
-               result->failure == PlanningFailure::RoiUnknownRemaining)
+      else if ((result->failure == PlanningFailure::RoiNotReachable ||
+                result->failure == PlanningFailure::RoiUnknownRemaining) &&
+               !explore_widened_search_ && !result->detail.empty() &&
+               result->detail.find("budget_rejections=0") != std::string::npos) {
+        // Fronts remain but all bounded candidates were blocked by unknown
+        // envelopes: widen the search once instead of returning immediately.
+        explore_widened_search_ = true;
+        explore_global_search_ = true;
+        explore_plan_stamp_ = 0;
+        explore_wait_ = "ROI candidate cap reached; widening the search";
+        auto widen = object();
+        widen["reason"] = result->detail;
+        event("explore_search_widened", widen);
+        return;
+      } else if (result->failure == PlanningFailure::RoiNotReachable ||
+                 result->failure == PlanningFailure::RoiUnknownRemaining)
         request_return(std::string(planning_failure_name(result->failure)) +
                        ": local task ROI remains incomplete; " + result->detail, true);
       else if (result->failure == PlanningFailure::ReturnReserveLow)
@@ -2018,6 +2486,70 @@ void OffboardMissionNode::prepare_explore() {
       return;
     }
     const auto &plan = *result->frontier;
+    if (result->probe_leg) {
+      const auto &probe = result->probe_leg->step;
+      const double needed = probe.probe.plan->duration_s +
+                            probe.backup.plan->duration_s + c.reserve_s;
+      std::string evidence_error;
+      if (!probe.prediction ||
+          !probe_plan_evidence_valid(*probe.probe.plan, *probe.prediction,
+                                     probe.config, ns(),
+                                     probe.evidence_horizon_s,
+                                     &evidence_error) ||
+          !std::isfinite(needed) || remaining < needed ||
+          !probe.backup.plan->route.front().allFinite()) {
+        ++rejected_plan_results_;
+        explore_wait_ = "probe frontier rejected at adoption: " +
+                        (evidence_error.empty() ? std::string("budget")
+                                                : evidence_error);
+        explore_plan_stamp_ = 0;
+        return;
+      }
+      const Path route{*position_, probe.probe.plan->route.back()};
+      if (route.size() < 2 || (route.back() - *position_).norm() <= 1e-6) {
+        ++rejected_plan_results_;
+        explore_wait_ = "probe frontier has an empty local step";
+        explore_plan_stamp_ = 0;
+        return;
+      }
+      waypoints_ = {route.back()};
+      waypoint_ = 0;
+      route_origin_ = probe.probe.plan->route.front();
+      explore_yaw_ = plan.goal_yaw_rad;
+      explore_goal_ = plan.goal_xyz;
+      selected_region_id_ = plan.selected_region_id;
+      motion_brake_requested_ = false;
+      committed_leg_ = CommittedLegEvidence{
+          probe.probe.plan->route,
+          probe.probe.plan->route.front(),
+          true,
+          probe.prediction,
+          probe.config,
+          probe.evidence_expires_ns,
+          probe.map_epoch,
+          probe.map_revision,
+          probe.backup_route,
+          probe.backup_stop,
+          probe.predicted_keys,
+          probe.tolerated_keys};
+      explore_probe_leg_ = probe;
+      explore_probe_target_ = probe.probe.plan->route.back();
+      explore_probe_yaw_ = probe.probe.plan->goal_yaw_rad;
+      explore_probe_built_ns_ = ns();
+      explore_force_probe_ = false;
+      ++explore_viewpoints_selected_;
+      publish_path();
+      auto fields = object();
+      fields["first_goal_enu_m"] = vector_json(waypoints_.front(), 6);
+      fields["view_goal_enu_m"] = vector_json(plan.goal_xyz, 6);
+      fields["probe"] = true;
+      fields["predicted_cells"] = integer(int64_t(probe.predicted_keys.size()));
+      fields["tolerated_cells"] = integer(int64_t(probe.tolerated_keys.size()));
+      fields["evidence_horizon_s"] = number(probe.evidence_horizon_s, 3);
+      fields["backup_stop_enu_m"] = vector_json(probe.backup_stop, 6);
+      event("explore_viewpoint_selected", fields);
+      return;
+    }
     auto from_current = [&](const Path &route) {
       Path path{*position_};
       if (route.size() > 1)
@@ -2174,6 +2706,7 @@ void OffboardMissionNode::prepare_explore() {
         result->revision != maps_.observation_revision;
     fields["plan_latency_s"] = std::max(0.0, (ns() - plan_submitted_ns_) * 1e-9);
     fields["plan_profile"] = plan_profile_json(*result);
+    ++explore_viewpoints_selected_;
     event("explore_viewpoint_selected", fields);
     return;
   }
@@ -2188,6 +2721,47 @@ void OffboardMissionNode::prepare_explore() {
   explore_wait_ = "planning next safe frontier viewpoint";
   submit_plan(Phase::Explore);
 }
+bool OffboardMissionNode::try_probe_backup() {
+  if (phase_ != Phase::Explore || !probe_backup_pending_ || !position_ ||
+      !motion_ || probe_backup_attempts_ >= 2 || !motion_stopped() ||
+      !map_fresh())
+    return false;
+  ++probe_backup_attempts_;
+  const auto &pending = *probe_backup_pending_;
+  MotionPlanResult backup;
+  if (pending.probe.plan &&
+      (*position_ - pending.probe.plan->route.back()).norm() <=
+          d("target_acceptance_m")) {
+    backup = pending.backup;
+  } else {
+    auto domain = motion_domain();
+    auto limits = motion_limits();
+    limits.robust_airborne_admission = true;
+    backup = build_core_stop_plan(
+        domain, motion_state(), {*position_, pending.backup_stop},
+        pending.probe.plan ? pending.probe.plan->goal_yaw_rad : yaw_, limits);
+  }
+  auto fields = object();
+  fields["built"] = backup.plan.has_value();
+  fields["reason"] = backup.reason;
+  fields["backup_stop_enu_m"] = vector_json(pending.backup_stop, 6);
+  event("explore_probe_backup_dispatched", fields);
+  if (!backup.plan || backup.plan->route.size() < 2) {
+    probe_backup_pending_.reset();
+    return false;
+  }
+  waypoints_.assign(backup.plan->route.begin() + 1, backup.plan->route.end());
+  waypoint_ = 0;
+  route_origin_ = backup.plan->route.front();
+  explore_probe_leg_.reset();
+  committed_leg_.reset();
+  probe_backup_pending_.reset();
+  motion_brake_requested_ = false;
+  explore_wait_.clear();
+  publish_path();
+  return true;
+}
+
 bool OffboardMissionNode::try_return_retreat() {
   // The recovery budget belongs to RETURN: a retreat exists to recover a
   // return, never to extend a stale station in EXPLORE or TARGET.
@@ -2287,6 +2861,123 @@ bool OffboardMissionNode::return_retreat_stop_rejected(const Vec3 &proven_stop) 
   return false;
 }
 
+bool OffboardMissionNode::corridor_path_authorized(const Path &path) const {
+  if (!return_corridor_ || path.size() < 2)
+    return false;
+  const auto &map = maps_.map;
+  const double resolution = map.resolution;
+  if (!(resolution > 0))
+    return false;
+  // A rolling splice can leave the recorded boxes slightly behind the flown
+  // polyline; accept unknown cells within the body footprint of the corridor
+  // route as well (the aircraft physically swept that space).
+  const auto limits = motion_limits();
+  const double corridor_radius = limits.body_radius_m + limits.map_margin_m +
+                                 limits.nominal_sweep_margin_m + resolution;
+  const auto near_corridor = [&](const Vec3 &p) {
+    const auto &route = return_corridor_->route;
+    for (size_t i = 1; i < route.size(); ++i) {
+      const Vec3 a = route[i - 1], d = route[i] - route[i - 1];
+      const double squared = d.squaredNorm();
+      const double u = squared > 1e-12
+                           ? std::clamp((p - a).dot(d) / squared, 0., 1.)
+                           : 0.;
+      if ((p - (a + u * d)).norm() <= corridor_radius)
+        return true;
+    }
+    return false;
+  };
+  const double sample_step = resolution * .25;
+  for (size_t j = 1; j < path.size(); ++j) {
+    const Vec3 delta = path[j] - path[j - 1];
+    const double length = delta.norm();
+    if (!std::isfinite(length))
+      return false;
+    const int steps = std::max(1, int(std::ceil(length / sample_step)));
+    for (int s = 0; s <= steps; ++s) {
+      const Vec3 p = path[j - 1] + delta * (double(s) / double(steps));
+      const Key k = key(p, resolution);
+      // Occupied evidence vetoes everywhere, including inside the corridor.
+      if (map.occupied.count(k))
+        return false;
+      if (map.free.count(k) && inside(k, map.bounds))
+        continue;
+      // Unknown: admissible only inside a recorded nominal swept box, or
+      // within the body footprint of the flown corridor polyline. The executor
+      // applies the box test to the whole body sweep.
+      const Vec3 cell_min =
+          Vec3(double(k[0]), double(k[1]), double(k[2])) * resolution;
+      if (return_corridor_->contains(cell_min,
+                                     cell_min + Vec3::Constant(resolution)))
+        continue;
+      if (near_corridor(cell_min + Vec3::Constant(resolution * .5)))
+        continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+Path OffboardMissionNode::corridor_return_path(std::string *reason) const {
+  const auto fail = [&](const char *why) {
+    if (reason)
+      *reason = why;
+    return Path{};
+  };
+  // stage4-r64: reverse the executed EXPLORE route and follow it home. The
+  // returned path is only the route; the executor's RETURN certificate
+  // supplies the nominal swept envelope and the corridor unknown exemption.
+  if (!return_corridor_ || return_corridor_->route.size() < 2 || !position_)
+    return fail("RETURN_CORRIDOR_EMPTY");
+  Path reversed(return_corridor_->route.rbegin(),
+                return_corridor_->route.rend());
+  // Project the current position onto the reversed polyline and keep only the
+  // suffix ahead of that projection. The previous implementation connected to
+  // reversed.front() every time: once the vehicle moved past that endpoint
+  // toward reversed[1], the next replan pulled it back to the endpoint, then
+  // the following replan sent it out again (stage4-r67/r69: the return leg
+  // oscillated around the last outbound point until the deadline).
+  size_t segment = 0;
+  double best = inf;
+  for (size_t i = 0; i + 1 < reversed.size(); ++i) {
+    const Vec3 a = reversed[i], b = reversed[i + 1], d = b - a;
+    const double squared = d.squaredNorm();
+    const double u = squared > 1e-12
+                         ? std::clamp((*position_ - a).dot(d) / squared, 0., 1.)
+                         : 0.;
+    const double distance = (*position_ - (a + u * d)).norm();
+    if (distance < best) {
+      best = distance;
+      segment = i;
+    }
+  }
+  Path tail;
+  for (size_t i = segment + 1; i < reversed.size(); ++i)
+    tail.push_back(reversed[i]);
+  if (tail.empty())
+    return fail("RETURN_CORRIDOR_TAIL_EMPTY");
+  Path path{*position_};
+  if ((path.front() - tail.front()).norm() <= d("target_acceptance_m")) {
+    path.insert(path.end(), tail.begin(), tail.end());
+  } else {
+    // stage4-r88: validate with the same corridor exemption the executor uses.
+    // The vehicle normally stops on the executed corridor, so the direct
+    // segment to the next corridor point is covered by a recorded nominal
+    // swept box. Keep that cheap check first: an unconditional A* took over two
+    // seconds on the mission thread and starved the ROS callbacks enough to
+    // fault RETURN on stale navigation/PX4 status (stage4-r65). If the direct
+    // segment is not covered, let the asynchronous return planner look for a
+    // strict known-free route instead of blocking this thread.
+    const Path direct{*position_, tail.front()};
+    if (!corridor_path_authorized(direct))
+      return fail("RETURN_CORRIDOR_CONNECTOR_BLOCKED");
+    path.insert(path.end(), tail.begin(), tail.end());
+  }
+  if (path.size() < 2 || !corridor_path_authorized(path))
+    return fail("RETURN_CORRIDOR_PATH_BLOCKED");
+  return path;
+}
+
 void OffboardMissionNode::prepare_return() {
   if (!position_ || !return_goal_)
     return;
@@ -2365,21 +3056,47 @@ void OffboardMissionNode::prepare_return() {
     planning_ = false;
     if (result->phase != phase_)
       return;
+    const int64_t domain_revision_before = navigation_domain_revision_;
+    const int64_t roi_revision_before = task_roi_revision_;
     (void)planning_map();
     (void)task_roi();
     if (result->map_epoch != maps_.map_epoch ||
         result->navigation_domain_revision != navigation_domain_revision_ ||
         result->task_roi_revision != task_roi_revision_) {
       ++rejected_plan_results_;
+      auto stale = object();
+      stale["result_map_epoch"] = integer(result->map_epoch);
+      stale["current_map_epoch"] = integer(maps_.map_epoch);
+      stale["result_domain_revision"] =
+          integer(result->navigation_domain_revision);
+      stale["domain_revision_before"] = integer(domain_revision_before);
+      stale["current_domain_revision"] = integer(navigation_domain_revision_);
+      stale["result_roi_revision"] = integer(result->task_roi_revision);
+      stale["roi_revision_before"] = integer(roi_revision_before);
+      stale["current_roi_revision"] = integer(task_roi_revision_);
+      event("return_plan_stale", stale);
       return_plan_stamp_ = 0;
       return;
     }
     return_revision_ = maps_.observation_revision;
+    // stage4-r64: prefer the executed outbound route reversed to home. The
+    // planner's path is only a fallback when the corridor is unusable.
+    const size_t planner_path_points = result->path.size();
+    auto corridor_path = corridor_return_path();
+    const size_t corridor_path_points = corridor_path.size();
+    if (!corridor_path.empty())
+      result->path = std::move(corridor_path);
+    auto choice = object();
+    choice["planner_path_points"] = integer(int64_t(planner_path_points));
+    choice["corridor_path_points"] = integer(int64_t(corridor_path_points));
+    choice["final_path_points"] = integer(int64_t(result->path.size()));
+    event("return_route_choice", choice);
     Path check{*position_};
     if (!result->path.empty())
       check.insert(check.end(), result->path.begin() + 1, result->path.end());
     if (result->path.empty() ||
-        !path_is_known_free(planning_domain_map(), check, config())) {
+        (!path_is_known_free(planning_domain_map(), check, config()) &&
+         !corridor_path_authorized(check))) {
       if (begin_airborne_observation(*result))
         return;
       note_airborne_blockage();
@@ -2406,12 +3123,76 @@ void OffboardMissionNode::prepare_return() {
       return;
     }
     explore_wait_.clear();
+    auto ready = object();
+    ready["path_points"] = integer(int64_t(result->path.size()));
+    ready["waypoints"] = integer(int64_t(waypoints_.size()));
+    if (!waypoints_.empty())
+      ready["first_goal_enu_m"] = vector_json(waypoints_.front(), 6);
+    double path_length = 0.;
+    for (size_t i = 1; i < result->path.size(); ++i)
+      path_length += (result->path[i] - result->path[i - 1]).norm();
+    ready["path_length_m"] = number(path_length, 3);
+    event("return_route_ready", ready);
     return;
   }
   if (!waypoints_.empty() && maps_.observation_revision == return_revision_)
     return;
   if (age(return_plan_stamp_) < d("explore_min_replan_interval_s"))
     return;
+  // stage4-r88: prefer the executed outbound corridor. It is the route actually
+  // flown, the executor authorizes unknown cells inside its recorded nominal
+  // swept boxes (occupied still vetoes), and adopting it here avoids the strict
+  // return planner job (14 s on the 682k-voxel map), which blocked the mission
+  // thread long enough to starve navigation and fault RETURN.
+  {
+    std::string corridor_reason;
+    auto corridor = corridor_return_path(&corridor_reason);
+    // The corridor ends at the first executed leg's start, which can sit a few
+    // decimetres off the return target. Finish exactly at home_air so the
+    // verified stop lands inside the acceptance window (R91 stopped 0.43 m out
+    // and the acceptance saw only a 0.03 s stop). The final segment stays
+    // inside the confirmed takeoff column.
+    if (corridor.size() >= 2 && return_goal_ &&
+        (corridor.back() - *return_goal_).norm() > .1 &&
+        (corridor.back().head<2>() - return_goal_->head<2>()).norm() <=
+            d("takeoff_region_radius_m")) {
+      corridor.push_back(*return_goal_);
+    }
+    if (corridor.size() >= 2) {
+      // R92: re-issuing a corridor leg that already ends at the measured
+      // position keeps restarting the hover, so the verified 0.3 s stop at the
+      // return target never completes (0.232 s observed). Hold here instead and
+      // let the reached+stopped dwell branch above fire.
+      if ((corridor.back() - *position_).norm() <=
+          d("target_acceptance_m") * .5) {
+        if (!motion_brake_requested_)
+          stop_motion("return target reached");
+        return;
+      }
+      return_plan_stamp_ = ns();
+      if (set_local_route(corridor, config().max_local_path_m)) {
+        return_revision_ = maps_.observation_revision;
+        explore_wait_.clear();
+        auto ready = object();
+        ready["path_points"] = integer(int64_t(corridor.size()));
+        ready["waypoints"] = integer(int64_t(waypoints_.size()));
+        if (!waypoints_.empty())
+          ready["first_goal_enu_m"] = vector_json(waypoints_.front(), 6);
+        event("return_corridor_ready", ready);
+        return;
+      }
+      corridor_reason = "RETURN_CORRIDOR_LOCAL_ROUTE";
+    }
+    auto miss = object();
+    miss["reason"] = corridor_reason;
+    miss["corridor_points"] = integer(
+        return_corridor_ ? int64_t(return_corridor_->route.size()) : 0);
+    miss["corridor_boxes"] = integer(
+        return_corridor_ ? int64_t(return_corridor_->boxes.size()) : 0);
+    if (position_)
+      miss["position_enu_m"] = vector_json(*position_, 6);
+    event("return_corridor_unavailable", miss);
+  }
   return_plan_stamp_ = ns();
   submit_plan(Phase::Return);
   if (waypoints_.empty())
@@ -2845,50 +3626,80 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
       // duration. Using the current yaw avoids a long in-place rotation that
       // otherwise dominates a 0.5 m hop (the 37 s budget seen in SITL).
       double best_cost = std::numeric_limits<double>::infinity();
+      double best_score = -std::numeric_limits<double>::infinity();
       PlanResult::Approach best_approach;
+      int best_frontier_cells = 0;
       bool have_best = false;
-      int evaluated = 0;
-      for (const auto &candidate : candidates) {
-        if (evaluated++ >= 8)
-          break;
-        const Vec3 delta = candidate.goal - hold_position;
-        if (delta.head<2>().norm() < .2)
-          continue;
-        const double direction_yaw = std::atan2(delta.y(), delta.x());
-        if (std::abs(wrap_pi(direction_yaw - hold.sample.yaw_rad)) > .6)
-          continue;
-        const Path out_path{hold_position, candidate.goal};
-        auto outbound = build_motion_plan(domain, hold_state, out_path,
-                                          hold.sample.yaw_rad, limits);
-        if (!outbound.plan || outbound.plan->legs.empty())
-          continue;
-        MotionState return_state = hold_state;
-        return_state.position_enu = candidate.goal;
-        return_state.velocity_enu.setZero();
-        const Path return_path{candidate.goal, hold_position};
-        auto retreat = build_motion_plan(domain, return_state, return_path,
-                                         hold.sample.yaw_rad, limits);
-        if (!retreat.plan)
-          continue;
-        const auto outbox = union_safety_boxes(outbound.plan->safety_boxes);
-        const auto retbox = union_safety_boxes(retreat.plan->safety_boxes);
-        if (!outbox || !retbox)
-          continue;
-        const double cost =
-            outbound.plan->duration_s + retreat.plan->duration_s;
-        if (cost >= best_cost)
-          continue;
-        best_cost = cost;
-        have_best = true;
-        best_approach.goal = candidate.goal;
-        best_approach.yaw_rad = hold.sample.yaw_rad;
-        best_approach.duration_scale = 1.;
-        best_approach.outbound_footprint = outbox;
-        best_approach.return_footprint = retbox;
-        best_approach.first_leg_footprint = outbox;
-        best_approach.required_s =
-            cost + 2. * d("motion_reaction_time_s") + 5.;
-      }
+      double selected_min = 0.;
+      const auto evaluate = [&](double min_departure, bool &found) {
+        int evaluated = 0;
+        for (const auto &candidate : candidates) {
+          if (evaluated++ >= 8)
+            break;
+          const Vec3 delta = candidate.goal - hold_position;
+          if (delta.head<2>().norm() <
+              std::max({.2, min_departure,
+                        d("first_leg_min_horizontal_m")}))
+            continue;
+          // The fast path exists to reach a frontier, not merely to fly the
+          // cheapest short leg. r48 chose a lateral 0.49 m leg with no
+          // frontier evidence and then had nothing to explore.
+          if (candidate.frontier_cells <= 0)
+            continue;
+          const double direction_yaw = std::atan2(delta.y(), delta.x());
+          if (std::abs(wrap_pi(direction_yaw - hold.sample.yaw_rad)) > .6)
+            continue;
+          const Path out_path{hold_position, candidate.goal};
+          auto outbound = build_motion_plan(domain, hold_state, out_path,
+                                            hold.sample.yaw_rad, limits);
+          if (!outbound.plan || outbound.plan->legs.empty())
+            continue;
+          MotionState return_state = hold_state;
+          return_state.position_enu = candidate.goal;
+          return_state.velocity_enu.setZero();
+          const Path return_path{candidate.goal, hold_position};
+          auto retreat = build_motion_plan(domain, return_state, return_path,
+                                           hold.sample.yaw_rad, limits);
+          if (!retreat.plan)
+            continue;
+          const auto outbox = union_safety_boxes(outbound.plan->safety_boxes);
+          const auto retbox = union_safety_boxes(retreat.plan->safety_boxes);
+          if (!outbox || !retbox)
+            continue;
+          const double cost =
+              outbound.plan->duration_s + retreat.plan->duration_s;
+          // Prefer the strongest frontier candidate; use duration only to break
+          // ties. This keeps the early fast-path leg pointed at unknown space
+          // instead of a cheap lateral hop (r48).
+          if (candidate.score < best_score ||
+              (candidate.score == best_score && cost >= best_cost))
+            continue;
+          best_score = candidate.score;
+          best_cost = cost;
+          best_frontier_cells = candidate.frontier_cells;
+          have_best = true;
+          selected_min = min_departure;
+          best_approach.goal = candidate.goal;
+          best_approach.yaw_rad = hold.sample.yaw_rad;
+          best_approach.duration_scale = 1.;
+          best_approach.outbound_footprint = outbox;
+          best_approach.return_footprint = retbox;
+          best_approach.first_leg_footprint = outbox;
+          best_approach.required_s =
+              cost + 2. * d("motion_reaction_time_s") + 5.;
+        }
+        found = have_best;
+      };
+      // Prefer a leg at or above the configured minimum; if the station does
+      // not admit one, fall back to the longest available short leg rather
+      // than waiting out the scan deadline with no plan at all (r47).
+      const double preferred = explore_reprobe_attempts_ > 0
+          ? std::min(.4, d("first_leg_min_departure_m"))
+          : d("first_leg_min_departure_m");
+      bool found = false;
+      evaluate(preferred, found);
+      if (!found && preferred > .4)
+        evaluate(.4, found);
       if (have_best) {
         initial_scan_handoff_ = InitialScanHandoff{
             best_approach, hold_position, hold.sample.yaw_rad, maps_.map_epoch,
@@ -2901,6 +3712,9 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
         fields["goal_enu_m"] = vector_json(best_approach.goal, 6);
         fields["required_s"] = number(best_approach.required_s, 6);
         fields["total_s"] = number(best_cost, 6);
+        fields["minimum_departure_m"] = number(selected_min, 3);
+        fields["frontier_cells"] = integer(best_frontier_cells);
+        fields["score"] = number(best_score, 6);
         fields["yaw_error_rad"] = number(std::abs(wrap_pi(
             std::atan2(best_approach.goal.y() - hold_position.y(),
                        best_approach.goal.x() - hold_position.x()) -
@@ -3045,6 +3859,20 @@ bool OffboardMissionNode::update_targeted_initial_scan(bool coverage_ok) {
     fields["navigation_age_s"] = number(
         admission_input_age_s(motion_state(), ns(), steady_ns()), 6);
     event("initial_scan_intent_checked", fields);
+    // stage4-r58: a failed first-leg probe at one heading gets a bounded retry
+    // at the next stopped scan heading. This is the same one-shot latch; it is
+    // reset only after a failure and at most four times.
+    if (coverage_ok && !initial_scan_handoff_ &&
+        initial_scan_probe_retries_ < 4) {
+      ++initial_scan_probe_retries_;
+      initial_scan_probe_used_ = false;
+      explore_plan_stamp_ = 0;
+      auto retry = object();
+      retry["attempt"] = integer(int64_t(initial_scan_probe_retries_));
+      retry["reason"] = fields["reason"];
+      retry["yaw_rad"] = number(yaw_, 6);
+      event("initial_scan_probe_retry", retry);
+    }
     if (coverage_ok && begin_initial_scan_descent())
       return true;
     if (context && begin_scan_action(*result))
@@ -3120,6 +3948,19 @@ void OffboardMissionNode::reject_initial_scan_handoff(const std::string &reason)
   explore_goal_.reset();
   scan_wait_ = reason;
   explore_plan_stamp_ = ns();
+  // stage4-r83: a departure that the strict certificate refuses must not hold
+  // this heading until the deadline (R83: one intent check in 170 s). Clear the
+  // one-shot check flag and re-check at another heading; the scan deadline and
+  // the rotation/hover cadence bound the retries, and each heading sees a newer
+  // map. This does not consume the planner-probe retry budget (R87 exhausted
+  // four handoff rejections in 30 s while the map was still growing).
+  if (reason.rfind("MOTION_PLAN_UNAVAILABLE:", 0) == 0) {
+    initial_scan_probe_used_ = false;
+    auto retry = object();
+    retry["reason"] = reason;
+    retry["yaw_rad"] = number(yaw_, 6);
+    event("initial_scan_handoff_retry", retry);
+  }
   stop_motion(reason);
 }
 
@@ -3429,6 +4270,8 @@ bool OffboardMissionNode::begin_scan_action(PlanResult &result) {
   const auto action_key = powerplant::key(action.cell, maps_.map.resolution);
   if (use_ray_priority)
     ++scan_ray_attempts_[action_key];
+  if (probe_scan_attempts_.size() < 1024)
+    ++probe_scan_attempts_[action_key];
   auto fields = object();
   fields["cell_enu_m"] = vector_json(action.cell, 6);
   fields["cell_key"] = key_json(action_key);
@@ -4078,6 +4921,9 @@ bool OffboardMissionNode::update_airborne_observation(const MotionUpdate &report
   if (!observation.aborting && !freed && !occupied &&
       age(observation.aligned_ns) < d("initial_scan_heading_timeout_s") + d("explore_viewpoint_dwell_s"))
     return true;
+  if (probe_scan_attempts_.size() < 1024)
+    for (const auto &cell : observation.plan.missing)
+      ++probe_scan_attempts_[cell];
   if (!initial)
     admission_stay_.record_result(freed > 0 && occupied == 0);
   auto fields = object();
@@ -4125,6 +4971,43 @@ bool OffboardMissionNode::finish_airborne_leg(const MotionUpdate &report, const 
     return false;
 
   const bool moved = (report.admission_goal_enu - report.admission_start_enu).norm() > 1e-6;
+  if (moved && phase_ == Phase::Explore &&
+      *report.admission_generation != stopped_admission_generation_) {
+    // Record the executed outbound leg and its nominal swept box. RETURN can
+    // then reuse this corridor (unknown cells inside a box are admissible;
+    // occupied cells remain vetoed).
+    Path leg{report.admission_start_enu};
+    for (size_t j = std::min<size_t>(waypoint_, waypoints_.size());
+         j < waypoints_.size(); ++j)
+      leg.push_back(waypoints_[j]);
+    if (leg.size() < 2 ||
+        (leg.back() - report.admission_goal_enu).norm() > 1e-6)
+      leg.push_back(report.admission_goal_enu);
+    Vec3 lo = leg.front(), hi = leg.front();
+    for (const auto &p : leg) {
+      lo = lo.cwiseMin(p);
+      hi = hi.cwiseMax(p);
+    }
+    auto box_limits = motion_limits();
+    box_limits.nominal_swept_envelope = true;
+    box_limits.nominal_sweep_margin_m = d("motion_nominal_sweep_margin_m");
+    box_limits.short_leg_limit_enabled = false;
+    const auto box =
+        motion_nominal_body_box(lo, hi, motion_state(), box_limits);
+    if (!return_corridor_)
+      return_corridor_ = std::make_shared<ReturnCorridor>();
+    return_corridor_->boxes.push_back(box);
+    if (return_corridor_->route.empty())
+      return_corridor_->route = leg;
+    else if ((return_corridor_->route.back() - leg.front()).norm() <= 1e-6)
+      return_corridor_->route.insert(return_corridor_->route.end(),
+                                     leg.begin() + 1, leg.end());
+    else
+      return_corridor_->route.insert(return_corridor_->route.end(),
+                                     leg.begin(), leg.end());
+    return_corridor_->map_epoch = maps_.map_epoch;
+    return_corridor_->map_revision = maps_.observation_revision;
+  }
   if (moved && *report.admission_generation != stopped_admission_generation_) {
     stopped_admission_generation_ = *report.admission_generation;
     auto fields = object();
@@ -4161,6 +5044,11 @@ void OffboardMissionNode::note_admission_leg_stopped() {
   // A moved leg stopped at its goal: a new station, so the old window closes
   // and the next blockage opens a fresh one (GLOSSARY: admission window).
   admission_stay_.started_ns = 0;
+  explore_station_restarts_ = 0;
+  explore_force_probe_ = false;
+  explore_widened_search_ = false;
+  if (probe_scan_attempts_.size() > 1024)
+    probe_scan_attempts_.clear();
   if (phase_ == Phase::Explore) {
     // EXPLORE unknown-cell observations are a target-level budget: another
     // leg to the same selected goal keeps it, a new goal resets it.
@@ -4210,6 +5098,31 @@ bool OffboardMissionNode::update_admission_deadline(const MotionUpdate &report) 
   if (report.valid && (report.mode == MotionMode::Tracking || report.mode == MotionMode::Braking)) {
     stop_motion("motion admission station deadline; finish the certified stop");
     return true;
+  }
+  // A station deadline is a planning/observation stall, not automatically a
+  // reason to abandon exploration. Try a bounded probe/replan at the same
+  // station before the existing return fallback.
+  if (phase_ == Phase::Explore && explore_station_restarts_ < 2 &&
+      remaining_flight() > config().reserve_s + 30.) {
+    ++explore_station_restarts_;
+    admission_stay_.started_ns = 0;
+    admission_stay_.attempts = 0;
+    admission_stay_.consecutive_without_progress = 0;
+    admission_deadline_handled_ = true;
+    waypoints_.clear();
+    rolling_explore_route_.reset();
+    committed_leg_.reset();
+    explore_goal_.reset();
+    admission_budget_goal_.reset();
+    explore_plan_stamp_ = 0;
+    explore_force_probe_ = true;
+    explore_wait_ = "station deadline; probe/replan at station";
+    auto restart = object();
+    restart["reason"] = "motion admission station deadline";
+    restart["restart"] = integer(int64_t(explore_station_restarts_));
+    restart["remaining_s"] = number(remaining_flight(), 3);
+    event("explore_station_restart", restart);
+    return false;
   }
   // Only now does this window have an outcome. Latching before the deferrals
   // or the stop request consumed the window on a stop-only tick and the

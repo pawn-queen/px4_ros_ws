@@ -50,7 +50,9 @@ void validate_limits(const MotionLimits &l) {
       throw std::invalid_argument("motion limits must be finite and positive");
   for (double value : {l.tracking_position_tolerance_m,
                        l.tracking_velocity_tolerance_mps, l.sigma_multiplier,
-                       l.map_margin_m, l.body_radius_m, l.minimum_leg_duration_s})
+                       l.map_margin_m, l.body_radius_m, l.minimum_leg_duration_s,
+                       l.tracking_certificate_margin_m,
+                       l.admission_navigation_age_s})
     if (!std::isfinite(value) || value < 0)
       throw std::invalid_argument("motion margins must be finite and nonnegative");
   if (!std::isfinite(l.body_z_min_m) || !std::isfinite(l.body_z_max_m) ||
@@ -71,23 +73,29 @@ void validate_limits(const MotionLimits &l) {
     throw std::invalid_argument("invalid motion tracking recovery policy");
 }
 
-bool finite_state(const MotionState &s) {
-  return s.healthy && s.position_enu.allFinite() && s.velocity_enu.allFinite() &&
+bool finite_measurements(const MotionState &s) {
+  return s.position_enu.allFinite() && s.velocity_enu.allFinite() &&
          std::isfinite(s.yaw_rad) && std::isfinite(s.yaw_rate_radps) &&
          std::isfinite(s.position_sigma_m) && s.position_sigma_m >= 0 &&
          std::isfinite(s.velocity_sigma_mps) && s.velocity_sigma_mps >= 0;
 }
 
+bool finite_state(const MotionState &s) {
+  return s.healthy && finite_measurements(s);
+}
+
 bool position_within_axis_bounds(const MotionState &state, const Vec3 &reference,
                                  const MotionLimits &limits) {
-  const Vec3 bound = Vec3::Constant(limits.tracking_position_tolerance_m) +
+  const Vec3 bound = Vec3::Constant(limits.tracking_position_tolerance_m +
+                                    limits.tracking_certificate_margin_m) +
                      limits.sigma_multiplier * motion_position_axis_sigma_m(state);
   return ((state.position_enu - reference).cwiseAbs().array() <= bound.array()).all();
 }
 
 bool velocity_within_axis_bounds(const MotionState &state, const Vec3 &reference,
                                  const MotionLimits &limits) {
-  const Vec3 bound = Vec3::Constant(limits.tracking_velocity_tolerance_mps) +
+  const Vec3 bound = Vec3::Constant(limits.tracking_velocity_tolerance_mps +
+                                    limits.tracking_certificate_margin_m) +
                      limits.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
   return ((state.velocity_enu - reference).cwiseAbs().array() <= bound.array()).all();
 }
@@ -286,8 +294,12 @@ bool robust_airborne_admission(const MotionSafetyDomain &domain,
 double airborne_admission_sample_age(const MotionLimits &limits) {
   // Limit nominal progression to navigation no older than the calibrated
   // reaction allowance. The hard freshness limit and measured stop box also
-  // cover BRAKING/HOLD and continue to use the original input age.
-  return std::min(limits.max_state_age_s, limits.reaction_time_s);
+  // cover BRAKING/HOLD and continue to use the original input age. A positive
+  // admission_navigation_age_s widens only this window (stage4-r79 decoupling),
+  // not the reaction/braking envelope.
+  const double window = limits.admission_navigation_age_s > 0.
+      ? limits.admission_navigation_age_s : limits.reaction_time_s;
+  return std::min(limits.max_state_age_s, window);
 }
 
 bool airborne_admission_age_requires_stop(double measured_age, const MotionLimits &limits) {
@@ -407,6 +419,16 @@ bool authorize_box(const MotionSafetyDomain &domain, const MotionSafetyBox &box,
         const bool supported = entire_supported || (contact_kind(domain.certificate_kind) &&
                                ground_contains(domain, minimum, maximum));
         if (!observed && !surveyed && !declared && !supported) {
+          // stage4-r58 planning-only first-leg return relaxation: unknown is
+          // admissible for this proof, but a known occupied cell still vetoes
+          // (checked above) and the runtime/executor never carries the flag.
+          if (domain.allow_unknown_motion_envelope)
+            continue;
+          // stage4-r64: RETURN may reuse the executed EXPLORE corridor. Only
+          // a voxel fully inside a recorded nominal swept box is exempt from
+          // the unknown veto; occupied cells were checked above.
+          if (domain.corridor && domain.corridor->contains(cell_min, cell_max))
+            continue;
           if (missing && domain.map && domain.map_fresh) {
             missing->record(k);
             contains_unknown = true;
@@ -901,14 +923,17 @@ double motion_tracking_risk_ratio(const MotionState &state,
   const auto ratio = [](double error, double bound) {
     return bound > 0 ? error / bound : (error > 0 ? inf : 0.);
   };
+  const double certificate_margin = limits.tracking_certificate_margin_m;
   double risk = ratio(position_error.norm() + limits.reaction_time_s * velocity_error.norm(),
-      limits.tracking_position_tolerance_m + limits.sigma_multiplier * state.position_sigma_m);
+      limits.tracking_position_tolerance_m + certificate_margin +
+      limits.sigma_multiplier * state.position_sigma_m);
   risk = std::max(risk, ratio(velocity_error.norm(),
-      limits.tracking_velocity_tolerance_mps + limits.sigma_multiplier * state.velocity_sigma_mps));
-  const Vec3 position_bound = Vec3::Constant(limits.tracking_position_tolerance_m) +
-      limits.sigma_multiplier * motion_position_axis_sigma_m(state);
-  const Vec3 velocity_bound = Vec3::Constant(limits.tracking_velocity_tolerance_mps) +
-      limits.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
+      limits.tracking_velocity_tolerance_mps + certificate_margin +
+      limits.sigma_multiplier * state.velocity_sigma_mps));
+  const Vec3 position_bound = Vec3::Constant(limits.tracking_position_tolerance_m +
+      certificate_margin) + limits.sigma_multiplier * motion_position_axis_sigma_m(state);
+  const Vec3 velocity_bound = Vec3::Constant(limits.tracking_velocity_tolerance_mps +
+      certificate_margin) + limits.sigma_multiplier * motion_velocity_axis_sigma_mps(state);
   for (int axis = 0; axis < 3; ++axis) {
     risk = std::max(risk, ratio(position_error[axis] +
         limits.reaction_time_s * velocity_error[axis], position_bound[axis]));
@@ -1403,7 +1428,8 @@ MotionPlanResult build_motion_plan(const MotionSafetyDomain &domain,
 
 MotionPlanResult build_rolling_motion_plan(const MotionSafetyDomain &domain,
     const MotionState &state, const MotionRollingAnchor &anchor, const Vec3 &goal,
-    double goal_yaw, const MotionLimits &limits, const Cancel &cancel) {
+    double goal_yaw, const MotionLimits &limits, const Cancel &cancel,
+    const PredictionSnapshot *prediction, const PredictionConfig *prediction_config) {
   MotionPlanResult out;
   try {
     validate_limits(limits);
@@ -1423,6 +1449,8 @@ MotionPlanResult build_rolling_motion_plan(const MotionSafetyDomain &domain,
       out.reason = "MOTION_ROLLING_INVALID_START";
       return out;
     }
+    const bool prediction_available = prediction && prediction_config &&
+        prediction->model == prediction_config->model;
     const double nominal = leg_time(delta, wrap_pi(goal_yaw - start.yaw_rad), limits);
     const double minimum_duration = std::max(.02, limits.minimum_leg_duration_s);
     out.reason = "MOTION_ROLLING_DYNAMICS_LIMIT";
@@ -1439,60 +1467,93 @@ MotionPlanResult build_rolling_motion_plan(const MotionSafetyDomain &domain,
     const std::vector<double> scales = prefer_gentle
         ? std::vector<double>{1.35, 1.15, 1., .85, .70}
         : std::vector<double>{.70, .85, 1., 1.15, 1.35};
-    for (double scale : scales) {
-      check_cancel(cancel);
-      const double duration = std::max(minimum_duration, nominal * scale);
-      const auto leg = moving_start_leg(start, goal, goal_yaw, duration);
-      if (!rolling_dynamics_fit(leg, limits))
-        continue;
-      MotionPlan plan;
-      plan.policy_id = limits.policy_id;
-      plan.policy_revision = limits.policy_revision;
-      plan.reference_duration_scale = limits.reference_duration_scale;
-      plan.robust_airborne_admission = true;
-      plan.epoch = domain.epoch;
-      plan.state_epoch = state.epoch;
-      plan.revision = domain.revision;
-      plan.certificate_kind = domain.certificate_kind;
-      plan.authorization_revision = domain.authorization_revision;
-      plan.authorization_session = domain.ground_support ? domain.ground_support->session : 0;
-      plan.survey_revision = domain.ground_support ? domain.ground_support->survey_revision : 0;
-      plan.legs.push_back(leg);
-      plan.route = {start.position_enu, goal};
-      plan.goal_yaw_rad = wrap_pi(goal_yaw);
-      plan.duration_s = duration;
-      const double age = airborne_admission_sample_age(limits);
-      const double allowance = .5 * std::min(limits.reaction_time_s, limits.max_control_gap_s);
-      std::string error;
-      for (size_t i = 0; i <= motion_intervals_per_leg; ++i) {
+    // The strict proof is attempted first. When only unknown cells veto it and
+    // the caller supplied prediction evidence, retry the same moving-start leg
+    // through the audited probe authorizer (observed occupied still vetoes).
+    const auto attempt = [&](bool probe) {
+      std::string last_reason = "MOTION_ROLLING_DYNAMICS_LIMIT";
+      for (double scale : scales) {
         check_cancel(cancel);
-        const double first = duration * double(i) / motion_intervals_per_leg;
-        const double last = duration * double(std::min(i + 1, motion_intervals_per_leg)) /
-                            motion_intervals_per_leg;
-        MotionReferenceBounds bounds(sample_leg(leg, last));
-        bounds.include(leg, std::max(0., first - age), last);
-        if (first < age) {
-          bounds.position_min = bounds.position_min.cwiseMin(anchor.prior_position_min);
-          bounds.position_max = bounds.position_max.cwiseMax(anchor.prior_position_max);
-          bounds.velocity_min = bounds.velocity_min.cwiseMin(anchor.prior_velocity_min);
-          bounds.velocity_max = bounds.velocity_max.cwiseMax(anchor.prior_velocity_max);
+        const double duration = std::max(minimum_duration, nominal * scale);
+        const auto leg = moving_start_leg(start, goal, goal_yaw, duration);
+        if (!rolling_dynamics_fit(leg, limits))
+          continue;
+        MotionPlan plan;
+        plan.policy_id = limits.policy_id;
+        plan.policy_revision = limits.policy_revision;
+        plan.reference_duration_scale = limits.reference_duration_scale;
+        plan.robust_airborne_admission = true;
+        plan.prediction_probe = probe;
+        plan.epoch = domain.epoch;
+        plan.state_epoch = state.epoch;
+        plan.revision = domain.revision;
+        plan.certificate_kind = domain.certificate_kind;
+        plan.authorization_revision = domain.authorization_revision;
+        plan.authorization_session = domain.ground_support ? domain.ground_support->session : 0;
+        plan.survey_revision = domain.ground_support ? domain.ground_support->survey_revision : 0;
+        plan.legs.push_back(leg);
+        plan.route = {start.position_enu, goal};
+        plan.goal_yaw_rad = wrap_pi(goal_yaw);
+        plan.duration_s = duration;
+        const double age = airborne_admission_sample_age(limits);
+        const double allowance = .5 * std::min(limits.reaction_time_s, limits.max_control_gap_s);
+        const bool ray_kernel = prediction_available &&
+            prediction->model == PredictionModel::RayKernel;
+        const double evidence_horizon_s = ray_kernel
+            ? duration + limits.reaction_time_s +
+                  std::max(limits.max_horizontal_velocity_mps /
+                               limits.brake_horizontal_mps2,
+                           limits.max_vertical_velocity_mps /
+                               limits.brake_vertical_mps2)
+            : 0.;
+        std::string error;
+        for (size_t i = 0; i <= motion_intervals_per_leg; ++i) {
+          check_cancel(cancel);
+          const double first = duration * double(i) / motion_intervals_per_leg;
+          const double last = duration * double(std::min(i + 1, motion_intervals_per_leg)) /
+                              motion_intervals_per_leg;
+          MotionReferenceBounds bounds(sample_leg(leg, last));
+          bounds.include(leg, std::max(0., first - age), last);
+          if (first < age) {
+            bounds.position_min = bounds.position_min.cwiseMin(anchor.prior_position_min);
+            bounds.position_max = bounds.position_max.cwiseMax(anchor.prior_position_max);
+            bounds.velocity_min = bounds.velocity_min.cwiseMin(anchor.prior_velocity_min);
+            bounds.velocity_max = bounds.velocity_max.cwiseMax(anchor.prior_velocity_max);
+          }
+          add_tracking_bounds(bounds, state, limits);
+          const auto box = reserve_box(bounds.position_min, bounds.position_max,
+                                       bounds.velocity_min, bounds.velocity_max,
+                                       state, limits, age + allowance);
+          if (probe) {
+            const auto proof = authorize_probe_box(
+                domain, *prediction, box, *prediction_config,
+                limits.max_check_voxels, false, evidence_horizon_s);
+            if (!proof.authorized) {
+              error = proof.reason;
+              break;
+            }
+          } else {
+            size_t budget = limits.max_check_voxels;
+            if (!authorize_box(domain, box, budget, error))
+              break;
+          }
+          plan.safety_boxes.push_back(box);
         }
-        add_tracking_bounds(bounds, state, limits);
-        const auto box = reserve_box(bounds.position_min, bounds.position_max,
-                                     bounds.velocity_min, bounds.velocity_max,
-                                     state, limits, age + allowance);
-        size_t budget = limits.max_check_voxels;
-        if (!authorize_box(domain, box, budget, error))
-          break;
-        plan.safety_boxes.push_back(box);
+        if (plan.safety_boxes.size() == motion_intervals_per_leg + 1) {
+          out.plan = std::move(plan);
+          out.reason.clear();
+          return true;
+        }
+        last_reason = error;
       }
-      if (plan.safety_boxes.size() == motion_intervals_per_leg + 1) {
-        out.plan = std::move(plan);
-        out.reason.clear();
-        return out;
-      }
-      out.reason = error;
-    }
+      out.reason = last_reason;
+      return false;
+    };
+    if (attempt(false))
+      return out;
+    if (prediction_available &&
+        out.reason.find("UNKNOWN_MOTION_ENVELOPE") != std::string::npos)
+      attempt(true);
   } catch (const PlanningCancelled &) {
     out.reason = "MOTION_CANCELLED";
   } catch (const std::exception &error) {
@@ -1599,11 +1660,14 @@ void MotionExecutor::reset(const MotionState &state, const MotionLimits &limits)
   brake_duration_s_ = 0;
   tracking_risk_ratio_ = 0;
   tracking_soft_stop_serial_ = 0;
+  navigation_stale_since_steady_ns_ = 0;
   seam_ = {};
   reference_history_.clear();
   prediction_.reset();
   prediction_config_.reset();
   probe_active_ = false;
+  strict_backup_plan_.reset();
+  probe_evidence_expires_ns_ = 0;
   hold_started_ros_ns_ = 0;
   stopping_envelope_.reset();
   stop_margin_lower_bound_m_.reset();
@@ -1718,7 +1782,8 @@ bool MotionExecutor::accept_prepared(
     const MotionState &state, const MotionSafetyDomain &domain,
     const MotionLimits &limits, int64_t ros_now, int64_t steady_now,
     std::string *reason, bool revalidate_geometry,
-    const PredictionSnapshot *prediction, const PredictionConfig *prediction_config) {
+    const PredictionSnapshot *prediction, const PredictionConfig *prediction_config,
+    const MotionPlan *strict_backup) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto reject = [&](const std::string &error) {
     if (reason)
@@ -1743,10 +1808,34 @@ bool MotionExecutor::accept_prepared(
       if (!prediction || !prediction_config ||
           prediction->model != prediction_config->model)
         return reject("MOTION_PROBE_EVIDENCE_UNAVAILABLE");
-      // The current probe plan only carries a nominal leg and its envelope.
-      // Ray-kernel execution requires a separately certified backup.
-      if (prediction->model == PredictionModel::RayKernel)
-        return reject("MOTION_RAY_PROBE_BACKUP_UNAVAILABLE");
+      // Ray-kernel execution requires an independently strict core-stop
+      // backup and frozen evidence whose expiry covers the remaining leg.
+      if (prediction->model == PredictionModel::RayKernel) {
+        if (!strict_backup || strict_backup->prediction_probe ||
+            strict_backup->legs.empty() || strict_backup->route.empty())
+          return reject("MOTION_RAY_PROBE_BACKUP_UNAVAILABLE");
+        if ((strict_backup->route.front() - plan.route.back()).norm() > 1e-6)
+          return reject("MOTION_RAY_PROBE_BACKUP_START_MISMATCH");
+        if (strict_backup->epoch != domain.epoch ||
+            !plan_authorization_matches(domain, *strict_backup))
+          return reject("MOTION_RAY_PROBE_BACKUP_EPOCH_CHANGED");
+        for (const auto &box : strict_backup->safety_boxes) {
+          size_t backup_budget = limits.max_check_voxels;
+          std::string backup_error;
+          if (!authorize_box(domain, box, backup_budget, backup_error))
+            return reject("MOTION_RAY_PROBE_BACKUP_UNAVAILABLE: " +
+                          backup_error);
+        }
+        std::string evidence_error;
+        const double horizon = plan.duration_s + limits.reaction_time_s +
+            std::max(limits.max_horizontal_velocity_mps /
+                         limits.brake_horizontal_mps2,
+                     limits.max_vertical_velocity_mps /
+                         limits.brake_vertical_mps2);
+        if (!probe_plan_evidence_valid(plan, *prediction, *prediction_config,
+                                       ros_now, horizon, &evidence_error))
+          return reject(evidence_error);
+      }
     }
     if (plan.revision != domain.revision) {
       if (!revalidate_geometry)
@@ -1758,10 +1847,17 @@ bool MotionExecutor::accept_prepared(
         if (plan.prediction_probe && prediction && prediction_config &&
             domain.map) {
           // Probe plans admitted unknown cells through predicted-free
-          // evidence; re-check them with the same probe authorizer.
-          const auto probe = authorize_probe_box(domain, *prediction, future,
-                                                 *prediction_config,
-                                                 limits.max_check_voxels);
+          // evidence; re-check them with the same probe authorizer and the
+          // frozen tolerated set/expiry horizon.
+          const double horizon = plan.duration_s + limits.reaction_time_s +
+              std::max(limits.max_horizontal_velocity_mps /
+                           limits.brake_horizontal_mps2,
+                       limits.max_vertical_velocity_mps /
+                           limits.brake_vertical_mps2);
+          const auto probe = authorize_probe_box(
+              domain, *prediction, future, *prediction_config,
+              limits.max_check_voxels, false, horizon,
+              &plan.tolerated_blind_keys);
           if (!probe.authorized)
             return reject(probe.reason.empty() ? "MOTION_PREPARED_GEOMETRY_CHANGED"
                                                : probe.reason);
@@ -1833,17 +1929,38 @@ bool MotionExecutor::accept_prepared(
                  (steady_now - state.receipt_steady_ns) * 1e-9));
     size_t budget = limits.max_check_voxels;
     std::string error;
-    if (!authorize_box(domain, box, budget, error))
+    if (plan.prediction_probe && prediction && prediction_config &&
+        domain.map) {
+      const double horizon = plan.duration_s + limits.reaction_time_s +
+          std::max(limits.max_horizontal_velocity_mps /
+                       limits.brake_horizontal_mps2,
+                   limits.max_vertical_velocity_mps /
+                       limits.brake_vertical_mps2);
+      const auto probe = authorize_probe_box(
+          domain, *prediction, box, *prediction_config,
+          limits.max_check_voxels, false, horizon,
+          &plan.tolerated_blind_keys);
+      if (!probe.authorized)
+        return reject(probe.reason.empty() ? "MOTION_PREPARED_GEOMETRY_CHANGED"
+                                           : probe.reason);
+    } else if (!authorize_box(domain, box, budget, error)) {
       return reject(error);
+    }
     if (reference_history_.empty())
       begin_reference_phase(MotionMode::Hold, state.sample_stamp_ns, sample_);
     probe_active_ = plan.prediction_probe;
     if (probe_active_) {
       prediction_ = std::make_unique<PredictionSnapshot>(*prediction);
       prediction_config_ = std::make_unique<PredictionConfig>(*prediction_config);
+      probe_evidence_expires_ns_ = plan.prediction_evidence_expires_ns;
+      strict_backup_plan_ = strict_backup
+          ? std::make_shared<const MotionPlan>(*strict_backup)
+          : std::shared_ptr<const MotionPlan>{};
     } else {
       prediction_.reset();
       prediction_config_.reset();
+      strict_backup_plan_.reset();
+      probe_evidence_expires_ns_ = 0;
     }
     plan_ = std::make_shared<const MotionPlan>(plan);
     limits_ = limits;
@@ -1923,7 +2040,9 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
     std::shared_ptr<const MotionPlan> successor, const MotionState &proof_state,
     const MotionState &state, const MotionSafetyDomain &proof_domain,
     const MotionSafetyDomain &domain, int64_t ros_now, int64_t steady_now,
-    std::string *reason) {
+    std::string *reason, const PredictionSnapshot *prediction,
+    const PredictionConfig *prediction_config, bool *probe_active,
+    std::shared_ptr<const MotionPlan> *accepted_plan) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto reject = [&](const std::string &error) {
     if (reason)
@@ -1941,8 +2060,11 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
       steady_now < last_steady_ns_ ||
       (steady_now - last_steady_ns_) * 1e-9 > limits_.max_control_gap_s)
     return reject("MOTION_ROLLING_JOIN_EXPIRED");
-  if (!successor || successor->prediction_probe ||
-      !successor->robust_airborne_admission || successor->legs.size() != 1 ||
+  const bool prediction_available = prediction && prediction_config &&
+      prediction->model == prediction_config->model;
+  if (successor && successor->prediction_probe && !prediction_available)
+    return reject("MOTION_PROBE_EVIDENCE_UNAVAILABLE");
+  if (!successor || !successor->robust_airborne_admission || successor->legs.size() != 1 ||
       !successor->legs.front().moving_start || successor->route.size() != 2 ||
       successor->safety_boxes.size() != motion_intervals_per_leg + 1 ||
       !std::isfinite(successor->duration_s) || successor->duration_s <= late ||
@@ -2014,6 +2136,7 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
   const double seam_tau = std::clamp(
       std::max(0.4, seam_position.norm() / 0.2), 0.4, 1.5);
   auto shifted = std::make_shared<MotionPlan>(*successor);
+  bool shifted_probe = successor->prediction_probe;
   for (auto &safety : shifted->safety_boxes) {
     const Vec3 extra = seam_position.cwiseAbs() +
         seam_velocity.cwiseAbs() *
@@ -2025,9 +2148,31 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
     safety.reference_maximum += extra;
     size_t shifted_budget = limits_.max_check_voxels;
     std::string shifted_error;
-    if (!authorize_box(domain, safety, shifted_budget, shifted_error))
+    bool shifted_ok = authorize_box(domain, safety, shifted_budget, shifted_error);
+    if (!shifted_ok && prediction_available &&
+        (shifted_probe ||
+         shifted_error.find("UNKNOWN_MOTION_ENVELOPE") != std::string::npos)) {
+      // The successor itself was certified strictly; only the measured seam
+      // offset pushes its stop envelope into unknown space. Continue with the
+      // same prediction evidence used for probe legs; observed occupied is
+      // still a veto. The whole plan becomes a probe plan so the executor
+      // revalidates its stopping envelope against the same evidence.
+      const auto proof = authorize_probe_box(
+          domain, *prediction, safety, *prediction_config,
+          limits_.max_check_voxels);
+      shifted_ok = proof.authorized;
+      if (!shifted_ok)
+        shifted_error = proof.reason;
+      else
+        shifted_probe = true;
+    }
+    if (!shifted_ok)
       return reject("MOTION_ROLLING_SEAM_UNCERTIFIED: " + shifted_error);
   }
+  shifted->prediction_probe = shifted_probe;
+  if (shifted_probe && prediction &&
+      prediction->model == PredictionModel::RayKernel)
+    return reject("MOTION_RAY_PROBE_BACKUP_UNAVAILABLE: rolling successor");
   successor = shifted;
 
   const auto current = sample_motion_plan(*successor, late);
@@ -2038,15 +2183,44 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
       current.velocity_enu.cwiseMax(state.velocity_enu), state, limits_, age + allowance);
   std::string error;
   size_t budget = limits_.max_check_voxels;
-  if (!authorize_box(domain, box, budget, error) ||
-      ((domain.map != proof_domain.map || domain.revision != proof_domain.revision) &&
-       !validate_plan_boxes(domain, *successor, limits_, error)))
+  bool current_ok = authorize_box(domain, box, budget, error);
+  if (!current_ok && shifted_probe && prediction_available) {
+    const auto proof = authorize_probe_box(domain, *prediction, box,
+                                           *prediction_config,
+                                           limits_.max_check_voxels);
+    current_ok = proof.authorized;
+    if (!current_ok)
+      error = proof.reason;
+  }
+  if (!current_ok)
     return reject(error);
+  if (domain.map != proof_domain.map || domain.revision != proof_domain.revision) {
+    if (successor->prediction_probe && prediction_available) {
+      for (const auto &future : successor->safety_boxes) {
+        const auto proof = authorize_probe_box(domain, *prediction, future,
+                                               *prediction_config,
+                                               limits_.max_check_voxels);
+        if (!proof.authorized)
+          return reject(proof.reason.empty() ? "MOTION_ROLLING_PROOF_CHANGED"
+                                             : proof.reason);
+      }
+    } else if (!validate_plan_boxes(domain, *successor, limits_, error)) {
+      return reject(error);
+    }
+  }
 
   // Time the new reference at the same point on the old curve even if the
   // 50 Hz tick was slightly late. Delayed navigation retains the old phase.
   begin_reference_phase(MotionMode::Tracking, anchor.splice_ros_ns, first, successor);
   plan_ = std::move(successor);
+  probe_active_ = plan_->prediction_probe;
+  if (probe_active_) {
+    prediction_ = std::make_unique<PredictionSnapshot>(*prediction);
+    prediction_config_ = std::make_unique<PredictionConfig>(*prediction_config);
+  } else {
+    prediction_.reset();
+    prediction_config_.reset();
+  }
   ++plan_serial_;
   start_ros_ns_ = anchor.splice_ros_ns;
   seam_.position = seam_position;
@@ -2062,6 +2236,10 @@ bool MotionExecutor::accept_rolling_plan(const MotionRollingAnchor &anchor,
   reason_.clear();
   if (reason)
     reason->clear();
+  if (probe_active)
+    *probe_active = probe_active_;
+  if (accepted_plan)
+    *accepted_plan = plan_;
   return true;
 }
 
@@ -2265,12 +2443,39 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   stop_margin_lower_bound_m_.reset();
   if (mode_ == MotionMode::Fault)
     return result(state);
-  if (!initialized_ || !finite_state(state)) {
+  if (!initialized_ || !finite_measurements(state)) {
     fail("MOTION_NAVIGATION_INVALID");
     return result(state);
   }
   const double ros_age = (ros_now - state.sample_stamp_ns) * 1e-9;
   const double receipt_age = (steady_now - state.receipt_steady_ns) * 1e-9;
+  // stage4-r59/r61: a transient unhealthy-but-finite navigation state while
+  // the executor is already holding/braking must not fault on the first
+  // sample. Keep the last certified HOLD for a bounded interval; Tracking,
+  // non-finite measurements and expired waits still fault. Timestamps stay
+  // current so the post-wait update does not see a false control deadline.
+  const auto wait_for_navigation = [&](const char *reason) {
+    const bool hold_only = mode_ == MotionMode::Hold ||
+                           mode_ == MotionMode::Braking;
+    if (!hold_only || limits_.navigation_stale_wait_s <= 0.)
+      return false;
+    if (!navigation_stale_since_steady_ns_)
+      navigation_stale_since_steady_ns_ = steady_now;
+    if ((steady_now - navigation_stale_since_steady_ns_) * 1e-9 >
+        limits_.navigation_stale_wait_s)
+      return false;
+    reason_ = reason;
+    last_ros_ns_ = ros_now;
+    last_steady_ns_ = steady_now;
+    clock_progress_steady_ns_ = steady_now;
+    return true;
+  };
+  if (!state.healthy) {
+    if (wait_for_navigation("MOTION_NAVIGATION_INVALID_WAIT"))
+      return result(state);
+    fail("MOTION_NAVIGATION_INVALID");
+    return result(state);
+  }
   if (state.epoch != epoch_ ||
       (domain_epoch_ && domain.epoch != domain_epoch_)) {
     fail("MOTION_COORDINATE_EPOCH_CHANGED");
@@ -2281,9 +2486,12 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   if (state.sample_stamp_ns <= 0 || state.receipt_steady_ns <= 0 ||
       ros_age < 0 || receipt_age < 0 || ros_age > limits_.max_state_age_s ||
       receipt_age > limits_.max_state_age_s) {
+    if (wait_for_navigation("MOTION_NAVIGATION_STALE_WAIT"))
+      return result(state);
     fail("MOTION_NAVIGATION_STALE");
     return result(state);
   }
+  navigation_stale_since_steady_ns_ = 0;
   if ((last_ros_ns_ && ros_now < last_ros_ns_) ||
       (last_steady_ns_ && steady_now < last_steady_ns_)) {
     fail("MOTION_CLOCK_REVERSED");
@@ -2424,9 +2632,15 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
                                     .norm();
   tracking_position_error_m_ = position_error;
   const double velocity_error = (state.velocity_enu - sampled_reference->velocity_enu).norm();
+  // The certificate-only margin widens the tracking rejection gate, not the
+  // envelope admission margin (stage4-r79 decoupling; stage4-r85 caught this
+  // scalar gate still using the bare tolerance and faulting on a 0.174 m
+  // short-step overshoot that the axis bounds already admitted).
   if (position_error > tracking_limits.tracking_position_tolerance_m +
+                           tracking_limits.tracking_certificate_margin_m +
                            tracking_limits.sigma_multiplier * state.position_sigma_m ||
       velocity_error > tracking_limits.tracking_velocity_tolerance_mps +
+                           tracking_limits.tracking_certificate_margin_m +
                            tracking_limits.sigma_multiplier * state.velocity_sigma_mps ||
       !position_within_axis_bounds(state, sampled_reference->position_enu, tracking_limits) ||
       !velocity_within_axis_bounds(state, sampled_reference->velocity_enu, tracking_limits)) {
@@ -2472,16 +2686,31 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
   bool stop_authorized = false;
   if (probe_active_ && prediction_ && prediction_config_ &&
       stopping_domain.map) {
-    const auto probe = authorize_probe_box(stopping_domain, *prediction_, box,
-                                           *prediction_config_,
-                                           limits_.max_check_voxels);
-    if (probe.authorized) {
-      stop_authorized = true;
-    } else if (probe.reason == "OCCUPIED_PROBE_ENVELOPE") {
-      fail("PREDICTION_CONTRADICTION: " + probe.reason);
-      return result(state);
-    } else {
-      error = probe.reason;
+    // Strict stop first: the core braking branch never relies on prediction.
+    stop_authorized = authorize_box(stopping_domain, box, budget, error);
+    if (!stop_authorized) {
+      if (probe_evidence_expires_ns_ > 0 && ros_now > probe_evidence_expires_ns_) {
+        error = "PREDICTION_EVIDENCE_EXPIRED";
+      } else {
+        const double remaining = std::max(0., plan_ ? plan_->duration_s : 0.);
+        const double horizon = remaining + limits_.reaction_time_s +
+            std::max(limits_.max_horizontal_velocity_mps /
+                         limits_.brake_horizontal_mps2,
+                     limits_.max_vertical_velocity_mps /
+                         limits_.brake_vertical_mps2);
+        const auto probe = authorize_probe_box(
+            stopping_domain, *prediction_, box, *prediction_config_,
+            limits_.max_check_voxels, false, horizon,
+            plan_ ? &plan_->tolerated_blind_keys : nullptr);
+        if (probe.authorized) {
+          stop_authorized = true;
+        } else if (probe.reason == "OCCUPIED_PROBE_ENVELOPE") {
+          fail("PREDICTION_CONTRADICTION: " + probe.reason);
+          return result(state);
+        } else {
+          error = probe.reason;
+        }
+      }
     }
   } else {
     stop_authorized = authorize_box(stopping_domain, box, budget, error);
@@ -2508,10 +2737,15 @@ MotionUpdate MotionExecutor::update(const MotionState &state,
     // it still lacks the full stopping certificate. Wait for evidence (the
     // mission re-plans from this hold) instead of latching a fault that ends
     // the whole exploration.
+    // Same certificate-only tolerance as the tracking gate above: a hold that
+    // is inside the relaxed tracking bound waits for evidence instead of
+    // latching a fault when the map near the frontier lacks a stop certificate
+    // (R86: 0.18 m hold error at a nominal leg end).
     const bool stationary_hold = mode_ == MotionMode::Hold &&
         state.velocity_enu.norm() <= limits_.tracking_velocity_tolerance_mps &&
         (state.position_enu - sample_.position_enu).norm() <=
             limits_.tracking_position_tolerance_m +
+                limits_.tracking_certificate_margin_m +
                 limits_.sigma_multiplier * state.position_sigma_m;
     if (mode_ == MotionMode::Hold && (!authorized_ || stationary_hold)) {
       reason_ = "MOTION_WAITING_FOR_SAFE_HOLD: " + error + detail;
@@ -2718,6 +2952,7 @@ MotionPlanResult build_probe_plan(
                      limits.max_vertical_velocity_mps / limits.brake_vertical_mps2)
       : 0.;
   Keys predicted_keys;
+  int64_t evidence_expires_ns = 0;
   for (size_t i = 0; i < count; ++i) {
     check_cancel(cancel);
     const auto box = leg_interval_box(domain, leg, {}, i, state, limits, true,
@@ -2734,14 +2969,434 @@ MotionPlanResult build_probe_plan(
       return out;
     }
     predicted_keys.merge(probe.predicted_keys);
+    if (probe.evidence_expires_at_ns > 0 &&
+        (evidence_expires_ns == 0 ||
+         probe.evidence_expires_at_ns < evidence_expires_ns))
+      evidence_expires_ns = probe.evidence_expires_at_ns;
     plan.safety_boxes.push_back(box);
   }
   plan.legs.push_back(leg);
   plan.duration_s = leg.duration_s;
+  plan.prediction_evidence_expires_ns = evidence_expires_ns;
+  plan.prediction_evidence_horizon_s = evidence_horizon_s;
+  plan.prediction_keys = predicted_keys;
+  out.prediction_evidence_expires_ns = evidence_expires_ns;
+  out.prediction_evidence_horizon_s = evidence_horizon_s;
   out.plan = std::move(plan);
   if (ray_kernel)
     out.prediction_evidence = std::make_shared<const PredictionSnapshot>(
         snapshot.materialize(predicted_keys, cancel));
+  return out;
+}
+
+namespace {
+
+MotionSafetyBox core_stop_box(const MotionSafetyDomain &domain,
+                              const QuinticMotionLeg &leg,
+                              const std::vector<QuinticMotionLeg> &prefix,
+                              size_t interval, const MotionState &state,
+                              const MotionLimits &limits,
+                              double input_age_s) {
+  const double age = interval_age(true, limits, input_age_s);
+  const auto bounds = interval_bounds(leg, prefix, interval, state, limits,
+                                      false, 0.);
+  const Vec3 margin =
+      Vec3::Constant(std::max(0., limits.nominal_sweep_margin_m));
+  return truncate_to_column(
+      domain, reserve_box_with_margins(
+                  bounds.position_min - margin, bounds.position_max + margin,
+                  bounds.velocity_min, bounds.velocity_max, state, limits, age,
+                  false, true));
+}
+
+bool key_intersects_box(const Key &key, const MotionSafetyBox &box,
+                        double resolution) {
+  const Vec3 lo =
+      Vec3(double(key[0]), double(key[1]), double(key[2])) * resolution;
+  const Vec3 hi = lo + Vec3::Constant(resolution);
+  return rounded_intersects_cell(
+      box, lo, hi, 1e-9 * std::max(1.0, resolution));
+}
+
+ProbeStepPlan build_probe_step_plan_internal(
+    const MotionSafetyDomain &domain, const MotionState &state,
+    const Path &step, double goal_yaw, const Path &retreat_route,
+    const MotionLimits &limits, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, const Keys &tolerated,
+    const Cancel &cancel, double input_age_s) {
+  ProbeStepPlan out;
+  if (step.size() < 2 || retreat_route.size() < 2 || !domain.map ||
+      !domain.map_fresh || !finite_state(state) ||
+      !robust_airborne_admission(domain, limits)) {
+    out.probe.reason = "PROBE_STEP_INVALID";
+    return out;
+  }
+  try {
+    const auto leg = make_leg(step.front(), step.back(), state.yaw_rad,
+                              goal_yaw, limits);
+    if (!std::isfinite(leg.duration_s) || leg.duration_s <= 0.) {
+      out.probe.reason = "PROBE_STEP_DYNAMICS";
+      return out;
+    }
+    MotionPlan plan;
+    plan.policy_id = limits.policy_id;
+    plan.policy_revision = limits.policy_revision;
+    plan.reference_duration_scale = limits.reference_duration_scale;
+    plan.robust_airborne_admission = true;
+    plan.prediction_probe = true;
+    plan.epoch = domain.epoch;
+    plan.state_epoch = state.epoch;
+    plan.revision = domain.revision;
+    plan.certificate_kind = domain.certificate_kind;
+    plan.authorization_revision = domain.authorization_revision;
+    plan.authorization_session =
+        domain.ground_support ? domain.ground_support->session : 0;
+    plan.survey_revision =
+        domain.ground_support ? domain.ground_support->survey_revision : 0;
+    plan.legs.push_back(leg);
+    plan.route = {step.front(), step.back()};
+    plan.goal_yaw_rad = wrap_pi(goal_yaw);
+    plan.duration_s = leg.duration_s;
+    const bool ray_kernel = snapshot.model == PredictionModel::RayKernel;
+    const double horizon = leg.duration_s + limits.reaction_time_s +
+        std::max(limits.max_horizontal_velocity_mps /
+                     limits.brake_horizontal_mps2,
+                 limits.max_vertical_velocity_mps /
+                     limits.brake_vertical_mps2);
+    Keys predicted;
+    int64_t expiry = 0;
+    const double resolution = domain.map->resolution > 0
+                                  ? domain.map->resolution
+                                  : snapshot.resolution;
+    for (size_t i = 0; i <= motion_intervals_per_leg; ++i) {
+      check_cancel(cancel);
+      const auto full = leg_interval_box(domain, leg, {}, i, state, limits,
+                                         true, input_age_s);
+      const auto core =
+          core_stop_box(domain, leg, {}, i, state, limits, input_age_s);
+      size_t core_budget = limits.max_check_voxels;
+      std::string core_error;
+      if (!authorize_box(domain, core, core_budget, core_error)) {
+        out.probe.reason = "PROBE_CORE_BLIND: " + core_error;
+        return out;
+      }
+      const auto proof = authorize_probe_box(
+          domain, snapshot, full, config, limits.max_check_voxels, true,
+          horizon, &tolerated);
+      if (!proof.authorized) {
+        out.probe.reason = proof.reason;
+        return out;
+      }
+      for (const auto &key : proof.predicted_keys) {
+        if (key_intersects_box(key, core, resolution)) {
+          out.probe.reason = "PROBE_CORE_BLIND: predicted cell";
+          return out;
+        }
+      }
+      for (const auto &key : tolerated) {
+        if (key_intersects_box(key, core, resolution)) {
+          out.probe.reason = "PROBE_CORE_BLIND: tolerated cell";
+          return out;
+        }
+      }
+      predicted.insert(proof.predicted_keys.begin(), proof.predicted_keys.end());
+      if (proof.evidence_expires_at_ns > 0 &&
+          (expiry == 0 || proof.evidence_expires_at_ns < expiry))
+        expiry = proof.evidence_expires_at_ns;
+      plan.safety_boxes.push_back(full);
+      plan.core_stop_boxes.push_back(core);
+    }
+    plan.prediction_evidence_expires_ns = expiry;
+    plan.prediction_evidence_horizon_s = horizon;
+    plan.prediction_keys = predicted;
+    plan.tolerated_blind_keys = tolerated;
+    out.probe.plan = std::move(plan);
+    out.predicted_keys = predicted;
+    out.tolerated_keys = tolerated;
+    out.evidence_expires_ns = expiry;
+    out.evidence_horizon_s = horizon;
+    out.map_epoch = domain.epoch;
+    out.map_revision = domain.revision;
+    if (ray_kernel) {
+      auto evidence = std::make_shared<const PredictionSnapshot>(
+          snapshot.materialize(predicted, cancel));
+      out.prediction = evidence;
+      out.probe.plan->prediction_evidence_expires_ns = expiry;
+      out.probe.prediction_evidence = evidence;
+    } else {
+      out.prediction = std::make_shared<const PredictionSnapshot>(snapshot);
+      out.probe.prediction_evidence = out.prediction;
+    }
+    out.config = config;
+    MotionState terminal = state;
+    terminal.position_enu = step.back();
+    terminal.velocity_enu.setZero();
+    terminal.yaw_rad = wrap_pi(goal_yaw);
+    terminal.yaw_rate_radps = 0.;
+    out.backup = build_core_stop_plan(domain, terminal, retreat_route,
+                                     goal_yaw, limits, cancel, 0.);
+    if (!out.backup.plan) {
+      out.probe.reason = "PROBE_STRICT_STOP_UNAVAILABLE: " +
+                         out.backup.reason;
+      out.probe.plan.reset();
+      return out;
+    }
+    if ((out.backup.plan->route.front() - step.back()).norm() > 1e-6) {
+      out.probe.reason = "PROBE_STRICT_STOP_START_MISMATCH";
+      out.probe.plan.reset();
+      return out;
+    }
+    out.backup_route = retreat_route;
+    out.backup_stop = out.backup.plan->route.back();
+    return out;
+  } catch (const std::exception &error) {
+    out.probe.reason = error.what();
+    out.probe.plan.reset();
+    return out;
+  }
+}
+
+} // namespace
+
+MotionPlanResult build_core_stop_plan(
+    const MotionSafetyDomain &domain, const MotionState &state, const Path &path,
+    double goal_yaw, const MotionLimits &limits, const Cancel &cancel,
+    double input_age_s) {
+  MotionPlanResult out;
+  try {
+    validate_limits(limits);
+    if (!robust_airborne_admission(domain, limits) || !domain.map_fresh ||
+        !domain.map || path.size() < 2 || !finite_state(state)) {
+      out.reason = "CORE_STOP_INVALID";
+      return out;
+    }
+    MotionPlan plan;
+    plan.policy_id = limits.policy_id;
+    plan.policy_revision = limits.policy_revision;
+    plan.reference_duration_scale = limits.reference_duration_scale;
+    plan.robust_airborne_admission = true;
+    plan.epoch = domain.epoch;
+    plan.state_epoch = state.epoch;
+    plan.revision = domain.revision;
+    plan.certificate_kind = domain.certificate_kind;
+    plan.authorization_revision = domain.authorization_revision;
+    plan.authorization_session =
+        domain.ground_support ? domain.ground_support->session : 0;
+    plan.survey_revision =
+        domain.ground_support ? domain.ground_support->survey_revision : 0;
+    plan.route = path;
+    plan.goal_yaw_rad = wrap_pi(goal_yaw);
+    double heading = state.yaw_rad;
+    for (size_t j = 1; j < path.size(); ++j) {
+      check_cancel(cancel);
+      const Vec3 delta = path[j] - path[j - 1];
+      if (!delta.allFinite() || delta.norm() <= 1e-9) {
+        out.reason = "CORE_STOP_INVALID_ROUTE";
+        return out;
+      }
+      const double segment_yaw = j + 1 == path.size()
+          ? wrap_pi(goal_yaw)
+          : (delta.head<2>().norm() > 1e-9
+                 ? std::atan2(delta.y(), delta.x())
+                 : heading);
+      const auto leg = make_leg(path[j - 1], path[j], heading, segment_yaw,
+                                limits);
+      if (!std::isfinite(leg.duration_s) || leg.duration_s <= 0.) {
+        out.reason = "CORE_STOP_DYNAMICS";
+        return out;
+      }
+      const std::vector<QuinticMotionLeg> prefix(plan.legs.begin(),
+                                                 plan.legs.end());
+      for (size_t i = 0; i <= motion_intervals_per_leg; ++i) {
+        const auto box = core_stop_box(domain, leg, prefix, i, state, limits,
+                                       input_age_s);
+        size_t budget = limits.max_check_voxels;
+        std::string error;
+        if (!authorize_box(domain, box, budget, error)) {
+          out.reason = error;
+          return out;
+        }
+        plan.safety_boxes.push_back(box);
+      }
+      plan.duration_s += leg.duration_s;
+      plan.legs.push_back(leg);
+      heading = segment_yaw;
+    }
+    out.plan = std::move(plan);
+  } catch (const PlanningCancelled &) {
+    out.reason = "MOTION_CANCELLED";
+  } catch (const std::exception &error) {
+    out.reason = error.what();
+  }
+  return out;
+}
+
+bool probe_plan_evidence_valid(const MotionPlan &plan,
+                               const PredictionSnapshot &snapshot,
+                               const PredictionConfig &config, int64_t now_ns,
+                               double required_horizon_s,
+                               std::string *reason) {
+  auto reject = [&](const std::string &why) {
+    if (reason)
+      *reason = why;
+    return false;
+  };
+  if (snapshot.model != config.model)
+    return reject("PROBE_MODEL_CHANGED");
+  if (snapshot.model == PredictionModel::RayKernel &&
+      snapshot.ray_epoch != plan.epoch)
+    return reject("PROBE_RAY_EPOCH_CHANGED");
+  if (!std::isfinite(required_horizon_s) || required_horizon_s < 0.)
+    return reject("PROBE_HORIZON_INVALID");
+  if (snapshot.model == PredictionModel::LegacyDistance)
+    return true;
+  if (plan.prediction_keys.empty())
+    return true;  // strict core + tolerated margin blind only
+  if (plan.prediction_evidence_expires_ns <= 0)
+    return reject("PROBE_EVIDENCE_EXPIRY_MISSING");
+  if (plan.prediction_evidence_expires_ns <
+      now_ns + int64_t(std::ceil(required_horizon_s * 1e9)))
+    return reject("PROBE_EVIDENCE_EXPIRED");
+  for (const auto &key : plan.prediction_keys) {
+    const auto *cell = snapshot.find_cell(key);
+    if (!cell)
+      return reject("PROBE_EVIDENCE_KEY_MISSING");
+    if (cell->valid_until_ns <
+        now_ns + int64_t(std::ceil(required_horizon_s * 1e9)))
+      return reject("PROBE_EVIDENCE_EXPIRED");
+    if (cell->obstacle_probability > config.cell_threshold)
+      return reject("PREDICTED_OBSTACLE_PROBE_ENVELOPE");
+  }
+  return true;
+}
+
+bool motion_plan_is_authorized_probe(
+    const MotionSafetyDomain &domain, const MotionPlan &plan, double elapsed_s,
+    int64_t now_ns, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, const MotionLimits &limits,
+    std::string *reason, const Cancel &cancel) {
+  if (!plan.prediction_probe || plan.safety_boxes.empty() ||
+      plan.core_stop_boxes.size() != plan.safety_boxes.size())
+    return false;
+  const double horizon = std::max(0., plan.duration_s - elapsed_s) +
+                         limits.reaction_time_s +
+                         std::max(limits.max_horizontal_velocity_mps /
+                                      limits.brake_horizontal_mps2,
+                                  limits.max_vertical_velocity_mps /
+                                      limits.brake_vertical_mps2);
+  for (size_t i = 0; i < plan.safety_boxes.size(); ++i) {
+    check_cancel(cancel);
+    const auto core = plan.core_stop_boxes[i];
+    size_t core_budget = limits.max_check_voxels;
+    std::string core_error;
+    if (!authorize_box(domain, core, core_budget, core_error)) {
+      if (reason)
+        *reason = core_error;
+      return false;
+    }
+    const auto proof = authorize_probe_box(
+        domain, snapshot, plan.safety_boxes[i], config,
+        limits.max_check_voxels, false, horizon,
+        &plan.tolerated_blind_keys);
+    if (!proof.authorized) {
+      if (reason)
+        *reason = proof.reason;
+      return false;
+    }
+  }
+  return probe_plan_evidence_valid(plan, snapshot, config, now_ns, horizon,
+                                   reason);
+}
+
+ProbeStepAssessment assess_probe_step(
+    const MotionSafetyDomain &domain, const MotionState &state,
+    const ProbeStepCandidate &candidate, const MotionLimits &probe_limits,
+    const Path &retreat_route, const PredictionSnapshot &snapshot,
+    const PredictionConfig &config, const KeyMap<unsigned> &scan_attempts,
+    const KeyMap<int> &failed_cell_counts, const Cancel &cancel,
+    double input_age_s) {
+  ProbeStepAssessment out;
+  const Path step{state.position_enu, candidate.plan.step_xyz};
+  auto strict = build_motion_plan(domain, state, step,
+                                  candidate.plan.goal_yaw_rad, probe_limits,
+                                  cancel, input_age_s);
+  if (strict.plan) {
+    out.outcome = ProbeStepOutcome::Strict;
+    out.strict = std::move(strict);
+    return out;
+  }
+  out.strict = strict;
+  if (strict.reason.find("OCCUPIED_") != std::string::npos) {
+    out.outcome = ProbeStepOutcome::Reject;
+    out.reason = strict.reason;
+    return out;
+  }
+  if (!strict.blockage) {
+    out.outcome = ProbeStepOutcome::Reject;
+    out.reason = strict.reason;
+    return out;
+  }
+  const double resolution = domain.map ? domain.map->resolution : .25;
+  Keys scan;
+  bool core_blocked = false;
+  for (const auto &key : strict.blockage->nominal_unknown_keys) {
+    const unsigned attempts = scan_attempts.count(key) ? scan_attempts.at(key) : 0;
+    if (attempts < 2) {
+      scan.insert(key);
+      core_blocked = true;
+    } else {
+      out.outcome = ProbeStepOutcome::Reject;
+      out.reason = "PROBE_BODY_BLIND_AFTER_SCAN";
+      return out;
+    }
+  }
+  for (const auto &key : strict.blockage->stop_unknown_keys) {
+    const unsigned attempts = scan_attempts.count(key) ? scan_attempts.at(key) : 0;
+    if (attempts < 2) {
+      scan.insert(key);
+      core_blocked = true;
+    } else {
+      out.outcome = ProbeStepOutcome::Reject;
+      out.reason = "PROBE_STOP_BLIND_AFTER_SCAN";
+      return out;
+    }
+  }
+  Keys tolerated;
+  for (const auto &key : strict.blockage->margin_unknown_keys) {
+    const unsigned attempts = scan_attempts.count(key) ? scan_attempts.at(key) : 0;
+    if (attempts < 1) {
+      scan.insert(key);
+    } else {
+      tolerated.insert(key);
+    }
+  }
+  out.observation_missing = scan;
+  if (!scan.empty()) {
+    out.outcome = ProbeStepOutcome::Observe;
+    out.reason = "PROBE_DIRECTED_SCAN_REQUIRED body=" +
+                 std::to_string(strict.blockage->nominal_unknown_keys.size()) +
+                 " stop=" +
+                 std::to_string(strict.blockage->stop_unknown_keys.size()) +
+                 " margin=" +
+                 std::to_string(strict.blockage->margin_unknown_keys.size()) +
+                 " scan=" + std::to_string(scan.size());
+    return out;
+  }
+  if (core_blocked) {
+    out.outcome = ProbeStepOutcome::Reject;
+    out.reason = "PROBE_CORE_BLIND";
+    return out;
+  }
+  out.probe = build_probe_step_plan_internal(
+      domain, state, step, candidate.plan.goal_yaw_rad, retreat_route,
+      probe_limits, snapshot, config, tolerated, cancel, input_age_s);
+  if (out.probe.probe.plan) {
+    out.outcome = ProbeStepOutcome::Probe;
+    return out;
+  }
+  out.outcome = ProbeStepOutcome::Reject;
+  out.reason = out.probe.probe.reason;
+  (void)resolution;
   return out;
 }
 

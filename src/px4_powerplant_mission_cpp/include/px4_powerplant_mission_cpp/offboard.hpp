@@ -81,6 +81,24 @@ struct PlanResult {
     std::optional<MotionSafetyBox> outbound_footprint;
     std::optional<MotionSafetyBox> first_leg_footprint;
   };
+  struct ProbeLeg {
+    ProbeStepPlan step;
+    Keys observation_missing;
+    ProbeBlindness blindness;
+    size_t candidates_evaluated = 0;
+    size_t candidates_rejected = 0;
+  };
+  std::optional<ProbeLeg> probe_leg;
+  // Probe candidate diagnostics (emitted by the mission thread; the worker
+  // cannot call event()).
+  size_t probe_candidates_total = 0, probe_candidates_evaluated = 0,
+         probe_candidates_rejected = 0;
+  size_t probe_nominal_blind = 0, probe_stop_blind = 0, probe_margin_blind = 0;
+  // Attribution of outbound first-leg UNKNOWN_MOTION_ENVELOPE rejections,
+  // sampled over a bounded set of failed candidates (stage4-r80 diagnostic).
+  size_t outbound_diagnostic_samples = 0;
+  size_t outbound_nominal_unknown = 0, outbound_stop_unknown = 0,
+         outbound_margin_unknown = 0;
   std::optional<Approach> approach;
   std::optional<Approach> initial_departure;
   std::optional<Approach> rolling_departure;
@@ -262,6 +280,17 @@ private:
   std::deque<FusedDepthEvidence> admission_depth_evidence_;
   int64_t explore_revision_ = -1, return_revision_ = -1, target_revision_ = -1;
   int64_t explore_task_started_ = 0, explore_task_steady_ = 0;
+  // stage4-r45: bounded re-probe of the first exploration leg when no
+  // viewpoint has been selected yet (r44: one 0.48 m leg then no plan).
+  unsigned explore_viewpoints_selected_ = 0;
+  unsigned explore_reprobe_attempts_ = 0;
+  // stage4-r57: bounded known-free step toward the nearest surface frontier
+  // when the planner finds no certifiable local step. It moves along known
+  // free space only; it does not authorize unknown cells.
+  unsigned explore_frontier_anchor_attempts_ = 0;
+  // stage4-r59: bounded mission-level wait for a transient navigation gap while
+  // the executor is already holding; no new leg may be planned during it.
+  int64_t navigation_stale_since_steady_ns_ = 0;
   // Proven strict HOLD stops, newest last; used for the bounded retreat when
   // no strictly certified return path exists.
   std::deque<std::pair<Vec3, double>> proven_stops_;
@@ -270,6 +299,13 @@ private:
   KeyMap<int> failed_cell_counts_;
   int64_t admission_deadline_stay_ns_ = 0;
   bool admission_deadline_handled_ = false;
+  // Bounded station-deadline retries before returning. A deadline is a
+  // planning/observation stall, not necessarily a flight-time emergency.
+  unsigned explore_station_restarts_ = 0;
+  bool explore_force_probe_ = false;
+  // One-shot widened search before declaring ROI_NOT_REACHABLE: raise the
+  // candidate cap and search radius instead of returning on a blocked frontier.
+  bool explore_widened_search_ = false;
   bool return_retreat_active_ = false;
   std::optional<Vec3> return_retreat_target_;
   double return_retreat_yaw_ = 0.;
@@ -380,6 +416,7 @@ private:
   // handed to the executor, which validates this certificate instead of
   // deriving a second one from a later measured state.
   std::optional<MotionPlanResult> prepared_leg_;
+  std::optional<MotionPlanResult> prepared_leg_backup_;
   std::optional<MotionState> prepared_leg_state_;
   Vec3 prepared_leg_target_ = Vec3::Zero();
   double prepared_leg_yaw_ = 0;
@@ -394,8 +431,31 @@ private:
     bool probe = false;
     std::shared_ptr<const PredictionSnapshot> prediction;
     PredictionConfig config;
+    int64_t evidence_expires_ns = 0;
+    int64_t map_epoch = 0, map_revision = -1;
+    Path backup_route;
+    Vec3 backup_stop = Vec3::Zero();
+    Keys prediction_keys;
+    Keys tolerated_keys;
   };
   std::optional<CommittedLegEvidence> committed_leg_;
+  std::optional<ProbeStepPlan> explore_probe_leg_;
+  Vec3 explore_probe_target_ = Vec3::Zero();
+  double explore_probe_yaw_ = 0.;
+  int64_t explore_probe_built_ns_ = 0;
+  KeyMap<unsigned> probe_scan_attempts_;
+  std::optional<ProbeStepPlan> probe_backup_pending_;
+  int probe_backup_attempts_ = 0;
+  bool try_probe_backup();
+  // stage4-r64: executed EXPLORE corridor reused by RETURN. It is evidence of
+  // the route and nominal swept boxes actually flown, not a blanket unknown
+  // permission.
+  std::shared_ptr<ReturnCorridor> return_corridor_;
+  Path corridor_return_path(std::string *reason = nullptr) const;
+  // stage4-r88: mission-side mirror of the executor's corridor exemption.
+  // Occupied cells always veto; a free cell passes; an unknown cell passes
+  // only inside a recorded nominal swept box of the executed route.
+  bool corridor_path_authorized(const Path &path) const;
   struct RollingExploreRoute {
     Path onward;
     Path return_path;
@@ -429,6 +489,12 @@ private:
   int64_t motion_map_domain_revision_ = -1;
   Vec3 motion_target_ = Vec3::Zero();
   double motion_target_yaw_ = 0;
+  // The runtime treats a change of admission duration scale as a changed
+  // admission intent and stops the accepted plan. The scale is only a hint
+  // from the current observation/scan lock, so keep the last value while the
+  // commanded target is unchanged instead of dropping it mid-leg when the
+  // lock source disappears (stage4-r65/r66 "motion configuration changed").
+  std::optional<double> motion_duration_scale_;
   bool motion_permit_ = false;
   std::string motion_input_reason_;
   struct ActiveAirborneObservation {
@@ -464,11 +530,17 @@ private:
   std::optional<InitialScanHandoff> initial_scan_handoff_;
   std::vector<TargetedObservationPose> initial_scan_attempted_;
   bool initial_scan_probe_used_ = false;
+  // stage4-r45: a failed/too-short first-leg probe at one scan heading may be
+  // retried at the next heading, bounded. r44 committed at -150 deg, while
+  // r42/r43 found a 1.3-1.6 m leg at -120 deg.
+  unsigned initial_scan_probe_retries_ = 0;
   // Separate from the strict first-leg check flag: that one is set when the
   // targeted scan starts its first-leg check, long before the deadline.
   bool initial_scan_probe_fallback_used_ = false;
   bool targeted_initial_scan_enabled() const;
   bool update_targeted_initial_scan(bool coverage_ok);
+  bool try_explore_reprobe(const PlanResult &);
+  bool try_explore_frontier_anchor(const PlanResult &);
   bool handle_initial_scan_handoff();
   void reject_initial_scan_handoff(const std::string &);
   bool airborne_admission_enabled() const;

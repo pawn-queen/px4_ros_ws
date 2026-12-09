@@ -1,4 +1,5 @@
 #include "px4_powerplant_mission_cpp/prediction_snapshot.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
 #include "px4_powerplant_mission_cpp/first_leg_candidate.hpp"
 #include "px4_powerplant_mission_cpp/continuation_evidence.hpp"
 #include "px4_powerplant_mission_cpp/ray_evidence.hpp"
@@ -331,6 +332,60 @@ TEST(PredictionProbe, ConnectedPredictedCellIsAuthorized) {
   const auto result = authorize_probe_box(probe_domain(map), snapshot, box, c);
   ASSERT_TRUE(result.authorized) << result.reason;
   EXPECT_EQ(result.predicted_cells, 1u);
+}
+
+TEST(ProbePolicy, ToleratedMarginBlindCellNeedsNoPrediction) {
+  auto map = grid_map();
+  for (int x = -4; x <= 4; ++x)
+    for (int y = -4; y <= 4; ++y)
+      for (int z = 0; z <= 8; ++z)
+        map->free.insert({x, y, z});
+  const Key blind{10, 10, 3};
+  map->free.erase(blind);
+  const auto domain = probe_domain(map);
+  const double r = map->resolution;
+  MotionSafetyBox box;
+  const Vec3 blind_center =
+      Vec3(double(blind[0]), double(blind[1]), double(blind[2])) * r +
+      Vec3::Constant(r / 2.);
+  box.minimum = blind_center - Vec3::Constant(.01);
+  box.maximum = blind_center + Vec3::Constant(.01);
+  PredictionConfig config;
+  config.resolution_m = r;
+  const auto snapshot = snapshot_around(*map, Vec3(.5, .5, .5));
+  EXPECT_FALSE(authorize_probe_box(domain, snapshot, box, config).authorized);
+  Keys tolerated{blind};
+  const auto tolerated_result =
+      authorize_probe_box(domain, snapshot, box, config, 100, false, 0.,
+                          &tolerated);
+  EXPECT_TRUE(tolerated_result.authorized)
+      << tolerated_result.reason << " failed_key=" << tolerated_result.failed_key[0]
+      << "," << tolerated_result.failed_key[1] << "," << tolerated_result.failed_key[2];
+  EXPECT_EQ(tolerated_result.tolerated_cells, 1u);
+}
+
+TEST(ProbeCoreStop, ObservedFreeMapBuildsStrictStopPlan) {
+  auto map = grid_map();
+  for (int x = -8; x <= 8; ++x)
+    for (int y = -8; y <= 8; ++y)
+      for (int z = 0; z <= 24; ++z)
+        map->free.insert({x, y, z});
+  const auto domain = probe_domain(map);
+  MotionState state;
+  state.position_enu = Vec3(0., 0., 2.);
+  state.healthy = true;
+  state.epoch = 11;
+  state.sample_stamp_ns = 1000000000;
+  state.receipt_steady_ns = 1000000000;
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  limits.max_check_voxels = 200000;
+  const auto plan = build_core_stop_plan(
+      domain, state, {state.position_enu, state.position_enu + Vec3(0., 0., .5)},
+      0., limits);
+  ASSERT_TRUE(plan.plan) << plan.reason;
+  EXPECT_FALSE(plan.plan->prediction_probe);
+  EXPECT_FALSE(plan.plan->safety_boxes.empty());
 }
 
 TEST(PredictionProbe, OccupiedCellVetoes) {

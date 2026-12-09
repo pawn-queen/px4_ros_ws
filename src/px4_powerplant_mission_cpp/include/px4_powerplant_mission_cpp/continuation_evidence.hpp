@@ -13,7 +13,8 @@ namespace powerplant {
 inline bool path_is_probe_authorized(const Path &path,
                                      const MotionSafetyDomain &domain,
                                      const PredictionSnapshot &snapshot,
-                                     const PredictionConfig &config) {
+                                     const PredictionConfig &config,
+                                     const Keys *tolerated_blind = nullptr) {
   if (path.size() < 2 || !domain.map)
     return false;
   const double resolution = domain.map->resolution > 0
@@ -40,6 +41,8 @@ inline bool path_is_probe_authorized(const Path &path,
           (domain.safe_region && domain.safe_region->contains(lo, hi)))
         continue;
       if (domain.map->free.count(k))
+        continue;
+      if (tolerated_blind && tolerated_blind->count(k))
         continue;
       const auto cell = snapshot.query_cell(k);
       // Relaxed connectivity (stage4-r27): own free ray evidence is accepted
