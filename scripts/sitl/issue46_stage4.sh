@@ -39,8 +39,11 @@ while [ $# -gt 0 ]; do
 done
 
 cd "$(dirname "$0")/../.."
+# ROS setup scripts reference unbound variables; keep nounset off while sourcing.
+set +u
 source /opt/ros/jazzy/setup.bash
 source install/setup.bash
+set -u
 
 if [ -z "$RUN_NAME" ]; then
   last="$(ls -d log/issue46/stage4-r[0-9]* 2>/dev/null |
