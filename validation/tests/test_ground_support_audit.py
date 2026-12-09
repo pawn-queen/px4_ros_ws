@@ -94,6 +94,7 @@ def scene(tmp_path,monkeypatch):
     monkeypatch.setattr(auditor.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(stdout=expansion,stderr=''))
     parameters={'takeoff_region_radius_m':1.5,'takeoff_region_height_m':6.2,'takeoff_height_m':5.,
         'motion_body_radius_m':.5,'motion_body_z_min_m':-.06,'motion_body_z_max_m':.5,
+        'takeoff_ground_max_tilt_rad':.35,
         'initial_scan_max_tilt_rad':.35,'explore_clearance_radius_m':.35}
     return world,models,audit,parameters,device,stl
 
