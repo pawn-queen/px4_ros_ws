@@ -1,5 +1,7 @@
 #pragma once
 
+#include "px4_powerplant_mission_cpp/ground_filter.hpp"
+#include "px4_powerplant_mission_cpp/surface_class.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -11,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -84,6 +87,21 @@ struct Grid2D {
   int width = 0, height = 0;
   std::vector<int8_t> data;
 };
+struct VoxelEvidenceConfig {
+  bool enabled = false, temporal_confirmation = true;
+  double half_life_s = 1.0, confirmation_log_odds = 1.35;
+  double ambiguous_weight = .65, isolated_weight = .35;
+  double min_vote_interval_s = .15, candidate_ttl_s = 6.0;
+  size_t max_candidates = 65536;
+  void validate() const;
+};
+enum class MappingSource { depth, lidar, cloud };
+struct VoxelFusionResult {
+  size_t occupied_hits = 0, tentative_hits = 0, free_cells = 0, ground_returns = 0;
+  size_t reliable_hits = 0, reliable_free_cells = 0;
+  size_t candidate_limit_drops = 0;
+  bool usable() const { return reliable_hits || reliable_free_cells; }
+};
 class VoxelGrid {
 public:
   double resolution = .25, hit = .85, miss = -.4, minimum = -4, maximum = 4,
@@ -93,7 +111,17 @@ public:
   // rehashes.
   std::vector<Key> order;
   int64_t revision = 0;
+  GroundFilter ground_filter;
+  VoxelEvidenceConfig evidence;
   void clear();
+  // Empty origins means endpoint-only evidence. A single origin is shared by
+  // all rays. Otherwise each endpoint has its own time-aligned ray origin.
+  VoxelFusionResult fuse_frame(const Path &origins, const Path &endpoints,
+                               const std::vector<SurfaceClass> &classes,
+                               int64_t stamp_ns, MappingSource source = MappingSource::cloud,
+                               const std::optional<Vec3> &view_origin = {});
+  void expire_candidates(int64_t now_ns);
+  size_t candidate_count() const { return candidates_.size(); }
   size_t insert_points(const Path &points);
   size_t insert_rays(const Path &origins, const Path &hits);
   VoxelSnapshot snapshot(size_t limit) const;
@@ -104,6 +132,30 @@ public:
           double padding = 1) const;
 
 private:
+  struct Candidate {
+    double log_odds = 0, last_vote = 0;
+    int64_t updated_ns = 0, last_vote_ns = 0;
+    int64_t depth_ns = 0, lidar_ns = 0, reference_ns = 0;
+    std::optional<Vec3> reference_origin;
+  };
+  // Only unconfirmed endpoints need ageing. Confirmed or traversed geometry
+  // remains in cells; its latest measurement protects it against late packets.
+  struct LastEvidence {
+    int64_t stamp_ns = 0;
+    bool endpoint = false;
+  };
+  KeyMap<Candidate> candidates_;
+  std::set<std::pair<int64_t, Key>> candidate_times_;
+  KeyMap<LastEvidence> last_evidence_;
+  int64_t expiration_watermark_ns_ = 0;
+  void touch_candidate(const Key &, Candidate &, int64_t);
+  void erase_candidate(const Key &, const Candidate &);
+  bool independent_view(Candidate &, const Key &, MappingSource,
+                        const std::optional<Vec3> &, int64_t) const;
+  bool apply_filtered_endpoint(const Key &, SurfaceClass, int64_t, MappingSource,
+                               const std::optional<Vec3> &, VoxelFusionResult &);
+  bool apply_filtered_miss(const Key &, int64_t);
+  int classify(double log_odds) const;
   void update(const Key &k, double delta);
 };
 struct StampedPose {
@@ -165,6 +217,7 @@ struct ExplorationConfig {
   double max_search_radius_m = 10, sensor_range_m = 8, max_local_path_m = 2,
          min_goal_distance_m = .75, candidate_spacing_m = .75;
   int max_candidates = 96, max_frontier_targets = 400;
+  bool rolling_continuation = false;
   double cruise_speed_mps = 1, return_speed_mps = 1, reserve_s = 30,
          max_position_variance_m2 = 4;
   double camera_horizontal_fov_rad = 75 * pi / 180,
@@ -180,20 +233,64 @@ struct ExplorationConfig {
   Vec3 camera_rotation_rpy_rad = Vec3::Zero();
   KeyMap<uint64_t> visited_yaw_masks;
   std::optional<TaskRoi> task_roi, access_region;
+  // Optional probe admission for steps that are not strictly known-free.
+  // The mission sets this only when prediction is enabled; empty keeps the
+  // strict planner behavior.
+  std::function<bool(const Path &)> probe_admits;
+  // Optional progress target (map surface frontier in EXPLORE, nearest
+  // uncovered inspection patch in TARGET). The view score rewards reducing
+  // the distance to it along the executed step.
+  std::optional<Vec3> progress_target;
+  double progress_weight = 0, progress_max_step_m = 2;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   double roi_access_margin_m = 10, roi_revisit_penalty_s = 5;
+  // Hard lower bound on the remaining return reserve after the step. Zero
+  // preserves the historical behaviour; Access profiles should raise it so a
+  // local step cannot consume the corridor that lets the vehicle return.
+  double min_return_margin_s = 0;
   KeyMap<size_t> roi_recent_observations;
+  // P2: unknown cells at the first reachable ROI-route bottleneck. When set,
+  // the planner may spend a bounded observation step on these cells before
+  // retrying the ROI route. Diagnostic/advisory only; never an authorization.
+  Keys roi_bottleneck_targets;
+  // Bottlenecks already observed (or observed without evidence); do not keep
+  // selecting the same frontier when it is blocked by occupied structure.
+  Keys roi_bottleneck_exclude;
+  std::optional<Vec3> roi_bottleneck_anchor;
+  double roi_bottleneck_target_radius_m = 1.0;
+  // Ask the planning worker (not the mission thread) to compute the next
+  // reachable ROI-route bottleneck. Cheap trigger; Dijkstra stays off-thread.
+  bool roi_bottleneck_probe = false;
   // Optional P2 adapters. Empty retains the explicit offline P1 model.
   std::shared_ptr<const TopologyGuide> topology_guide;
   // Includes motion and yaw time, excluding observation dwell. face_path=true
   // faces each path leg; false maintains goal_yaw after the initial turn.
   std::function<std::optional<double>(const Path &, double initial_yaw,
                                      double goal_yaw, bool face_path)> path_time_s;
+  // Candidate pruning (GLOSSARY): once a plan is held, skip candidates and
+  // views that provably cannot replace it. The selected plan is unchanged;
+  // only path_time_s side effects on rejected candidates are skipped, so the
+  // caller must leave this off when it consumes those side effects.
+  bool prune_candidates = false;
+  // Bounded probe backfill: retain unknown-only steps that the strict planner
+  // rejected, for the planner-side ray-kernel probe assessment. The legacy
+  // `probe_admits` predicate above is intentionally unchanged.
+  bool retain_probe_steps = false;
+  // Mission-side request to prefer a probe frontier after a rejected plan.
+  bool prefer_probe = false;
+  size_t max_probe_steps = 8;
+  // Directed-scan counts for probe failed cells, captured by the worker.
+  KeyMap<unsigned> probe_scan_attempts;
+  // A conservative per-key failed-cell budget shared with the admission path.
+  KeyMap<int> failed_cell_counts;
   double information_weight = 3, surface_weight = 2, travel_time_weight = .12,
          clearance_weight = .5, localization_weight = .5, reserve_weight = .5;
 };
 struct ExplorationPlan {
   Vec3 goal_xyz = Vec3::Zero();
+  // The executed stop for this plan. The certification and budget are proven
+  // to this point; goal_xyz remains the viewpoint the step is heading for.
+  Vec3 step_xyz = Vec3::Zero();
   double goal_yaw_rad = 0;
   Path local_path_xyz;
   Key frontier_key{};
@@ -203,6 +300,8 @@ struct ExplorationPlan {
          clearance_m = 0, localization_variance_m2 = 0, reserve_margin_s = 0;
   double rotation_time_s = 0, observation_time_s = 0;
   Path full_path_xyz, return_path_xyz;
+  // Waypoints beyond the first certified local step are route guidance.
+  Path continuation_path_xyz;
   uint64_t selected_region_id = 0;
   int64_t topology_revision = 0;
   double region_score = 0;
@@ -268,6 +367,10 @@ enum class PlanningFailure {
   RoiUnknownRemaining
 };
 const char *planning_failure_name(PlanningFailure failure);
+struct ProbeStepCandidate {
+  ExplorationPlan plan;
+  double outbound_heuristic_s = 0, return_heuristic_s = 0;
+};
 struct FrontierDecision {
   std::optional<ExplorationPlan> plan;
   PlanningFailure failure = PlanningFailure::None;
@@ -276,6 +379,18 @@ struct FrontierDecision {
   std::string detail;
   TaskRoiMode roi_mode = TaskRoiMode::Work;
   size_t roi_unknown_remaining = 0;
+  // Unknown-only steps retained for the planner-side probe assessment. These
+  // never participate in strict selection.
+  std::vector<ProbeStepCandidate> probe_steps;
+};
+// First reachable known-free/unknown boundary toward the task ROI. It is
+// evidence for P2 active observation; it never grants motion authorization.
+struct RoiBottleneck {
+  Keys unknown_cells;
+  Vec3 centroid = Vec3::Zero();
+  Vec3 observation_anchor = Vec3::Zero();
+  bool has_observation_anchor = false;
+  double distance_m = 0, roi_distance_m = 0;
 };
 void check_cancel(const Cancel &cancel);
 KeyMap<Keys> extract_frontiers(const PlanningMap &map);
@@ -295,7 +410,20 @@ FrontierDecision plan_frontier_detailed(
     const KeyMap<double> &surfaces = {},
     const std::function<double(const Key &)> &variance_at = {},
     const Keys &visited = {}, const Cancel &cancel = {});
+// Find the nearest reachable free/unknown boundary toward `roi` inside the
+// Access region. The result is diagnostic/observation input only.
+std::optional<RoiBottleneck> roi_access_bottleneck(
+    const PlanningMap &, const Vec3 &current, const Vec3 &home,
+    const TaskRoi &roi, const ExplorationConfig & = {},
+    const Cancel &cancel = {}, std::string *diagnostic = nullptr);
+// Number of observed unknown cells that are now observed free or occupied.
+size_t resolved_unknown_cells(const PlanningMap &, const Keys &);
 Path local_segment(const Path &, double length);
+// The single straight leg the executor would actually fly along a voxel route:
+// the farthest point within `length` whose chord stays within `lateral_m` of
+// every skipped vertex. Planner certification and the mission dispatch share
+// this so a certified step is the step that is flown.
+Path straight_local_step(const Path &, double length, double lateral_m);
 struct YawScan {
   double start = 0, dwell = 0;
   int steps = 12, index = 0;

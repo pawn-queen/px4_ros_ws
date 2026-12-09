@@ -1,0 +1,107 @@
+# Issue #46 stage 4 r5: stage4_restricted_sensor.yaml with the prediction
+# connectivity/authorization threshold relaxed to 0.3 (ADR-0005 audit item).
+# r1-r3 keep using stage4_restricted_sensor.yaml unchanged.
+# Issue #46 stage 4, ADR-0005 revision 4: restricted-sensor evidence
+# aggregation (single-line lidar + one depth camera). SITL experiment only.
+# Safe region checked against the powerplant collision truth (no intersection
+# for anchor ~[-0.03,-0.03,4.98]; 0.5 m below its floor touches geometry).
+powerplant_voxel_mapper:
+  ros__parameters:
+    camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    lidar_translation_flu:
+    - 0.0
+    - 0.0
+    - 0.42
+    lidar_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    # Viewpoint keyframes: 24 depth keyframes x 640 rays (15 deg apart) keep a
+    # full initial rotation; 24 x 640 x 2 sensors = 30720 <= 32768.
+    ray_evidence_max_frames_per_sensor: 24
+    ray_evidence_max_rays_per_frame: 640
+    ray_evidence_depth_view_angle_deg: 15.0
+    # The 12-step initial rotation takes ~55 s; keep its keyframes.
+    ray_evidence_max_age_s: 60.0
+powerplant_offboard_mission:
+  ros__parameters:
+    px4_timestamp_domain: ros
+    motion_model_configured: true
+    motion_rounded_envelope_enabled: true
+    motion_takeoff_bootstrap_height_m: 0.02
+    motion_takeoff_bootstrap_duration_s: 4.5
+    motion_tracking_position_tolerance_m: 0.1
+    motion_tracking_soft_guard_enabled: true
+    prediction_probe_enabled: true
+    prediction_probe_cell_threshold: 0.3
+    takeoff_response_sync_enabled: false
+    takeoff_transition_budget_enabled: false
+    motion_body_radius_m: 0.5
+    motion_body_z_min_m: -0.06
+    motion_body_z_max_m: 0.5
+    motion_airborne_body_radius_m: 0.489
+    motion_airborne_body_z_min_m: -0.184
+    motion_airborne_body_z_max_m: 0.489
+    motion_attitude_scan_enabled: true
+    motion_attitude_scan_max_deg: 60.0
+    motion_attitude_scan_view_half_fov_deg: 25.0
+    # x500 SITL hover throttle from the stage4-r2 ulog hover_thrust_estimate.
+    motion_attitude_scan_hover_thrust: 0.746
+    initial_scan_max_tilt_rad: 0.35
+    camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    rgb_camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    rgb_camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    prediction_probe_model: ray_kernel
+    prediction_ray_free_bandwidth_voxels: 2.0
+    prediction_ray_hit_bandwidth_voxels: 1.0
+    prediction_ray_view_weight: 8.0
+    prediction_ray_max_age_s: 60.0
+    prediction_ray_cross_sensor_views: true
+    prediction_ray_frame_weight: 0.25
+    prediction_ray_frame_cap: 4
+    prediction_ray_frame_interval_s: 0.2
+    prediction_ray_lidar_vertical_voxels: 1
+    prediction_ray_lidar_vertical_weight: 0.5
+    prediction_ray_safe_region_prior: true
+    prediction_calibration_log_enabled: true
+    first_leg_fast_path_enabled: false
+    explore_rolling_continuation_enabled: false
+    # Hard P1 return-corridor reserve: a local step must leave this much
+    # remaining budget after its certified return (not merely non-negative).
+    explore_min_return_margin_s: 10.0
+    safe_region_enabled: true
+    safe_region_min_x_m: -6.0
+    safe_region_max_x_m: 12.0
+    safe_region_min_y_m: -8.0
+    safe_region_max_y_m: 8.0
+    safe_region_min_z_m: -3.0
+    safe_region_max_z_m: 2.0
+    # Operator-declared ROI-access corridor for the P2 bottleneck observation
+    # experiment. Anchor-relative; occupied still vetoes.
+    roi_corridor_enabled: true
+    roi_corridor_min_x_m: -5.0
+    roi_corridor_max_x_m: 5.0
+    roi_corridor_min_y_m: -3.0
+    roi_corridor_max_y_m: 8.0
+    roi_corridor_min_z_m: -3.5
+    roi_corridor_max_z_m: 4.5

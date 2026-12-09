@@ -1,6 +1,11 @@
 # Populate measured navigation-reference mounts, body envelope, response delay,
 # tracking bounds and braking limits in your deployment override, then explicitly
 # set motion_model_configured=true. No SITL mount is assumed for hardware.
+powerplant_voxel_mapper:
+  ros__parameters:
+    # Enable after calibrating the ground plane and sensor neighborhood model.
+    ground_filter_enabled: false
+    surface_filter_enabled: false
 powerplant_offboard_mission:
   ros__parameters:
     motion_model_configured: false

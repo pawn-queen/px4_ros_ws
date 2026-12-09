@@ -162,14 +162,18 @@ TEST(Px4TakeoffMonitor, ArrivalNeedsFreshAirborneEvidenceHeightAndFullSpeed) {
   EXPECT_FALSE(waiting_for_land_status.ready_for_handoff);
   f.state.land_state_fresh = true;
   f.state.position_enu.z() = 4.79;
-  EXPECT_EQ(f.tick(4.).stage, Px4TakeoffStage::Climbing);
+  // A brief height excursion is noise; only a sustained one restarts the dwell.
+  EXPECT_EQ(f.tick(4.).stage, Px4TakeoffStage::Settling);
+  EXPECT_EQ(f.tick(4.6).stage, Px4TakeoffStage::Climbing);
   f.state.position_enu.z() = 5.;
   f.state.velocity_enu = Vec3(.08, .08, 0.); // Each axis is small; norm is too high.
+  // No dwell is running here, so a high-speed sample cannot preserve one.
   EXPECT_EQ(f.tick(5.).stage, Px4TakeoffStage::Climbing);
+  EXPECT_EQ(f.tick(5.7).stage, Px4TakeoffStage::Climbing);
   f.state.velocity_enu.setZero();
-  EXPECT_EQ(f.tick(6.).stage, Px4TakeoffStage::Settling);
-  EXPECT_FALSE(f.tick(7.99).ready_for_handoff);
-  EXPECT_TRUE(f.tick(8.).ready_for_handoff);
+  EXPECT_EQ(f.tick(5.72).stage, Px4TakeoffStage::Settling);
+  EXPECT_FALSE(f.tick(5.72 + 1.99).ready_for_handoff);
+  EXPECT_TRUE(f.tick(5.72 + 2.).ready_for_handoff);
 }
 
 TEST(Px4TakeoffMonitor, HoverDwellNeedsAdvancingSamplesAndResetsOnMotion) {
@@ -182,13 +186,15 @@ TEST(Px4TakeoffMonitor, HoverDwellNeedsAdvancingSamplesAndResetsOnMotion) {
   EXPECT_FALSE(duplicate.ready_for_handoff);
   EXPECT_DOUBLE_EQ(duplicate.hover_elapsed_s, 0.);
   f.state.velocity_enu.z() = .11;
-  EXPECT_EQ(f.tick(4.02).stage, Px4TakeoffStage::Climbing);
+  // Brief motion is tolerated; sustained motion restarts the dwell.
+  EXPECT_EQ(f.tick(4.02).stage, Px4TakeoffStage::Settling);
+  EXPECT_EQ(f.tick(4.6).stage, Px4TakeoffStage::Climbing);
   f.state.velocity_enu.setZero();
-  EXPECT_FALSE(f.tick(4.04).ready_for_handoff);
-  EXPECT_FALSE(f.tick(6.02).ready_for_handoff);
-  EXPECT_TRUE(f.tick(6.04).ready_for_handoff);
+  EXPECT_FALSE(f.tick(4.62).ready_for_handoff);
+  EXPECT_FALSE(f.tick(6.60).ready_for_handoff);
+  EXPECT_TRUE(f.tick(6.62).ready_for_handoff);
   f.state.landed = true;
-  EXPECT_FALSE(f.tick(6.06).ready_for_handoff);
+  EXPECT_FALSE(f.tick(6.64).ready_for_handoff);
 }
 
 TEST(Px4TakeoffMonitor, LandStatusCadenceGapDoesNotEraseFreshNavigationHoverEvidence) {
@@ -230,26 +236,63 @@ TEST(Px4TakeoffMonitor, CompletedHoverStillNeedsCurrentFreshAirborneStatusAtHand
   EXPECT_TRUE(f.tick(5.02).ready_for_handoff);
 }
 
-TEST(Px4TakeoffMonitor, PositiveLandingOrMeasuredMovementStillRestartsHoverDwell) {
-  for (bool landing : {false, true}) {
-    SCOPED_TRACE(landing);
-    Flight f;
-    f.airborne();
-    EXPECT_FALSE(f.tick(2.).ready_for_handoff);
-    EXPECT_TRUE(f.tick(4.).ready_for_handoff);
-    if (landing)
-      f.state.landed = true;
-    else
-      f.state.velocity_enu.z() = f.config.settle_speed_mps + .01;
-    const auto interrupted = f.tick(4.02);
-    EXPECT_FALSE(interrupted.ready_for_handoff);
-    EXPECT_DOUBLE_EQ(interrupted.hover_elapsed_s, 0.);
-    f.state.landed = false;
-    f.state.velocity_enu.setZero();
-    EXPECT_FALSE(f.tick(4.04).ready_for_handoff);
-    EXPECT_FALSE(f.tick(6.02).ready_for_handoff);
-    EXPECT_TRUE(f.tick(6.04).ready_for_handoff);
-  }
+TEST(Px4TakeoffMonitor, PositiveLandingRestartsHoverDwellImmediately) {
+  Flight f;
+  f.airborne();
+  EXPECT_FALSE(f.tick(2.).ready_for_handoff);
+  EXPECT_TRUE(f.tick(4.).ready_for_handoff);
+  f.state.landed = true;
+  const auto interrupted = f.tick(4.02);
+  EXPECT_FALSE(interrupted.ready_for_handoff);
+  EXPECT_DOUBLE_EQ(interrupted.hover_elapsed_s, 0.);
+  f.state.landed = false;
+  EXPECT_FALSE(f.tick(4.04).ready_for_handoff);
+  EXPECT_FALSE(f.tick(6.02).ready_for_handoff);
+  EXPECT_TRUE(f.tick(6.04).ready_for_handoff);
+}
+
+TEST(Px4TakeoffMonitor, BriefVelocityNoiseDoesNotRestartHoverDwell) {
+  Flight f;
+  f.airborne();
+  EXPECT_FALSE(f.tick(2.).ready_for_handoff);
+  // A single sample just above the settle speed is noise, not loss of hover.
+  f.state.velocity_enu.z() = f.config.settle_speed_mps + .01;
+  const auto noisy = f.tick(2.4);
+  EXPECT_FALSE(noisy.ready_for_handoff);
+  EXPECT_EQ(noisy.stage, Px4TakeoffStage::Settling);
+  f.state.velocity_enu.setZero();
+  const auto dwelling = f.tick(2.5);
+  EXPECT_NEAR(dwelling.hover_elapsed_s, .5, 1e-9);
+  EXPECT_FALSE(dwelling.ready_for_handoff);
+  EXPECT_TRUE(f.tick(4.).ready_for_handoff);
+}
+
+TEST(Px4TakeoffMonitor, SustainedVelocityViolationRestartsHoverDwell) {
+  Flight f;
+  f.airborne();
+  EXPECT_FALSE(f.tick(2.).ready_for_handoff);
+  f.state.velocity_enu.z() = f.config.settle_speed_mps + .01;
+  EXPECT_FALSE(f.tick(2.2).ready_for_handoff);
+  const auto reset = f.tick(2.8);
+  EXPECT_FALSE(reset.ready_for_handoff);
+  EXPECT_DOUBLE_EQ(reset.hover_elapsed_s, 0.);
+}
+
+TEST(Px4TakeoffMonitor, PreArmNavigationGlitchWaitsButArmedLossAborts) {
+  Flight f;
+  f.state.navigation_healthy = false;
+  EXPECT_FALSE(f.tick(1., false).request_land);
+  EXPECT_EQ(f.tick(2., false).stage, Px4TakeoffStage::WaitingForControl);
+  // Longer than the 2 s grace: the attempt is refused.
+  const auto expired = f.tick(3.1, false);
+  EXPECT_TRUE(expired.request_land);
+  EXPECT_EQ(expired.reason, "PX4_TAKEOFF_NAVIGATION_UNHEALTHY");
+  f.reset();
+  f.airborne(5.);
+  f.state.navigation_healthy = false;
+  const auto armed = f.tick(1.3);
+  EXPECT_TRUE(armed.request_land);
+  EXPECT_EQ(armed.reason, "PX4_TAKEOFF_NAVIGATION_UNHEALTHY");
 }
 
 TEST(Px4TakeoffMonitor, FixedTimeoutIncludesWarmupAndCannotBeRenewedByProgress) {
@@ -265,13 +308,41 @@ TEST(Px4TakeoffMonitor, FixedTimeoutIncludesWarmupAndCannotBeRenewedByProgress) 
   EXPECT_EQ(f.tick(8.001).reason, "PX4_TAKEOFF_TIMEOUT");
 }
 
-TEST(Px4TakeoffMonitor, WallDeadlineStillExpiresWhenSimulationClockStalls) {
+TEST(Px4TakeoffMonitor, FrozenFlightClockRejectsInsteadOfExtendingTheDeadline) {
   Flight f;
   f.airborne(1.);
   ASSERT_FALSE(f.tick(2.).request_land);
+  // ROS time stops advancing while wall time keeps going: the monitor must not
+  // silently extend the flight budget, but the reason is the clock stall, not
+  // a flight-time timeout.
   EXPECT_EQ(f.monitor.update(f.state, ros_origin + 2000000000LL,
                             steady_origin + 46000000000LL, true).reason,
-            "PX4_TAKEOFF_TIMEOUT");
+            "PX4_TAKEOFF_CLOCK_STALL");
+}
+
+TEST(Px4TakeoffMonitor, DeadlineFollowsFlightClockNotWallClock) {
+  Px4PositionTakeoff monitor;
+  Px4TakeoffConfig config;
+  config.timeout_s = 60.;
+  monitor.reset(config, ros_origin, steady_origin);
+  auto state = navigation();
+  state.armed = state.offboard = true;
+  state.landed = false;
+  Px4TakeoffUpdate result;
+  // 0.5 s of flight time per 1 s of wall time, which is what a slower-than-
+  // real-time simulation looks like. The old max(ros, steady) deadline would
+  // expire after 60 s of wall time, i.e. with only 30 s of flight elapsed.
+  for (int i = 1; i <= 110; ++i) {
+    result = monitor.update(state, ros_origin + int64_t(i) * 500000000LL,
+                            steady_origin + int64_t(i) * 1000000000LL, true);
+    ASSERT_FALSE(result.request_land) << "tick " << i;
+  }
+  EXPECT_NEAR(result.elapsed_s, 55., 1e-9);
+  const auto expired =
+      monitor.update(state, ros_origin + 61000000000LL,
+                     steady_origin + 122000000000LL, true);
+  EXPECT_TRUE(expired.request_land);
+  EXPECT_EQ(expired.reason, "PX4_TAKEOFF_TIMEOUT");
 }
 
 TEST(Px4TakeoffMonitor, ClockAndMeasurementRegressionCannotReviveHover) {
@@ -409,6 +480,9 @@ TEST(Px4TakeoffRuntime, StaleImmutableNavigationStopsAtFiftyHertzWithoutMissionT
       [&](int64_t) { ++land_commands; });
   auto in = position_input();
   in.limits.max_state_age_s = .08;
+  // This test owns the immediate abort contract; the pre-arm grace is covered
+  // separately by the monitor tests.
+  in.px4_takeoff->config.navigation_unhealthy_grace_s = .01;
   runtime.input(in);
   ASSERT_TRUE(eventually([&] { return runtime.publications() >= 1; }));
   // Do not refresh the immutable snapshot. The 10Hz mission need not run for

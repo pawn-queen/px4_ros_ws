@@ -54,6 +54,7 @@ void validate(const PlanningMap &m, const ExplorationConfig &c) {
   if ((c.task_roi && !c.task_roi->valid()) ||
       (c.access_region && !c.access_region->valid()) ||
       !std::isfinite(c.roi_access_margin_m) || c.roi_access_margin_m < 0 ||
+      !std::isfinite(c.min_return_margin_s) || c.min_return_margin_s < 0 ||
       !std::isfinite(c.roi_revisit_penalty_s) || c.roi_revisit_penalty_s < 0)
     throw std::invalid_argument("invalid task ROI configuration");
 }
@@ -433,6 +434,39 @@ Path plan_known_free_path(const PlanningMap &m, const Vec3 &start,
     return {};
   return route_points(route(s, *sk, *gk), start, goal, safe, m.resolution);
 }
+Path straight_local_step(const Path &path, double limit, double lateral_m) {
+  auto local = local_segment(path, limit);
+  if (local.size() <= 2)
+    return local;
+  const Vec3 start = local.front();
+  // local[1] is the snapped start-cell centre produced by route_points(). The
+  // segment start -> local[1] is a connector whose direction is set by where
+  // the vehicle stopped inside that cell, not by the route. Measuring
+  // straightness from local[1] keeps the step along the route instead of
+  // collapsing every plan to that connector (stage4-r29: 0.24 m local steps
+  // toward 10 m ROI-access viewpoints).
+  const Vec3 anchor = local[1];
+  const double tolerance = std::max(0., lateral_m);
+  size_t keep = local.size() - 1;
+  for (; keep > 2; --keep) {
+    const Vec3 chord = local[keep] - anchor;
+    const double length = chord.norm();
+    if (length < 1e-6)
+      continue;
+    bool straight = true;
+    for (size_t i = 2; i < keep; ++i) {
+      const Vec3 offset = local[i] - anchor;
+      const double t = offset.dot(chord) / (length * length);
+      if (!std::isfinite(t) || (offset - t * chord).norm() > tolerance) {
+        straight = false;
+        break;
+      }
+    }
+    if (straight)
+      break;
+  }
+  return {start, local[keep]};
+}
 Path local_segment(const Path &path, double limit) {
   if (path.empty())
     return {};
@@ -786,6 +820,14 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
     for (size_t i = 0; i < decision.candidate_count; ++i) {
       check_cancel(cancel);
       const Key k = candidates[i].second;
+      const uint64_t region_id = region_for(k, false);
+      const size_t rank = !roi_access && use_topology && region_ranks.count(region_id)
+                              ? region_ranks.at(region_id) : 0;
+      // Candidate pruning (GLOSSARY). selected_region_rank never increases,
+      // so a candidate ranked below the held plan loses every view comparison.
+      if (c.prune_candidates && !roi_access && decision.plan &&
+          rank > selected_region_rank)
+        continue;
       auto outward_route = route(outward, *sk, k),
            home_route = route(homeward, *hk, k);
       if (outward_route.empty() || home_route.empty())
@@ -815,29 +857,177 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         ++poor_quality;
         continue;
       }
+      double progress_gain = 0;
+      if (c.progress_target && c.progress_weight > 0 &&
+          c.progress_max_step_m > 0) {
+        const double d_now = (c.progress_target->head<2>() - current.head<2>()).norm();
+        const double d_view = (c.progress_target->head<2>() - p.head<2>()).norm();
+        progress_gain = c.progress_weight *
+                        std::clamp(d_now - d_view, 0., c.progress_max_step_m);
+      }
       for (const auto &view : views(p, targets, task_surfaces, unknown, free,
                                     m.resolution, c, k, cancel)) {
         ++observable_views;
+        // Candidate pruning (GLOSSARY): every accepted view spends at least
+        // the dwell outbound and nothing negative on the return, and every
+        // weight is nonnegative, so this bounds the score (and the ROI access
+        // cost) the view could reach. A view that cannot beat the held plan
+        // in its own region is skipped before any motion proof.
+        if (c.prune_candidates && decision.plan && rank >= selected_region_rank) {
+          const double least = c.viewpoint_dwell_s;
+          const auto &held = *decision.plan;
+          if (roi_access) {
+            const double least_cost = least + c.task_roi->distance_m(p) / c.cruise_speed_mps +
+                                      revisit_cost(k);
+            if (least_cost > held.roi_access_cost_s + 1e-9 + 1e-9 * std::abs(least_cost))
+              continue;
+          } else {
+            const double best =
+                c.information_weight * std::log1p(view.count) +
+                c.surface_weight * std::log1p(view.surface) -
+                c.travel_time_weight * least + c.clearance_weight * clear -
+                c.localization_weight * quality * (1 + least) +
+                c.reserve_weight * (remaining - least - c.reserve_s) /
+                    std::max(remaining, 1.0) +
+                progress_gain;
+            if (best < held.score - 1e-9 * (1 + std::abs(held.score)))
+              continue;
+          }
+        }
         const double turn_out =
             std::abs(wrap_pi(view.yaw - c.current_yaw_rad)) / c.yaw_rate_radps;
-        const double turn_home =
-            return_turn_time(returning, view.yaw, c.yaw_rate_radps);
-        double out = path_length(full) / c.cruise_speed_mps + turn_out +
-                     c.viewpoint_dwell_s;
-        double back = path_length(returning) / c.return_speed_mps + turn_home;
-        if (c.path_time_s) {
-          const auto go = c.path_time_s(full, c.current_yaw_rad, view.yaw, false);
-          const auto home_time = c.path_time_s(returning, view.yaw, view.yaw, true);
-          if (!go || !home_time || !std::isfinite(*go) ||
-              !std::isfinite(*home_time) || *go < 0 || *home_time < 0) {
-            ++timing_rejections;
+        // The frontier goal sits on the known-free boundary, so a certificate
+        // that must reach it always touches unknown air and every candidate
+        // fails admission. Certify instead the largest step toward it that
+        // stays clear, then let the mission stop there and replan. Prefer the
+        // full local step, then progressively shorter ones.
+        Path step, step_return;
+        double out = inf, back = inf;
+        // stage4-r83: retain one bounded probe candidate per view for steps the
+        // planner proof rejects. Shared by the non-known-free branch and the
+        // outbound-envelope branch so the strict winner stays unaffected.
+        bool probe_retained = false;
+        const auto retain_probe = [&](const Path &candidate_step,
+                                      const Path &candidate_return,
+                                      double candidate_out, double candidate_back) {
+          if (probe_retained || candidate_step.size() < 2 ||
+              candidate_return.size() < 2)
+            return;
+          // Retain unknown-only steps for the planner-side probe assessment.
+          // The strict winner is unaffected; occupied cells are never retained.
+          const auto path_has_occupied = [&](const Path &path) {
+            const double step = m.resolution * .5;
+            for (size_t j = 1; j < path.size(); ++j) {
+              const double length = (path[j] - path[j - 1]).norm();
+              const int samples = std::max(1, int(std::ceil(length / step)));
+              for (int s = 0; s <= samples; ++s) {
+                const Vec3 p = path[j - 1] + (path[j] - path[j - 1]) *
+                                                 (double(s) / double(samples));
+                const Key k = key(p, m.resolution);
+                if (m.occupied.count(k))
+                  return true;
+              }
+            }
+            return false;
+          };
+          const double probe_margin =
+              remaining - candidate_out - candidate_back - c.reserve_s;
+          if (probe_margin < 0. ||
+              (c.min_return_margin_s > 0. &&
+               probe_margin < c.min_return_margin_s) ||
+              path_has_occupied(candidate_step) ||
+              path_has_occupied(candidate_return) ||
+              decision.probe_steps.size() >= c.max_probe_steps)
+            return;
+          ExplorationPlan candidate;
+          candidate.goal_xyz = p;
+          candidate.step_xyz = candidate_step.back();
+          candidate.goal_yaw_rad = view.yaw;
+          candidate.local_path_xyz = candidate_step;
+          candidate.full_path_xyz = candidate_step;
+          candidate.return_path_xyz = candidate_return;
+          candidate.frontier_key = *view.frontier;
+          candidate.score = double(view.count) + view.surface;
+          candidate.outbound_time_s = candidate_out;
+          candidate.return_time_s = candidate_back;
+          decision.probe_steps.push_back(
+              ProbeStepCandidate{std::move(candidate), candidate_out,
+                                 candidate_back});
+          probe_retained = true;
+        };
+        for (const double fraction : {1.0, .5, .25}) {
+          auto candidate_step = straight_local_step(
+              full, c.max_local_path_m * fraction,
+              std::min(.25, std::max(0., c.clearance_radius_m) / 2.));
+          if (candidate_step.size() < 2 ||
+              (candidate_step.back() - candidate_step.front()).norm() < 1e-6)
+            continue;
+          const bool strict_step = path_is_known_free(m, candidate_step, c);
+          const bool probe_admit = !strict_step && c.probe_admits &&
+                                   c.probe_admits(candidate_step);
+          if (!strict_step && !probe_admit && !c.retain_probe_steps)
+            continue;
+          const Key step_key = key(candidate_step.back(), m.resolution);
+          if (!homeward.distance.count(step_key))
+            continue;
+          auto step_home_route = route(homeward, *hk, step_key);
+          if (step_home_route.empty())
+            continue;
+          auto candidate_return = route_points(
+              step_home_route, home, candidate_step.back(), safe, m.resolution);
+          std::reverse(candidate_return.begin(), candidate_return.end());
+          if (candidate_return.size() < 2)
+            continue;
+          const double candidate_turn_home =
+              return_turn_time(candidate_return, view.yaw, c.yaw_rate_radps);
+          double candidate_out =
+              path_length(candidate_step) / c.cruise_speed_mps + turn_out +
+              c.viewpoint_dwell_s;
+          double candidate_back = path_length(candidate_return) / c.return_speed_mps +
+                                  candidate_turn_home;
+          if (!strict_step && !probe_admit) {
+            retain_probe(candidate_step, candidate_return, candidate_out,
+                         candidate_back);
             continue;
           }
-          out = *go + c.viewpoint_dwell_s;
-          back = *home_time;
+          if (c.path_time_s && strict_step) {
+            // A failed outbound proof rejects this step whatever the return
+            // proof says, so the return is only proved after the outbound.
+            const auto go =
+                c.path_time_s(candidate_step, c.current_yaw_rad, view.yaw, false);
+            if (!go || !std::isfinite(*go) || *go < 0) {
+              // stage4-r83: a known-free corridor whose outbound envelope
+              // proof fails still gets one probe candidate, so the directed
+              // scan/observe loop can try to clear the blocking cells.
+              if (c.retain_probe_steps)
+                retain_probe(candidate_step, candidate_return, candidate_out,
+                             candidate_back);
+              continue;
+            }
+            const auto home_time =
+                c.path_time_s(candidate_return, view.yaw, view.yaw, true);
+            if (!home_time || !std::isfinite(*home_time) || *home_time < 0)
+              continue;
+            candidate_out = *go + c.viewpoint_dwell_s;
+            candidate_back = *home_time;
+          }
+          step = std::move(candidate_step);
+          step_return = std::move(candidate_return);
+          out = candidate_out;
+          back = candidate_back;
+          break;
+        }
+        if (step.size() < 2) {
+          ++timing_rejections;
+          continue;
         }
         const double margin = remaining - out - back - c.reserve_s;
         if (margin < 0) {
+          ++low_budget;
+          continue;
+        }
+        if (std::isfinite(c.min_return_margin_s) &&
+            c.min_return_margin_s > 0 && margin < c.min_return_margin_s) {
           ++low_budget;
           continue;
         }
@@ -847,13 +1037,11 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
             c.travel_time_weight * (out + back) + c.clearance_weight * clear -
             c.localization_weight * quality * (1 + out + back) +
             c.reserve_weight * margin / std::max(remaining, 1.0);
+        score += progress_gain;
         const double access_cost = roi_access
             ? out + c.task_roi->distance_m(p) / c.cruise_speed_mps + revisit_cost(k)
             : 0.0;
         if (roi_access) score = -access_cost;
-        const uint64_t region_id = region_for(k, false);
-        const size_t rank = !roi_access && use_topology && region_ranks.count(region_id)
-                                ? region_ranks.at(region_id) : 0;
         if (decision.plan) {
           if (roi_access) {
             const auto &selected = *decision.plan;
@@ -869,14 +1057,11 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
                      (rank == selected_region_rank && score <= decision.plan->score))
             continue;
         }
-        auto local = local_segment(full, c.max_local_path_m);
-        if (local.size() < 2 || (local.back() - local.front()).norm() < 1e-6 ||
-            !path_is_known_free(m, local, c))
-          continue;
         ExplorationPlan plan;
         plan.goal_xyz = p;
+        plan.step_xyz = step.back();
         plan.goal_yaw_rad = view.yaw;
-        plan.local_path_xyz = std::move(local);
+        plan.local_path_xyz = step;
         plan.frontier_key = *view.frontier;
         plan.score = score;
         plan.visible_unknown_count = roi_access ? 0 : view.count;
@@ -891,10 +1076,12 @@ plan_frontier_detailed(const PlanningMap &m, const Vec3 &current,
         plan.clearance_m = clear;
         plan.localization_variance_m2 = quality;
         plan.reserve_margin_s = margin;
-        plan.rotation_time_s = turn_out + turn_home;
+        plan.rotation_time_s = turn_out + return_turn_time(step_return, view.yaw, c.yaw_rate_radps);
         plan.observation_time_s = c.viewpoint_dwell_s;
-        plan.full_path_xyz = full;
-        plan.return_path_xyz = returning;
+        plan.full_path_xyz = step;
+        plan.return_path_xyz = step_return;
+        if (c.rolling_continuation)
+          plan.continuation_path_xyz = std::move(full);
         plan.selected_region_id = region_id;
         plan.topology_revision = use_topology
             ? c.topology_guide->snapshot->observation_revision : 0;
@@ -943,4 +1130,132 @@ plan_frontier(const PlanningMap &m, const Vec3 &current, const Vec3 &home,
                                 surfaces, variance_at, visited, cancel)
       .plan;
 }
+std::optional<RoiBottleneck> roi_access_bottleneck(
+    const PlanningMap &m, const Vec3 &current, const Vec3 &home,
+    const TaskRoi &roi, const ExplorationConfig &c, const Cancel &cancel,
+    std::string *diagnostic) {
+  const auto fail = [&](const std::string &why) {
+    if (diagnostic)
+      *diagnostic = why;
+    return std::nullopt;
+  };
+  try {
+    if (!current.allFinite() || !home.allFinite() || !roi.valid())
+      return fail("invalid_input");
+    check_cancel(cancel);
+    validate(m, c);
+    auto free = filtered_free(m);
+    if (free.empty())
+      return fail("free_empty");
+    auto safe = cached_safe(m, free, c, cancel);
+    auto sk = snap(current, safe, m.resolution, c.start_snap_radius_m);
+    auto hk = snap(home, safe, m.resolution, c.goal_snap_radius_m);
+    if (!sk || !hk)
+      return fail("snap_failed");
+    auto outward = dijkstra(safe, *sk, m.resolution, inf, cancel);
+    auto homeward = dijkstra(safe, *hk, m.resolution, inf, cancel);
+    if (!homeward.distance.count(*sk))
+      return fail("homeward_start_missing");
+    TaskRoi region;
+    if (c.access_region)
+      region = *c.access_region;
+    else {
+      region.minimum = roi.minimum.cwiseMin(current).cwiseMin(home);
+      region.maximum = roi.maximum.cwiseMax(current).cwiseMax(home);
+      region = region.expanded(c.roi_access_margin_m);
+    }
+    const auto frontiers = extract_frontiers(m);
+    std::optional<RoiBottleneck> best;
+    double best_score = inf;
+    size_t reachable = 0, region_hits = 0;
+    const double approach_radius = c.clearance_radius_m + 2 * m.resolution;
+    for (const auto &[free_key, neighbors] : frontiers) {
+      check_cancel(cancel);
+      // The free cell that touches unknown is not itself clearance-safe: it is
+      // exactly one unknown neighbour away. Observe from a nearby safe cell
+      // that can still see the same bottleneck unknown cells.
+      Key approach = free_key;
+      if (!safe.count(approach)) {
+        bool found = false;
+        for (const auto &off : offsets(approach_radius, m.resolution)) {
+          const Key candidate = add(free_key, off);
+          if (safe.count(candidate)) {
+            approach = candidate;
+            found = true;
+            break;
+          }
+        }
+        if (!found)
+          continue;
+      }
+      if (!outward.distance.count(approach) ||
+          !homeward.distance.count(approach))
+        continue;
+      ++reachable;
+      RoiBottleneck candidate;
+      candidate.observation_anchor = center(approach, m.resolution);
+      candidate.has_observation_anchor = true;
+      bool excluded = false;
+      for (const auto &n : neighbors) {
+        if (!region.intersects_cell(n, m.resolution))
+          continue;
+        if (c.roi_bottleneck_exclude.count(n))
+          excluded = true;
+        candidate.unknown_cells.insert(n);
+      }
+      if (excluded)
+        continue;
+      if (candidate.unknown_cells.empty())
+        continue;
+      ++region_hits;
+      Vec3 sum = Vec3::Zero();
+      for (const auto &n : candidate.unknown_cells)
+        sum += center(n, m.resolution);
+      candidate.centroid = sum / double(candidate.unknown_cells.size());
+      candidate.distance_m = (candidate.centroid - current).norm();
+      candidate.roi_distance_m = roi.distance_m(candidate.centroid);
+      const double score =
+          candidate.distance_m + .25 * candidate.roi_distance_m;
+      if (score < best_score) {
+        best_score = score;
+        best = std::move(candidate);
+      }
+    }
+    if (best && c.roi_bottleneck_target_radius_m > 0) {
+      const int radius = int(std::ceil(c.roi_bottleneck_target_radius_m /
+                                        m.resolution));
+      const Key center_key = key(best->centroid, m.resolution);
+      for (int dx = -radius; dx <= radius; ++dx)
+        for (int dy = -radius; dy <= radius; ++dy)
+          for (int dz = -radius; dz <= radius; ++dz) {
+            const Key k{center_key[0] + dx, center_key[1] + dy,
+                        center_key[2] + dz};
+            if (!inside(k, m.bounds) || m.free.count(k) ||
+                m.occupied.count(k) ||
+                !region.intersects_cell(k, m.resolution))
+              continue;
+            best->unknown_cells.insert(k);
+          }
+    }
+    if (best && best->unknown_cells.size() > 64)
+      best->unknown_cells = Keys(best->unknown_cells.begin(),
+                                 std::next(best->unknown_cells.begin(), 64));
+    if (!best)
+      return fail("no_candidate frontiers=" + std::to_string(frontiers.size()) +
+                  " reachable=" + std::to_string(reachable) +
+                  " region_hits=" + std::to_string(region_hits));
+    return best;
+  } catch (const std::exception &error) {
+    return fail(std::string("exception: ") + error.what());
+  }
+}
+
+size_t resolved_unknown_cells(const PlanningMap &map, const Keys &cells) {
+  size_t resolved = 0;
+  for (const auto &k : cells)
+    if (map.free.count(k) || map.occupied.count(k))
+      ++resolved;
+  return resolved;
+}
+
 } // namespace powerplant

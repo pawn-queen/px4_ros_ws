@@ -222,7 +222,8 @@ template <class T> inline double wire_scalar(const uint8_t *data, bool swap) {
   return static_cast<double>(value);
 }
 inline std::vector<std::array<double, 4>>
-read_cloud(const sensor_msgs::msg::PointCloud2 &msg, bool state) {
+read_cloud(const sensor_msgs::msg::PointCloud2 &msg, bool state,
+           size_t max_points = std::numeric_limits<size_t>::max()) {
   using Field = sensor_msgs::msg::PointField;
   const int count = state ? 4 : 3;
   const std::array<std::string, 4> names = {"x", "y", "z", "state"};
@@ -268,42 +269,55 @@ read_cloud(const sensor_msgs::msg::PointCloud2 &msg, bool state) {
   const bool swap =
       (*reinterpret_cast<uint8_t *>(&endian) == 0) != msg.is_bigendian;
   std::vector<std::array<double, 4>> out;
-  out.reserve(size_t(msg.width) * msg.height);
-  for (uint32_t y = 0; y < msg.height; ++y)
-    for (uint32_t x = 0; x < msg.width; ++x) {
-      std::array<double, 4> p{};
-      for (int j = 0; j < count; ++j) {
-        const auto *data = msg.data.data() + size_t(y) * msg.row_step +
-                           size_t(x) * msg.point_step + offsets[j];
-        switch (types[j]) {
-        case Field::INT8:
-          p[j] = wire_scalar<int8_t>(data, swap);
-          break;
-        case Field::UINT8:
-          p[j] = wire_scalar<uint8_t>(data, swap);
-          break;
-        case Field::INT16:
-          p[j] = wire_scalar<int16_t>(data, swap);
-          break;
-        case Field::UINT16:
-          p[j] = wire_scalar<uint16_t>(data, swap);
-          break;
-        case Field::INT32:
-          p[j] = wire_scalar<int32_t>(data, swap);
-          break;
-        case Field::UINT32:
-          p[j] = wire_scalar<uint32_t>(data, swap);
-          break;
-        case Field::FLOAT32:
-          p[j] = wire_scalar<float>(data, swap);
-          break;
-        case Field::FLOAT64:
-          p[j] = wire_scalar<double>(data, swap);
-          break;
-        }
+  const size_t point_count = size_t(msg.width) * msg.height;
+  if (!point_count || !max_points)
+    return out;
+  out.reserve(std::min(point_count, max_points));
+  const auto append = [&](const uint8_t *point) {
+    std::array<double, 4> p{};
+    for (int j = 0; j < count; ++j) {
+      const auto *data = point + offsets[j];
+      switch (types[j]) {
+      case Field::INT8:
+        p[j] = wire_scalar<int8_t>(data, swap);
+        break;
+      case Field::UINT8:
+        p[j] = wire_scalar<uint8_t>(data, swap);
+        break;
+      case Field::INT16:
+        p[j] = wire_scalar<int16_t>(data, swap);
+        break;
+      case Field::UINT16:
+        p[j] = wire_scalar<uint16_t>(data, swap);
+        break;
+      case Field::INT32:
+        p[j] = wire_scalar<int32_t>(data, swap);
+        break;
+      case Field::UINT32:
+        p[j] = wire_scalar<uint32_t>(data, swap);
+        break;
+      case Field::FLOAT32:
+        p[j] = wire_scalar<float>(data, swap);
+        break;
+      case Field::FLOAT64:
+        p[j] = wire_scalar<double>(data, swap);
+        break;
       }
-      out.push_back(p);
     }
+    out.push_back(p);
+  };
+  if (point_count > max_points) {
+    // Evenly sample the serialized cloud without decoding skipped points.
+    for (size_t j = 0; j < max_points; ++j) {
+      const size_t index = size_t(static_cast<long double>(j) * point_count / max_points);
+      append(msg.data.data() + (index / msg.width) * msg.row_step +
+             (index % msg.width) * msg.point_step);
+    }
+    return out;
+  }
+  for (uint32_t y = 0; y < msg.height; ++y)
+    for (uint32_t x = 0; x < msg.width; ++x)
+      append(msg.data.data() + size_t(y) * msg.row_step + size_t(x) * msg.point_step);
   return out;
 }
 

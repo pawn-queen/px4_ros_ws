@@ -14,7 +14,13 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, Pyth
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from ament_index_python.packages import get_package_share_directory
-from px4_msgs.msg import BatteryStatus, VehicleCommandAck, VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import (
+    BatteryStatus,
+    VehicleAttitudeSetpoint,
+    VehicleCommandAck,
+    VehicleLocalPosition,
+    VehicleStatus,
+)
 from px4_powerplant_mission.runtime_profile import (
     DEFAULT_KEYS,
     load_manifest,
@@ -32,6 +38,7 @@ PX4_VERSIONED_TOPICS = [
         ("/fmu/out/vehicle_command_ack", VehicleCommandAck),
         ("/fmu/out/battery_status", BatteryStatus),
         ("/fmu/out/vehicle_local_position", VehicleLocalPosition),
+        ("/fmu/in/vehicle_attitude_setpoint", VehicleAttitudeSetpoint),
     ) if message.MESSAGE_VERSION > 0
 ]
 

@@ -141,6 +141,22 @@ OffboardMissionNode::OffboardMissionNode()
     if (!std::isfinite(d(name)) || d(name) < 0 ||
         (std::string(name) == "roi_access_max_duration_s" && d(name) == 0))
       throw std::invalid_argument(std::string("invalid ROI parameter: ") + name);
+  if (!std::isfinite(d("return_decision_hold_s")) || d("return_decision_hold_s") < 0)
+    throw std::invalid_argument("return_decision_hold_s must be finite and nonnegative");
+  if (!std::isfinite(d("return_deadline_s")) || d("return_deadline_s") <= 0)
+    throw std::invalid_argument("return_deadline_s must be finite and positive");
+  if (!std::isfinite(d("first_leg_min_departure_m")) ||
+      d("first_leg_min_departure_m") < 0)
+    throw std::invalid_argument(
+        "first_leg_min_departure_m must be finite and nonnegative");
+  if (!std::isfinite(d("first_leg_min_horizontal_m")) ||
+      d("first_leg_min_horizontal_m") < 0)
+    throw std::invalid_argument(
+        "first_leg_min_horizontal_m must be finite and nonnegative");
+  if (!std::isfinite(d("motion_navigation_stale_wait_s")) ||
+      d("motion_navigation_stale_wait_s") < 0)
+    throw std::invalid_argument(
+        "motion_navigation_stale_wait_s must be finite and nonnegative");
   active_ = b("auto_start");
   phase_ = active_ ? Phase::Start : Phase::Idle;
   roi_parameter_callback_ = add_on_set_parameters_callback(
@@ -152,6 +168,7 @@ OffboardMissionNode::OffboardMissionNode()
           if (parameter.get_name().rfind("takeoff_", 0) == 0 ||
               parameter.get_name().rfind("px4_takeoff_", 0) == 0 ||
               parameter.get_name().rfind("motion_", 0) == 0 ||
+              parameter.get_name().rfind("first_leg_", 0) == 0 ||
               parameter.get_name() == "sitl_controller_profile_id" ||
               parameter.get_name() == "px4_timestamp_domain") {
             ground_changed = true;
@@ -184,6 +201,22 @@ OffboardMissionNode::OffboardMissionNode()
           if (!result.successful)
             return result;
         }
+        for (const auto &parameter : parameters)
+          if (parameter.get_name() == "return_decision_hold_s" &&
+              (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+               !std::isfinite(parameter.as_double()) || parameter.as_double() < 0)) {
+            result.successful = false;
+            result.reason = "return_decision_hold_s must be a finite nonnegative double";
+            return result;
+          }
+        for (const auto &parameter : parameters)
+          if (parameter.get_name() == "return_deadline_s" &&
+              (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+               !std::isfinite(parameter.as_double()) || parameter.as_double() <= 0)) {
+            result.successful = false;
+            result.reason = "return_deadline_s must be a finite positive double";
+            return result;
+          }
         const std::set<std::string> names = {
             "explore_min_x_m", "explore_max_x_m", "explore_min_y_m",
             "explore_max_y_m", "explore_min_z_m", "explore_max_z_m",
@@ -231,6 +264,17 @@ OffboardMissionNode::OffboardMissionNode()
       s("offboard_control_mode_topic"), px4_qos());
   setpoint_pub_ = create_publisher<px4_msgs::msg::TrajectorySetpoint>(
       s("trajectory_setpoint_topic"), px4_qos());
+  // PX4 uXRCE-DDS appends "_v<N>" to versioned topics; the launch file remaps
+  // the bare name (PX4_VERSIONED_TOPICS), like the /fmu/out subscriptions.
+  attitude_setpoint_pub_ =
+      create_publisher<px4_msgs::msg::VehicleAttitudeSetpoint>(
+          s("attitude_setpoint_topic"), px4_qos());
+  attitude_controller_config_.kp_xy = d("motion_attitude_scan_kp_xy");
+  attitude_controller_config_.kd_xy = d("motion_attitude_scan_kd_xy");
+  attitude_controller_config_.kp_z = d("motion_attitude_scan_kp_z");
+  attitude_controller_config_.kd_z = d("motion_attitude_scan_kd_z");
+  attitude_controller_config_.hover_thrust = d("motion_attitude_scan_hover_thrust");
+  attitude_controller_config_.max_tilt_rad = d("motion_attitude_scan_max_tilt_rad");
   command_pub_ =
       create_publisher<Command>(s("vehicle_command_topic"), px4_qos());
   status_pub_ = create_publisher<std_msgs::msg::String>(
@@ -245,10 +289,57 @@ OffboardMissionNode::OffboardMissionNode()
   const auto clock = get_clock();
   const auto hp = heartbeat_pub_;
   const auto sp = setpoint_pub_;
+  const auto ap = attitude_setpoint_pub_;
   const auto cp = command_pub_;
   motion_ = std::make_unique<MotionRuntime>(
       [clock] { return clock->now().nanoseconds(); },
-      [hp, sp](const MotionSample &s, int64_t stamp) {
+      [hp, sp, ap, this](const MotionSample &s, int64_t stamp) {
+        // Runs on the MotionRuntime control thread: read only the guarded
+        // attitude command snapshot, never the executor-owned mission state.
+        std::optional<AttitudeCommand> command;
+        {
+          std::lock_guard<std::mutex> lock(attitude_command_mutex_);
+          auto &shared = attitude_command_;
+          if (shared.active) {
+            const double age_s = (steady_ns() - shared.navigation_steady_ns) * 1e-9;
+            const char *reason = attitude_scan_abort_reason(
+                shared.position_enu, shared.velocity_enu, s.position_enu,
+                s.velocity_enu, age_s, shared.position_limit_m,
+                shared.velocity_limit_mps, shared.max_navigation_age_s);
+            if (*reason) {
+              // Hand control back to the position loop in this same cycle,
+              // before the motion certificate's tracking bound is reached.
+              shared.active = false;
+              shared.abort_reason = reason;
+              shared.abort_position_error_m =
+                  (shared.position_enu - s.position_enu).norm();
+              shared.abort_velocity_error_mps =
+                  (shared.velocity_enu - s.velocity_enu).norm();
+              attitude_scan_abort_pending_ = true;
+            } else {
+              command = shared;
+            }
+          }
+        }
+        if (command) {
+          const auto control = attitude_control(
+              command->position_enu, command->velocity_enu, s.position_enu,
+              s.velocity_enu, s.yaw_rad, command->offset, command->config);
+          const Quat enu_to_ned(Eigen::AngleAxisd(pi, Vec3(1., 1., 0.).normalized()));
+          const Quat flu_to_frd(Eigen::AngleAxisd(pi, Vec3::UnitX()));
+          const Quat q = (enu_to_ned * control.attitude_enu_flu * flu_to_frd).normalized();
+          px4_msgs::msg::VehicleAttitudeSetpoint attitude;
+          attitude.q_d = {float(q.w()), float(q.x()), float(q.y()), float(q.z())};
+          attitude.thrust_body = {0.f, 0.f, -float(control.thrust)};
+          attitude.yaw_sp_move_rate = 0.f;
+          attitude.timestamp = stamp / 1000;
+          ap->publish(attitude);
+          px4_msgs::msg::OffboardControlMode heartbeat;
+          heartbeat.timestamp = stamp / 1000;
+          heartbeat.attitude = true;
+          hp->publish(heartbeat);
+          return;
+        }
         px4_msgs::msg::TrajectorySetpoint out;
         out.timestamp = stamp / 1000;
         out.position = {float(s.position_enu.y()), float(s.position_enu.x()),
@@ -418,6 +509,7 @@ void OffboardMissionNode::on_odom(const nav_msgs::msg::Odometry &m) {
   odom_sample_ = sample;
   odom_stamp_ = received;
   odom_steady_ = steady_ns();
+  sync_attitude_command();
   double dt = (sample - previous_stamp) * 1e-9;
   yaw_rate_ =
       dt > 0 && dt < 1 ? std::abs(wrap_pi(yaw_ - previous_yaw)) / dt : inf;
@@ -651,8 +743,10 @@ void OffboardMissionNode::on_fusion(const std::string &text) {
     if (accepted) {
       auto status = parse(text);
       observe_fused_camera(status);
-      if (old_epoch != maps_.map_epoch)
+      if (old_epoch != maps_.map_epoch) {
         latest_depth_observation_id_ = 0;
+        admission_depth_evidence_.clear();
+      }
       observe_viewpoint_depth(status);
       if (phase_ == Phase::Scan)
         observe_scan_depth(status);
@@ -808,6 +902,16 @@ void OffboardMissionNode::observe_viewpoint_depth(const JsonValue &status) {
     latest_depth_observation_sample_ = p["sample_stamp_ns"].asInt64();
     latest_depth_observation_position_ = position;
     latest_depth_observation_yaw_ = p["yaw_enu_rad"].asDouble();
+    if (airborne_admission_enabled() || targeted_initial_scan_enabled()) {
+      std::optional<double> pitch;
+      if (p["pitch_rad"].isNumeric() && std::isfinite(p["pitch_rad"].asDouble()))
+        pitch = p["pitch_rad"].asDouble();
+      admission_depth_evidence_.push_back({latest_depth_observation_id_, latest_depth_observation_sample_,
+                                           maps_.status_sequence, position, latest_depth_observation_yaw_,
+                                           p["tilt_rad"].asDouble(), pitch});
+      if (admission_depth_evidence_.size() > 64)
+        admission_depth_evidence_.pop_front();
+    }
   }
 }
 void OffboardMissionNode::on_detection(const std::string &text) {
@@ -903,6 +1007,12 @@ void OffboardMissionNode::publish_status(std::optional<Vec3> target,
       ? d("motion_takeoff_bootstrap_duration_s") : 0;
   if (motion_) {
     const auto m = motion_->report();
+    if (airborne_admission_enabled() && !airborne_observation_ && m.admission_generation &&
+        *m.admission_generation == motion_generation_ &&
+        (m.admission_goal_enu - m.admission_start_enu).norm() > 1e-6) {
+      p["motion_admission_generation"] = integer(*m.admission_generation);
+      p["motion_admission_sample_stamp_ns"] = integer(m.admission_sample_stamp_ns);
+    }
     append_motion_evidence(p, m);
     p["motion_publications"] = integer(motion_->publications());
   }

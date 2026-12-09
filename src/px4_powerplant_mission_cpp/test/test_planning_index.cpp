@@ -158,6 +158,44 @@ TEST(PlanningIndex, RandomClassificationChangesMatchFullOracle) {
   }
 }
 
+TEST(PlanningIndex, DenseLookupAndHashFallbackMatchFullOracle) {
+  // Large edit batches take the dense classification box; a far second block
+  // makes the box exceed its cell cap and forces the hash-set fallback.
+  for (const Key far : {Key{0, 0, 0}, Key{0, 5000, 5000}}) {
+    Keys free = cube(5), occupied;
+    for (const auto &k : cube(2))
+      free.insert(add(k, far));
+    auto index = PlanningIndex::update({}, free, occupied, free, .25, .35);
+    std::mt19937 random(9311);
+    std::uniform_int_distribution<int> coordinate(-6, 6), state(0, 2);
+    const Bounds whole{Key{-7, -7, -7}, Key{7, 5007, 5007}};
+    for (int iteration = 0; iteration < 20; ++iteration) {
+      Keys changed;
+      for (int edit = 0; edit < 150; ++edit) {
+        Key k{coordinate(random), coordinate(random), coordinate(random)};
+        if (edit % 5 == 0)
+          k = add(Key{k[0] / 3, k[1] / 3, k[2] / 3}, far);
+        const int value = state(random);
+        const bool old_free = free.count(k), old_occupied = occupied.count(k);
+        free.erase(k);
+        occupied.erase(k);
+        if (value == 1)
+          free.insert(k);
+        else if (value == 2)
+          occupied.insert(k);
+        if (old_free != bool(free.count(k)) ||
+            old_occupied != bool(occupied.count(k)))
+          changed.insert(k);
+      }
+      index = PlanningIndex::update(index, free, occupied, changed, .25, .35);
+      EXPECT_FALSE(index->stats().full_rebuild);
+      expect_oracle(*index, free, occupied, whole, .25, .35);
+    }
+    auto rebuilt = PlanningIndex::update({}, free, occupied, free, .25, .35);
+    expect_oracle(*rebuilt, free, occupied, whole, .25, .35);
+  }
+}
+
 TEST(PlanningIndex, SingleInteriorEditIsLocalAndOldWorkerSnapshotIsImmutable) {
   auto free = cube(10);
   Keys occupied;

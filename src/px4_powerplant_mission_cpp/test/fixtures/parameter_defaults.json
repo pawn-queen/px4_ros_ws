@@ -277,6 +277,10 @@
           "type": "string",
           "value": "/fmu/in/trajectory_setpoint"
         },
+        "attitude_setpoint_topic": {
+          "type": "string",
+          "value": "/fmu/in/vehicle_attitude_setpoint"
+        },
         "vehicle_command_topic": {
           "type": "string",
           "value": "/fmu/in/vehicle_command"
@@ -479,7 +483,11 @@
         },
         "explore_max_map_age_s": {
           "type": "double",
-          "value": 3.0
+          "value": 6.0
+        },
+        "return_deadline_s": {
+          "type": "double",
+          "value": 240.0
         },
         "explore_min_x_m": {
           "type": "double",

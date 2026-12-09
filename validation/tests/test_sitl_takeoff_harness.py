@@ -66,6 +66,19 @@ def test_only_gear_contact_on_audited_support_is_accepted(phase,stage,armed):
     assert r['passed'] and r['allowed_support_contact_count']==1
 
 
+@pytest.mark.parametrize('phase',['IDLE','START'])
+def test_disarmed_startup_ground_contact_is_startup_support(phase):
+    # stage4-r57: PX4 settling on the surveyed ground plane before arming is
+    # not an in-flight collision; it must not be counted as positive gear
+    # control either.
+    e=evidence();e.observe([row()])
+    r=e.result([state(phase=phase,stage='PX4_ASCENT',armed=0)])
+    assert r['unsafe_contact_count']==0
+    assert r['startup_support_contact_count']==1
+    assert r['allowed_support_contact_count']==0
+    assert r['checks']['no_unexpected_physical_contact']
+
+
 @pytest.mark.parametrize('change',[
     {'positions':[[0,0,.02]]}, {'collision2':'power_plant_env::link::collision'},
     {'topic':'/rotor','collision1':'x500_depth_0::rotor_0::blade'},

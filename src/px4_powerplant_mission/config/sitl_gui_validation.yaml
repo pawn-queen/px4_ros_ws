@@ -146,6 +146,10 @@ powerplant_voxel_mapper:
     miss_log_odds: -0.4
     occupied_log_odds_threshold: 0.0
     free_log_odds_threshold: -0.2
+    ground_filter_enabled: true
+    ground_plane_z_m: 0.0
+    ground_clearance_m: 0.08
+    surface_filter_enabled: true
     ray_clear_enabled: true
     publish_rate_hz: 1.0
     max_orientation_variance_rad2: 0.5
@@ -181,7 +185,7 @@ powerplant_voxel_mapper:
     - 0.0
     - 0.18
     pointcloud_frame: base_link
-    max_publish_points: 600000
+    max_publish_points: 1200000
     grid_z_min_m: 4.0
     grid_z_max_m: 6.0
     use_flight_height_grid_band: true
@@ -393,7 +397,7 @@ powerplant_offboard_mission:
     explore_max_duration_s: 300.0
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
-    explore_max_map_age_s: 3.0
+    explore_max_map_age_s: 6.0
     explore_clearance_radius_m: 0.35
     explore_max_search_radius_m: 10.0
     explore_sensor_range_m: 8.0
@@ -445,3 +449,5 @@ powerplant_offboard_mission:
     land_complete_height_m: 0.25
     land_complete_timeout_s: 20.0
     landing_confirm_dwell_s: 1.0
+    # Return global deadline (GLOSSARY): set once at RETURN entry, never extended.
+    return_deadline_s: 240.0

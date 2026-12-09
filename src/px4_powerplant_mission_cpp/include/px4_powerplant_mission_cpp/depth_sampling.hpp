@@ -1,9 +1,13 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include <vector>
 
@@ -11,6 +15,7 @@ namespace powerplant {
 struct DepthPixel {
   int x = 0, y = 0;
   float depth = 0;
+  int spacing_px = 1;
 };
 struct DepthSamplingConfig {
   bool adaptive = true;
@@ -88,8 +93,10 @@ inline DepthSamplingResult sample_depth(const cv::Mat &depth, double fx,
             split(x0, middle_y, middle_x, y1);
           if (middle_x < x1 && middle_y < y1)
             split(middle_x, middle_y, x1, y1);
-        } else
+        } else {
+          nearest.spacing_px = std::max(width, height);
           leaves.push_back(nearest);
+        }
       };
       if (config.adaptive)
         split(left, top, std::min(left + config.max_stride, depth.cols),
@@ -97,7 +104,7 @@ inline DepthSamplingResult sample_depth(const cv::Mat &depth, double fx,
       else {
         const float z = depth.at<float>(top, left);
         if (valid(z))
-          leaves.push_back({left, top, z});
+          leaves.push_back({left, top, z, config.max_stride});
       }
       if (!leaves.empty()) {
         // Preserve the closest observed obstacle from every coarse tile before
@@ -136,4 +143,76 @@ inline DepthSamplingResult sample_depth(const cv::Mat &depth, double fx,
   }
   return result;
 }
+
+struct DepthRaySupport {
+  double depth_limit_m = 0., depth_jump_m = 0., free_support_slope = 0.;
+  bool depth_edge = false;
+};
+
+// The organized input controls support between sampled beams. Measure how far
+// the pixel lies from a depth jump, invalid region or the image boundary. A
+// compact kernel may use less than this support, depending on its bandwidth.
+class DepthRayEdges {
+public:
+  DepthRayEdges(const cv::Mat &depth, const DepthSamplingConfig &config)
+      : depth_(depth), config_(config) {
+    cv::Mat interior(depth.size(), CV_8UC1, cv::Scalar(0));
+    for (int y = 1; y + 1 < depth.rows; ++y)
+      for (int x = 1; x + 1 < depth.cols; ++x) {
+        const float sample = depth.at<float>(y, x);
+        if (!valid(sample))
+          continue;
+        const auto adjacent = neighbors(x, y);
+        if (std::all_of(adjacent.begin(), adjacent.end(), [&](float z) {
+              return valid(z) && std::abs(z - sample) <= config.edge_threshold;
+            }))
+          interior.at<uint8_t>(y, x) = 255;
+      }
+    cv::distanceTransform(interior, distance_px_, cv::DIST_L1, 3);
+  }
+
+  DepthRaySupport at(const DepthPixel &pixel, double fx, double fy,
+                     double cx, double cy) const {
+    DepthRaySupport out;
+    out.depth_limit_m = pixel.depth;
+    for (float z : neighbors(pixel.x, pixel.y)) {
+      if (!valid(z))
+        continue;
+      const double jump = std::abs(double(z) - pixel.depth);
+      if (jump > config_.edge_threshold) {
+        out.depth_limit_m = std::min(out.depth_limit_m, double(z));
+        out.depth_jump_m = std::max(out.depth_jump_m, jump);
+      }
+    }
+    const double edge_distance = distance_px_.at<float>(pixel.y, pixel.x);
+    out.depth_edge = edge_distance == 0.;
+    // L1/sqrt(2) lower-bounds Euclidean pixel distance. Reserve a pixel for
+    // the raster boundary, then inscribe an angular cone in the remaining
+    // disk on the normalized pinhole image.
+    const double margin = std::max(0., edge_distance / std::sqrt(2.) - 1.) /
+                          std::max(fx, fy);
+    const double off_axis = std::hypot((pixel.x - cx) / fx, (pixel.y - cy) / fy);
+    const double sine = margin / (std::hypot(1., off_axis) *
+                                  std::hypot(1., off_axis + margin));
+    out.free_support_slope = sine / std::sqrt(1. - sine * sine);
+    return out;
+  }
+
+private:
+  const cv::Mat &depth_;
+  DepthSamplingConfig config_;
+  cv::Mat distance_px_;
+
+  bool valid(float z) const {
+    return std::isfinite(z) && z >= config_.min_range && z <= config_.max_range;
+  }
+
+  std::array<float, 4> neighbors(int x, int y) const {
+    constexpr float missing = std::numeric_limits<float>::quiet_NaN();
+    return {x > 0 ? depth_.at<float>(y, x - 1) : missing,
+            x + 1 < depth_.cols ? depth_.at<float>(y, x + 1) : missing,
+            y > 0 ? depth_.at<float>(y - 1, x) : missing,
+            y + 1 < depth_.rows ? depth_.at<float>(y + 1, x) : missing};
+  }
+};
 } // namespace powerplant

@@ -73,6 +73,25 @@ def test_limited_stage_requires_observation_and_actual_access_motion():
     assert good['passed'] and not good['full_flight_acceptance'] and not good['task_roi_complete']
 
 
+def test_first_waypoint_requires_paired_arrival_and_map_health():
+    phases = ['START', 'SAFE_TAKEOFF', 'HOVER_SCAN', 'EXPLORE']
+    events = [{'event': 'initial_scan_complete'}]
+    state = {'phase': 'EXPLORE', 'localization_ready': True}
+    target = {'sample_ns': 10, 'position': [2., 0., 5.]}
+    sample = {'sample_ns': 11, 'navigation': [2.1, 0., 5.], 'truth': [1.9, 0., 5.]}
+
+    def passes(row, healthy=True):
+        evidence = runner.first_waypoint_evidence(target, row, .25, True, healthy)
+        return runner.limited_stage_progress(
+            'first-waypoint', phases, events, state, first_waypoint=evidence)['passed']
+
+    assert passes(sample)
+    assert not passes({**sample, 'truth': [1.7, 0., 5.]})
+    assert not passes({**sample, 'sample_ns': 9})
+    assert not passes(sample, False)
+    assert not passes(None)
+
+
 def test_real_world_entrypoint_preserves_distinct_acceptance_scope(tmp_path):
     args=SimpleNamespace(scenario='powerplant',px4_root=tmp_path,image_chain_only=False,stop_after='scan')
     assert runner.scenario_world(args)==tmp_path/'Tools/simulation/gz/worlds/powerplant.sdf'
@@ -211,6 +230,23 @@ def test_sensor_profile_acceptance_rejects_native_load_labeled_cpu():
     assert not runner.sensor_profile_evidence(configured,{})['passed']
 
 
+def test_sensor_rate_advisory_reports_rate_without_gating():
+    configured={'configured_sensors':{'rgb':{'width':640,'height':360,'configured_update_rate_hz':30},
+        'depth':{'width':320,'height':240,'configured_update_rate_hz':30},
+        'lidar':{'horizontal':{'samples':'360'},'configured_update_rate_hz':15}}}
+    actual={name:{**dict(size),'unique_exposures':20,'observed_unique_exposure_rate_sim_hz':rate}
+        for name,size,rate in [('rgb',{'width':640,'height':360},30),
+            ('depth',{'width':320,'height':240},11.3),('lidar',{'range_samples':360},15)]}
+    strict=runner.sensor_profile_evidence(configured,actual)
+    assert not strict['passed'] and strict['advisory_checks']==[]
+    advisory=runner.sensor_profile_evidence(configured,actual,rate_advisory=True)
+    assert advisory['passed'] and not advisory['all_checks_passed']
+    assert not advisory['checks']['depth_exposure_rate_matches']
+    assert 'depth_exposure_rate_matches' in advisory['advisory_checks']
+    actual['depth'].update(width=640)
+    assert not runner.sensor_profile_evidence(configured,actual,rate_advisory=True)['passed']
+
+
 @pytest.mark.parametrize('renderer,confirmed',[
     ('D3D12 (NVIDIA GeForce RTX 5060 Laptop GPU)',True),
     ('llvmpipe (LLVM 20.1.2, 256 bits)',False)])
@@ -290,6 +326,8 @@ def test_takeoff_aabb_audit_only_zero_candidates_is_a_free_space_proof():
 
 def tiny_takeoff_scene(tmp_path):
     assets,world,_=locked_scene(tmp_path)
+    # The audited prism is +-4 m; keep the fixture obstacle outside it.
+    world.write_text(world.read_text().replace('<pose>4 0 0 0 0 0</pose>', '<pose>6 0 0 0 0 0</pose>'))
     folder=assets/'models/device'
     def write_stl(path,x):
         vertices=(x,-1,-1,x,1,-1,x,0,1)
@@ -306,7 +344,7 @@ def tiny_takeoff_scene(tmp_path):
     world.write_text(world.read_text().replace('</world>',extras+'</world>'))
     parameters={'takeoff_region_radius_m':1.5,'takeoff_region_height_m':6.2,'takeoff_height_m':5,
         'motion_body_radius_m':.5,'motion_body_z_min_m':-.06,'motion_body_z_max_m':.5,
-        'initial_scan_max_tilt_rad':.35,'explore_clearance_radius_m':.35}
+        'takeoff_ground_max_tilt_rad':.35,'explore_clearance_radius_m':.35}
     return assets,world,parameters,write_stl
 
 

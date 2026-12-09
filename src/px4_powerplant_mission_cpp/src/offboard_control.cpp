@@ -4,8 +4,13 @@ namespace powerplant {
 bool OffboardMissionNode::receipt_fresh(int64_t stamp, int64_t steady,
                                         double max_age) const {
   const int64_t current = ns(), monotonic = steady_ns();
-  return stamp > 0 && steady > 0 && current >= stamp && monotonic >= steady &&
-         (current - stamp) * 1e-9 <= max_age &&
+  // A lockstep publisher may stamp a sample marginally ahead of the local ROS
+  // clock. Accept the same bounded future skew the stamp checks use instead of
+  // treating a few milliseconds of lead as a stale message.
+  const int64_t future_skew =
+      int64_t(std::max(0.0, d("max_future_stamp_skew_s")) * 1e9);
+  return stamp > 0 && steady > 0 && current + future_skew >= stamp &&
+         monotonic >= steady && (current - stamp) * 1e-9 <= max_age &&
          (monotonic - steady) * 1e-9 <= max_age;
 }
 bool OffboardMissionNode::vehicle_fresh() const {
@@ -124,13 +129,11 @@ void OffboardMissionNode::reset_setpoint() {
   else
     slew_ = SlewState{};
 }
-void OffboardMissionNode::heartbeat() {
-  px4_msgs::msg::OffboardControlMode msg;
-  msg.position = true;
-  msg.timestamp = ns() / 1000;
-  heartbeat_pub_->publish(msg);
-}
 void OffboardMissionNode::setpoint(const Vec3 &p, double heading) {
+  // Attitude setpoints are published by the MotionRuntime control thread from
+  // the guarded command snapshot. Publishing here would be a second source of
+  // the same setpoint without the Offboard heartbeat and would race the
+  // executor-owned scan state, so the attitude scan stays on the motion path.
   px4_msgs::msg::TrajectorySetpoint msg;
   msg.position = {float(p.y()), float(p.x()), float(-p.z())};
   msg.velocity.fill(NAN);
@@ -293,6 +296,11 @@ std::pair<bool, std::string>
 OffboardMissionNode::safety_required(const Vec3 &target) {
   if (!motion_health_reason().empty())
     return {true, motion_health_reason()};
+  if (phase_ == Phase::Scan && airborne_observation_) {
+    if (!map_fresh())
+      return {true, "3D observed voxel map missing or stale"};
+    return {false, ""}; // The executor authorizes the complete scan sweep.
+  }
   if (phase_ == Phase::Takeoff || phase_ == Phase::Scan) {
     auto reason = takeoff_space_reason();
     return {!reason.empty(), reason};
@@ -300,12 +308,18 @@ OffboardMissionNode::safety_required(const Vec3 &target) {
   if (phase_ != Phase::Explore && phase_ != Phase::Target &&
       phase_ != Phase::Return)
     return {false, ""};
-  if (!map_fresh())
+  // The fallback landing leg (GLOSSARY) descends into the surveyed takeoff
+  // column, whose clearance was confirmed before takeoff and does not depend
+  // on the map. A stale map must not stop that certified descent (stage4-r25
+  // hung with permit=0 after the map went stale mid-return).
+  if (!map_fresh() && !return_retreat_to_column_)
     return {true, "3D observed voxel map missing or stale"};
-  if (waypoints_.empty())
+  if (waypoints_.empty() && !airborne_observation_)
     return {true, explore_wait_.empty() ? "waiting for known-free route"
                                         : explore_wait_};
-  if (!remaining_path_safe())
+  if (airborne_observation_ ?
+          !position_ || !path_is_known_free(planning_domain_map(), {*position_, target}, config()) :
+          !remaining_path_safe())
     return {true, "local 3D route entered unknown or occupied space"};
   if (phase_ != Phase::Target || !b("safety_stop_enabled") ||
       !avoidance_enabled() || !position_ || !grid_)

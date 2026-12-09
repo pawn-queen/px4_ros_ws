@@ -123,11 +123,27 @@ powerplant_voxel_mapper:
     miss_log_odds: -0.4
     occupied_log_odds_threshold: 0.0
     free_log_odds_threshold: -0.2
+    # Cut off raw returns at z=0.08 m before quantizing to 0.25 m voxels.
+    ground_filter_enabled: true
+    ground_plane_z_m: 0.0
+    ground_clearance_m: 0.08
+    surface_filter_enabled: true
+    surface_min_radius_m: 0.06
+    surface_max_radius_m: 2.0
+    surface_radius_multiplier: 2.8
+    surface_min_span_m: 0.04
+    surface_cloud_angle_step_rad: 0.017453292519943295
+    surface_cloud_max_points: 12000
+    occupancy_evidence_half_life_s: 1.0
+    occupancy_confirmation_log_odds: 1.35
+    occupancy_ambiguous_hit_weight: 0.65
+    occupancy_isolated_hit_weight: 0.35
     ray_clear_enabled: true
     publish_rate_hz: 2.0
     max_orientation_variance_rad2: 0.5
     depth_fusion_rate_hz: 3.0
     lidar_fusion_rate_hz: 3.0
+    cloud_fusion_rate_hz: 3.0
     # Native mapper: maximum adaptive tile size; Python reference: fixed stride.
     depth_stride_px: 16
     depth_adaptive_sampling_enabled: true
@@ -329,6 +345,9 @@ powerplant_offboard_mission:
     initial_scan_yaw_dwell_s: 0.3
     initial_scan_yaw_tolerance_rad: 0.12
     initial_scan_max_tilt_rad: 0.35
+    # Ground-contact takeoff/landing support cone stays at 20 deg; the
+    # airborne swing scan uses initial_scan_max_tilt_rad (40 deg).
+    takeoff_ground_max_tilt_rad: 0.35
     initial_scan_max_tilt_variance_rad2: 0.5
     initial_scan_max_speed_mps: 0.35
     initial_scan_max_hover_yaw_rate_radps: 0.12
@@ -373,7 +392,7 @@ powerplant_offboard_mission:
     # Separate task deadline starts at first EXPLORE; zero uses global flight budget only.
     explore_task_duration_s: 0.0
     explore_min_replan_interval_s: 1.0
-    explore_max_map_age_s: 3.0
+    explore_max_map_age_s: 6.0
     explore_clearance_radius_m: 0.35
     explore_max_search_radius_m: 10.0
     explore_sensor_range_m: 8.0
@@ -420,3 +439,5 @@ powerplant_offboard_mission:
     land_complete_height_m: 0.25
     land_complete_timeout_s: 20.0
     landing_confirm_dwell_s: 1.0
+    # Return global deadline (GLOSSARY): set once at RETURN entry, never extended.
+    return_deadline_s: 240.0

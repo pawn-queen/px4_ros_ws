@@ -148,6 +148,99 @@ struct RoiMissionTestAccess {
     n.reset_roi_task();
     EXPECT_DOUBLE_EQ(n.roi_access_elapsed_s_,0);
   }
+  static void proactive_access_after_stall() {
+    OffboardMissionNode n;
+    fill(n);
+    n.active_ = true;
+    n.phase_ = Phase::Explore;
+    (void)n.task_roi();
+    const auto rev = n.task_roi_revision_;
+    n.roi_unknown_remaining_ = 100;
+    n.roi_count_revision_ = rev;
+    n.roi_mode_ = TaskRoiMode::Work;
+    n.roi_progress_stamp_ns_ = n.ns() - 31000000000LL;
+    EXPECT_EQ(n.config().roi_mode, TaskRoiMode::Access);
+    n.roi_progress_stamp_ns_ = n.ns() - 1000000000LL;
+    EXPECT_EQ(n.config().roi_mode, TaskRoiMode::Work);
+    n.roi_mode_ = TaskRoiMode::Access;
+    n.roi_unknown_remaining_ = 0;
+    n.roi_progress_stamp_ns_ = n.ns() - 31000000000LL;
+    EXPECT_EQ(n.config().roi_mode, TaskRoiMode::Work);
+  }
+  static void roi_count_progress_clock() {
+    OffboardMissionNode n;
+    fill(n);
+    (void)n.task_roi();
+    const auto rev = n.task_roi_revision_;
+    n.roi_unknown_remaining_ = 100;
+    n.roi_count_revision_ = rev;
+    n.roi_progress_stamp_ns_ = n.ns() - 5000000000LL;
+    n.roi_progress_count_ = 100;
+    const auto old = n.roi_progress_stamp_ns_;
+    n.record_roi_count(100, rev);
+    EXPECT_EQ(n.roi_progress_stamp_ns_, old);
+    n.record_roi_count(90, rev);
+    EXPECT_GT(n.roi_progress_stamp_ns_, old);
+    n.record_roi_count(0, rev);
+    EXPECT_EQ(n.roi_progress_stamp_ns_, 0);
+    n.record_roi_count(80, rev);
+    EXPECT_GT(n.roi_progress_stamp_ns_, 0);
+    // A one-voxel change in a large ROI is not measurable progress; only a
+    // >=1% reduction advances the stall clock.
+    n.roi_unknown_remaining_ = 1000;
+    n.roi_count_revision_ = rev;
+    n.roi_progress_count_ = 1000;
+    n.roi_progress_stamp_ns_ = n.ns() - 5000000000LL;
+    const auto before_small = n.roi_progress_stamp_ns_;
+    n.record_roi_count(999, rev);
+    EXPECT_EQ(n.roi_progress_stamp_ns_, before_small);
+    n.record_roi_count(990, rev);
+    EXPECT_GT(n.roi_progress_stamp_ns_, before_small);
+  }
+  static void roi_corridor_is_additional_declared_evidence() {
+    OffboardMissionNode n;
+    fill(n);
+    n.px4_takeoff_anchor_ = Vec3(50, 50, 5);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("safe_region_enabled", true)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_enabled", true)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_min_x_m", 5.0)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_max_x_m", 6.0)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_min_y_m", -1.0)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_max_y_m", 1.0)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_min_z_m", -1.0)).successful);
+    ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("roi_corridor_max_z_m", 1.0)).successful);
+    const auto region = n.declared_safe_region();
+    ASSERT_TRUE(region);
+    EXPECT_EQ(region->additional.size(), 1u);
+    EXPECT_TRUE(region->contains(Vec3(55, 50, 5), Vec3(55.1, 50.1, 5.1)));
+    EXPECT_FALSE(region->contains(Vec3(58, 58, 5), Vec3(58.1, 58.1, 5.1)));
+  }
+  static void bottleneck_probe_requires_access_and_attempts() {
+    OffboardMissionNode n;
+    fill(n);
+    n.roi_mode_ = TaskRoiMode::Access;
+    n.roi_access_elapsed_s_ = 31.;
+    n.roi_bottleneck_cells_.clear();
+    n.roi_bottleneck_observed_.clear();
+    n.roi_bottleneck_attempts_ = 0;
+    EXPECT_TRUE(n.config().roi_bottleneck_probe);
+    n.roi_access_elapsed_s_ = 29.;
+    EXPECT_FALSE(n.config().roi_bottleneck_probe);
+    n.roi_access_elapsed_s_ = 31.;
+    n.roi_bottleneck_attempts_ = 3;
+    EXPECT_FALSE(n.config().roi_bottleneck_probe);
+  }
+  static void bottleneck_targets_reach_planner_config() {
+    OffboardMissionNode n;
+    fill(n);
+    const Keys targets{{1, 2, 3}, {4, 5, 6}};
+    n.roi_bottleneck_cells_ = targets;
+    const Keys excluded{{7, 8, 9}};
+    n.roi_bottleneck_exclude_ = excluded;
+    const auto c = n.config();
+    EXPECT_EQ(c.roi_bottleneck_targets, targets);
+    EXPECT_EQ(c.roi_bottleneck_exclude, excluded);
+  }
   static void bounded_access_region() {
     OffboardMissionNode n;
     n.home_ = Vec3(60,-20,.1);
@@ -166,4 +259,9 @@ TEST(TaskRoiMission, ParametersAreValidatedAtomicallyAndOnlyInIdle) { RoiMission
 TEST(TaskRoiMission, ColumnChangesRetireOldWorkerAuthorization) { RoiMissionTestAccess::column_change_retires_plan_context(); }
 TEST(TaskRoiMission, AccessTimeIsCumulativeAndTimeoutInitiatesReturn) { RoiMissionTestAccess::access_budget_is_cumulative(); }
 TEST(TaskRoiMission, AccessRegionIsHomeRoiUnionWithExplicitMargin) { RoiMissionTestAccess::bounded_access_region(); }
+TEST(TaskRoiMission, ProactiveAccessEntersAfterRoiProgressStalls) { RoiMissionTestAccess::proactive_access_after_stall(); }
+TEST(TaskRoiMission, RoiProgressClockMovesOnlyOnMeasurableDecrease) { RoiMissionTestAccess::roi_count_progress_clock(); }
+TEST(TaskRoiMission, BottleneckTargetsReachPlannerConfig) { RoiMissionTestAccess::bottleneck_targets_reach_planner_config(); }
+TEST(TaskRoiMission, BottleneckProbeRequiresAccessAndAttempts) { RoiMissionTestAccess::bottleneck_probe_requires_access_and_attempts(); }
+TEST(TaskRoiMission, RoiCorridorIsAdditionalDeclaredEvidence) { RoiMissionTestAccess::roi_corridor_is_additional_declared_evidence(); }
 } // namespace powerplant

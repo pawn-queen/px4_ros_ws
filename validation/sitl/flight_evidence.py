@@ -83,7 +83,8 @@ def stopping_evidence(rows, stop_speed, maximum_gap_s):
         'stop_speed_limit_mps':stop_speed,'episodes':episodes,
         'scope':'sampled physical stopping evidence; not a continuous swept-body certificate or trigger-to-actuator latency proof'}
 
-def physical_flight_evidence(navigation, truth, statuses, parameters):
+def physical_flight_evidence(navigation, truth, statuses, parameters,
+                             takeoff_hover_s=2.0):
     """Require actual height and stopped return before the LANDING transition.
 
     Samples are paired by exposure time with bounded interpolation intervals;
@@ -165,7 +166,7 @@ def physical_flight_evidence(navigation, truth, statuses, parameters):
             'maximum_truth_distance_m':max((_norm(_sub(r['truth'],target_truth)) for r in best),default=None),
             'maximum_navigation_speed_mps':max((r['navigation_speed_mps'] for r in best),default=None),
             'maximum_truth_speed_mps':max((r['truth_speed_mps'] for r in best),default=None)}
-    takeoff=interval(('SAFE_TAKEOFF','HOVER_SCAN'),2.,takeoff_nav,takeoff_truth,
+    takeoff=interval(('SAFE_TAKEOFF','HOVER_SCAN'),float(takeoff_hover_s),takeoff_nav,takeoff_truth,
         float(parameters.get('px4_takeoff_arrival_tolerance_m',.2)) if parameters.get('px4_takeoff_enabled') is True else None)
     returned=interval(('RETURN_HOME',),.3,return_nav,return_truth)
     returned['landing_followed_stopped_return']=bool(first_landing and returned['end_sample_ns'] and returned['end_sample_ns']<first_landing)

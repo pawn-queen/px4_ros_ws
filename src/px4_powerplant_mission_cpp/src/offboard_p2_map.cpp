@@ -8,7 +8,18 @@ void OffboardMissionNode::schedule_map_commit() {
     map_committer_.retire(std::move(old));
   maps_.index_clearance_radius_m = d("explore_clearance_radius_m");
   auto request = maps_.make_commit_request(s("map_frame"), ns(), steady_ns());
-  if (!request) return;
+  if (!request) {
+    // A snapshot that exceeds max_publish_points is marked incomplete and is
+    // never adopted; without this diagnostic the map simply stops updating
+    // and the vehicle sees only "map missing or stale" (stage4-r36: the
+    // observed map crossed the 600k cap at 383 s).
+    if (maps_.status && (*maps_.status)["observed_voxels_complete"].isBool() &&
+        !(*maps_.status)["observed_voxels_complete"].asBool())
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "observed voxel snapshot incomplete (map exceeds max_publish_points); "
+          "map will not refresh");
+    return;
+  }
   if (map_job_epoch_ == request->source_epoch &&
       map_job_sequence_ == request->source_sequence &&
       map_job_stamp_ == request->source_stamp &&
@@ -24,6 +35,8 @@ void OffboardMissionNode::schedule_map_commit() {
 }
 
 void OffboardMissionNode::consume_map_commit() {
+  if (auto rays = map_committer_.take_rays())
+    maps_.adopt_ray_evidence(std::move(*rays));
   auto result = map_committer_.take();
   if (!result) return;
   maps_.index_clearance_radius_m = d("explore_clearance_radius_m");
@@ -47,5 +60,21 @@ void OffboardMissionNode::consume_map_commit() {
   // After adoption this object contains the previous geometry and delta log;
   // after rejection it contains the unused result. Both retire off-thread.
   map_committer_.retire(std::move(result->decoded));
+  schedule_ray_commit();
+}
+
+void OffboardMissionNode::schedule_ray_commit() {
+  for (auto it = ray_clouds_.rbegin(); it != ray_clouds_.rend(); ++it) {
+    auto request = maps_.make_ray_request(*it, s("map_frame"));
+    if (!request)
+      continue;
+    if (ray_job_ && ray_job_->match.epoch == request->match.epoch &&
+        ray_job_->match.sequence == request->match.sequence &&
+        ray_job_->cloud == request->cloud)
+      return;
+    ray_job_ = *request;
+    map_committer_.submit_rays(std::move(*request));
+    return;
+  }
 }
 } // namespace powerplant

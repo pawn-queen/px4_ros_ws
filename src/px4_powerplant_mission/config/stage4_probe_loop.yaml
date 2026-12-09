@@ -1,0 +1,149 @@
+# Issue #46 stage 4, ADR-0005 revision 4: restricted-sensor evidence
+# aggregation (single-line lidar + one depth camera). SITL experiment only.
+# r4 attitude-scan check: same as stage4_restricted_sensor.yaml, but the
+# certified 0.5 m descent is disabled so a rejected first leg falls through
+# to the attitude sweep (descent -> scan action -> observation -> sweep).
+# Safe region checked against the powerplant collision truth (no intersection
+# for anchor ~[-0.03,-0.03,4.98]; 0.5 m below its floor touches geometry).
+powerplant_voxel_mapper:
+  ros__parameters:
+    camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    lidar_translation_flu:
+    - 0.0
+    - 0.0
+    - 0.42
+    lidar_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    # Viewpoint keyframes: 24 depth keyframes x 640 rays (15 deg apart) keep a
+    # full initial rotation; 24 x 640 x 2 sensors = 30720 <= 32768.
+    ray_evidence_max_frames_per_sensor: 24
+    ray_evidence_max_rays_per_frame: 640
+    ray_evidence_depth_view_angle_deg: 15.0
+    # The 12-step initial rotation takes ~55 s; keep its keyframes.
+    ray_evidence_max_age_s: 60.0
+powerplant_offboard_mission:
+  ros__parameters:
+    px4_timestamp_domain: ros
+    motion_model_configured: true
+    motion_rounded_envelope_enabled: true
+    motion_takeoff_bootstrap_height_m: 0.02
+    motion_takeoff_bootstrap_duration_s: 4.5
+    motion_tracking_position_tolerance_m: 0.1
+    motion_tracking_certificate_margin_m: 0.2
+    motion_admission_navigation_age_s: 0.6
+    motion_tracking_soft_guard_enabled: true
+    # stage4-r88: the strict return planner can run ~14 s on the large map when
+    # the executed corridor is unusable. The vehicle holds meanwhile; let the
+    # HOLD tolerate that block instead of latching MOTION_NAVIGATION_STALE.
+    motion_navigation_stale_wait_s: 20.0
+    prediction_probe_enabled: true
+    prediction_probe_selection_enabled: true
+    prediction_probe_candidate_limit: 8
+    prediction_probe_scan_attempt_limit: 2
+    prediction_probe_cell_threshold: 0.2
+    # Stage4-r27: SITL failure cells are unknown pockets with no free corridor,
+    # so require their own free ray evidence instead of BFS connectivity.
+    prediction_allow_disconnected_free_evidence: true
+    # Stage4-r27: EXPLORE tracking legs certify the actual body sweep plus the
+    # measured tracking error; HOLD and every other phase keep the full stop
+    # certificate.
+    motion_nominal_sweep_margin_m: 0.05
+    takeoff_response_sync_enabled: false
+    takeoff_transition_budget_enabled: false
+    motion_body_radius_m: 0.5
+    motion_body_z_min_m: -0.06
+    motion_body_z_max_m: 0.5
+    motion_airborne_body_radius_m: 0.49
+    motion_airborne_body_z_min_m: -0.184
+    motion_airborne_body_z_max_m: 0.489
+    motion_attitude_scan_enabled: true
+    motion_attitude_scan_max_deg: 40.0
+    motion_attitude_scan_view_half_fov_deg: 25.0
+    # Fore-aft swing scan (GLOSSARY): r4 showed a static 10 deg offset cannot
+    # stay inside the tracking certificate. This profile exercises the swing.
+    motion_swing_scan_enabled: true
+    # Practical cap: 40 deg single-sided (80 deg total). The navigation health
+    # tilt gate (initial_scan_max_tilt_rad) is raised to match; the x500 thrust
+    # margin (hover throttle ~0.746) saturates beyond ~42 deg.
+    motion_swing_scan_max_amplitude_m: 0.75
+    # x500 SITL hover throttle from the stage4-r2 ulog hover_thrust_estimate.
+    motion_attitude_scan_hover_thrust: 0.746
+    initial_scan_max_tilt_rad: 0.7
+    # Ground-contact takeoff/landing support cone stays at 20 deg; the
+    # airborne swing scan uses initial_scan_max_tilt_rad (40 deg).
+    takeoff_ground_max_tilt_rad: 0.35
+    # The 40 deg sweep is 16 segments (~55 s) followed by the depth-heading
+    # rotation and first-leg check, so it outgrows the 100 s initial-scan
+    # deadline (stage4-r22 returned home without exploring). stage4-r42 A/B
+    # relaxation: 180 -> 300 s to give the single first-leg probe room to retry
+    # and to keep the forced sweep from consuming the departure budget.
+    initial_scan_timeout_s: 300.0
+    camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    rgb_camera_translation_flu:
+    - 0.13233
+    - 0.0
+    - 0.26078
+    rgb_camera_rotation_rpy_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    prediction_probe_model: ray_kernel
+    prediction_ray_free_bandwidth_voxels: 2.0
+    prediction_ray_hit_bandwidth_voxels: 1.0
+    prediction_ray_view_weight: 8.0
+    prediction_ray_max_age_s: 60.0
+    prediction_ray_cross_sensor_views: true
+    prediction_ray_frame_weight: 0.25
+    prediction_ray_frame_cap: 4
+    prediction_ray_frame_interval_s: 0.2
+    prediction_ray_lidar_vertical_voxels: 1
+    prediction_ray_lidar_vertical_weight: 0.5
+    prediction_ray_safe_region_prior: true
+    prediction_calibration_log_enabled: true
+    # stage4-r45: the fast path bypassed the full-coverage gate and committed
+    # to weak early legs (r48/r49: 0.49 m lateral). Keep the coverage gate and
+    # retry the planner probe at successive headings instead; require a
+    # meaningful first leg, but allow a shorter step only for a bounded re-probe.
+    first_leg_fast_path_enabled: false
+    # stage4-r54 control: 0 restores R42's first-leg selection (no hard
+    # minimum); the planner's own minimum_leg still applies.
+    first_leg_min_departure_m: 0.0
+    # stage4-r56: a frontier first leg must make horizontal progress; reject
+    # the r55 0.07 m horizontal / 0.23 m descent departure.
+    first_leg_min_horizontal_m: 0.5
+    # stage4-r42 A/B relaxation: keep the remaining route to the selected
+    # viewpoint across local 2 m legs instead of re-selecting a new frontier
+    # every stop (stage4-r40 selected 7, observed 0).
+    explore_rolling_continuation_enabled: true
+    # stage4-r83: rank EXPLORE outbound candidates with the nominal swept
+    # envelope used by evidence() and the executor. The initial scan keeps its
+    # strict ranking and departure certificates (R84).
+    explore_nominal_outbound_ranking_enabled: true
+    safe_region_enabled: true
+    safe_region_min_x_m: -6.0
+    safe_region_max_x_m: 12.0
+    safe_region_min_y_m: -8.0
+    safe_region_max_y_m: 8.0
+    safe_region_min_z_m: -3.0
+    safe_region_max_z_m: 2.0
+    initial_scan_descent_m: 0.5
+    # SITL scan validation only: the powerplant scenario authorizes the first
+    # leg, so the rejected-leg sweep never runs. Force the sweep to exercise
+    # the fore-aft swing scan.
+    initial_scan_force_attitude_sweep: true

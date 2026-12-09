@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 PARAMETERS = ("takeoff_region_radius_m", "takeoff_region_height_m", "takeoff_height_m",
               "motion_body_radius_m", "motion_body_z_min_m", "motion_body_z_max_m",
-              "initial_scan_max_tilt_rad", "explore_clearance_radius_m")
+              "takeoff_ground_max_tilt_rad", "explore_clearance_radius_m")
 
 
 def parameter_fingerprint(parameters):
@@ -73,20 +73,33 @@ def triangle_component_seed_audit(triangles, seed):
         "method":"exact-coordinate connectivity; seed strictly exterior to every component AABB"}
 
 
-def audit_takeoff_domain(world, models, parameters, home=(0.0,0.0,0.1), *, evidence_min_z_m=.04):
+# The audited region is bounded by this prism: columns, body sweeps and scene
+# meshes are only proven inside it. +-4 m covers the 3.0 m operating column the
+# mission chain needs (strict stop box + drift + scan translation) with the
+# 0.5 m body radius; it was +-2 m when only a 1.5 m column was contemplated.
+EVIDENCE_PRISM_HALF_WIDTH_M = 4.0
+EVIDENCE_PRISM_MAX_Z_M = 6.3
+
+
+def audit_takeoff_domain(world, models, parameters, home=(0.0,0.0,0.1), *,
+                         evidence_min_z_m=.04, evidence_half_width_m=EVIDENCE_PRISM_HALF_WIDTH_M):
     import numpy as np
     world,models=Path(world).resolve(),Path(models).resolve()
     values,parameters_hash=parameter_fingerprint(parameters)
-    if not math.isfinite(evidence_min_z_m) or not 0 <= evidence_min_z_m < 6.3:
+    if not math.isfinite(evidence_min_z_m) or not 0 <= evidence_min_z_m < EVIDENCE_PRISM_MAX_Z_M:
         raise RuntimeError("invalid audited above-ground lower height")
-    minimum=np.array([-2.,-2.,evidence_min_z_m]);maximum=np.array([2.,2.,6.3])
+    if (not math.isfinite(evidence_half_width_m)
+            or not 1. <= evidence_half_width_m <= 32.):
+        raise RuntimeError("invalid audited prism half width")
+    minimum=np.array([-evidence_half_width_m,-evidence_half_width_m,evidence_min_z_m])
+    maximum=np.array([evidence_half_width_m,evidence_half_width_m,EVIDENCE_PRISM_MAX_Z_M])
     home=np.asarray(home,dtype=float)
     if home.shape!=(3,) or not np.isfinite(home).all(): raise RuntimeError("invalid takeoff home")
     radius,height=values["takeoff_region_radius_m"],values["takeoff_region_height_m"]
     checks={"positive_operating_column":radius>0 and height>0 and values["takeoff_height_m"]>0,
         "nominal_body_parameters_valid":values["motion_body_radius_m"]>0
             and values["motion_body_z_min_m"]<values["motion_body_z_max_m"]
-            and values["initial_scan_max_tilt_rad"]>=0 and values["explore_clearance_radius_m"]>=0,
+            and values["takeoff_ground_max_tilt_rad"]>=0 and values["explore_clearance_radius_m"]>=0,
         "operating_column_contained":bool(np.all(home[:2]-radius>=minimum[:2]-1e-10)
             and np.all(home[:2]+radius<=maximum[:2]+1e-10)
             and home[2]>=minimum[2]-1e-10 and home[2]+height<=maximum[2]+1e-10),
@@ -226,7 +239,7 @@ def generate_ground_support_model(world, models, body_audit, parameters,
         if actual!=digest:
             raise RuntimeError(f"body SDF changed since support audit: {path}")
         source_hashes[str(path)]=actual
-    alpha=float(parameters["initial_scan_max_tilt_rad"])
+    alpha=float(parameters["takeoff_ground_max_tilt_rad"])
     if not math.isfinite(alpha) or alpha < 0 or alpha>float(audit.get("total_tilt_bound_rad",-1)):
         raise RuntimeError("support tilt exceeds the audited body envelope")
     env={**os.environ,"SDF_PATH":os.pathsep.join((str(models),os.environ.get("SDF_PATH", "")))}

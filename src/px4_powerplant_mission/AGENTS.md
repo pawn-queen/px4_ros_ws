@@ -17,5 +17,5 @@
 ## 修改与交付
 
 - 新增或改名节点时同步检查 `setup.py`、launch 和 YAML；新增运行资源时检查 `setup.py` 的 `data_files`。
-- 修改话题、参数、任务阶段或操作步骤时同步更新 `README.md`。YOLO 推理依赖单列于 `requirements-yolo.txt`；工作区构建使用系统 Python。
+- 修改话题、参数、任务阶段或操作步骤时同步更新 `README.md`。YOLO 推理依赖单列于 `requirements-yolo.txt`；工作区构建与 ROS 测试在 HP 主工作树执行，见 [远端构建与测试](../../docs/agents/workflows/remote-build-test.md)，本机只跑纯计算单测。
 - 按 [改动与验证流程](../../docs/agents/workflows/change-and-verify.md) 做最小相关验证，并在交付时说明运行的命令、结果，以及未做的仿真验证。

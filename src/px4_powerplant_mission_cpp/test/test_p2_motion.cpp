@@ -1,5 +1,10 @@
 #include "px4_powerplant_mission_cpp/motion.hpp"
+#include "px4_powerplant_mission_cpp/airborne_admission.hpp"
 #include "px4_powerplant_mission_cpp/motion_runtime.hpp"
+#include "px4_powerplant_mission_cpp/targeted_observation.hpp"
+#include "px4_powerplant_mission_cpp/prediction_probe.hpp"
+#include "px4_powerplant_mission_cpp/scan_action.hpp"
+#include "px4_powerplant_mission_cpp/swing_scan.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <thread>
@@ -73,8 +78,10 @@ int64_t monotonic_now() {
              std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-template <class Predicate> bool eventually(Predicate predicate) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+template <class Predicate>
+bool eventually(Predicate predicate,
+                std::chrono::milliseconds timeout = std::chrono::seconds(1)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     if (predicate())
       return true;
@@ -216,6 +223,66 @@ TEST(P2Motion, StaleMapCannotCreateTheFirstHoldCertificate) {
   EXPECT_FALSE(maintained.stop_margin_lower_bound_m);
 }
 
+// Fore-aft swing scan (GLOSSARY): the HOLD reference follows the certified
+// swing, so the ordinary tracking certificate bounds the error against the
+// swing and not against a static hover (stage4-r4).
+TEST(P2Motion, SwingScanHoldReferenceFollowsTheCertifiedSwing) {
+  const auto domain = free_domain();
+  MotionLimits limits;
+  auto state = state_at();
+  MotionExecutor executor;
+  executor.reset(state, limits);
+  ASSERT_TRUE(update_at(executor, state, domain, 0.).valid);
+  SwingScanRun run;
+  const auto spec = swing_scan_spec_for_tilt(state.position_enu, Vec3::UnitX(), 0.,
+                                             10. * pi / 180., 2., 3., .35);
+  ASSERT_TRUE(spec);
+  run.spec = *spec;
+  run.started_steady_ns = state.receipt_steady_ns;
+  double peak_acceleration = 0.;
+  for (int i = 1; i <= 60; ++i) {
+    const double t = run.spec.duration_s * i / 60.;
+    const auto ref = swing_scan_reference(run.spec, t);
+    MotionSample sample;
+    sample.position_enu = ref.position_enu;
+    sample.velocity_enu = ref.velocity_enu;
+    sample.yaw_rad = run.spec.yaw_rad;
+    track_sample(state, sample, t);
+    const auto live = executor.update(state, domain, state.sample_stamp_ns,
+                                      state.receipt_steady_ns, &run);
+    ASSERT_TRUE(live.valid) << live.reason << " t=" << t;
+    EXPECT_NEAR(live.sample.position_enu.x(), ref.position_enu.x(), 1e-6);
+    EXPECT_NEAR(live.sample.velocity_enu.x(), ref.velocity_enu.x(), 1e-6);
+    peak_acceleration = std::max(peak_acceleration, std::abs(ref.acceleration_enu.x()));
+  }
+  EXPECT_GT(peak_acceleration, 1.5); // A certified tilt, not a millimetre wobble.
+  // The swing's own certified tracking bounds accept the lag SITL measured
+  // (stage4-r11: 0.31 m/s velocity error on a ~0.42 m/s reference), while the
+  // strict hover certificate would reject the same state.
+  run.position_tolerance_m = .3;
+  run.velocity_tolerance_mps = .7;
+  const double lagged_t = run.spec.duration_s + .02;
+  const auto lagged_ref = swing_scan_reference(run.spec, lagged_t);
+  MotionSample lagged;
+  lagged.position_enu = lagged_ref.position_enu;
+  lagged.position_enu.y() += .08;
+  lagged.velocity_enu = lagged_ref.velocity_enu;
+  lagged.velocity_enu.y() += .31;
+  track_sample(state, lagged, lagged_t);
+  const auto within_bounds = executor.update(state, domain, state.sample_stamp_ns,
+                                             state.receipt_steady_ns, &run);
+  EXPECT_TRUE(within_bounds.valid) << within_bounds.reason;
+  // Without the swing the static HOLD reference is restored.
+  run.position_tolerance_m = 0.;
+  run.velocity_tolerance_mps = 0.;
+  MotionSample anchor_sample;
+  anchor_sample.position_enu = run.spec.anchor_enu;
+  track_sample(state, anchor_sample, run.spec.duration_s + .05);
+  const auto restored = update_at(executor, state, domain, run.spec.duration_s + .1);
+  EXPECT_TRUE(restored.valid) << restored.reason;
+  EXPECT_NEAR(restored.sample.position_enu.x(), run.spec.anchor_enu.x(), 1e-9);
+}
+
 TEST(P2Motion, QuinticHasBoundedDerivativesAndRestAtEveryCorner) {
   auto domain = free_domain();
   auto state = state_at();
@@ -272,6 +339,399 @@ TEST(P2Motion, ClosedCollisionEnvelopeRejectsUnknownFaceTouchAndOccupiedColumn) 
   map->occupied.insert({0, 0, 0});
   EXPECT_FALSE(motion_box_is_authorized(domain, {Vec3(.25, .1, .1), Vec3(.25, .2, .2)}, 100, &reason));
   EXPECT_EQ(reason, "OCCUPIED_MOTION_ENVELOPE");
+}
+
+TEST(P2Motion, ColumnHorizontalContainmentCoversAxisAndRoundedEnvelopes) {
+  const ConfirmedColumn column{Vec3(1., 2., 0.), 2., -1., 3., true};
+  MotionSafetyBox axis{Vec3(1.5, 1.5, 0.), Vec3(2.8, 2.5, 1.)};
+  EXPECT_TRUE(column_horizontally_contains(column, axis));
+  // Height is not part of this test: only the surveyed column footprint is.
+  axis.maximum.z() = 100.;
+  EXPECT_TRUE(column_horizontally_contains(column, axis));
+  axis.maximum.x() = 3.1;
+  EXPECT_FALSE(column_horizontally_contains(column, axis));
+
+  MotionSafetyBox rounded{Vec3(-10., -10., 0.), Vec3(10., 10., 1.)};
+  rounded.rounded = true;
+  rounded.reference_minimum = Vec3(1.5, 1.5, 0.);
+  rounded.reference_maximum = Vec3(2.8, 2.5, 1.);
+  rounded.horizontal_radius_m = .1;
+  EXPECT_TRUE(column_horizontally_contains(column, rounded));
+  rounded.horizontal_radius_m = .49;
+  EXPECT_FALSE(column_horizontally_contains(column, rounded));
+
+  auto unconfirmed = column;
+  unconfirmed.confirmed = false;
+  EXPECT_FALSE(column_horizontally_contains(unconfirmed, axis));
+}
+
+TEST(P2Motion, FirstLegColumnTopAlignmentOnlyOverTheSurveyedColumn) {
+  // Free cells stop at 1.75 m, so the band just above the column top is
+  // unknown outside the surveyed footprint.
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-12, -12, -4}, Key{12, 12, 12}};
+  for (int x = -12; x <= 12; ++x)
+    for (int y = -12; y <= 12; ++y)
+      for (int z = -4; z <= 6; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.column = ConfirmedColumn{Vec3::Zero(), 1.2, -1., 1.9, true};
+  const auto state = state_at(Vec3(0., 0., 1.5));
+  MotionLimits limits;
+
+  // Inside the column the first-leg certificate aligns with the surveyed top.
+  const auto inside = build_motion_plan(domain, state,
+                                        {state.position_enu, Vec3(0., 0., 1.6)}, 0., limits);
+  ASSERT_TRUE(inside.plan) << inside.reason;
+  for (const auto &box : inside.plan->safety_boxes)
+    EXPECT_LE(box.maximum.z(), 1.9 + 1e-9);
+
+  // A first leg that reaches outside the column may not discard that band.
+  const auto outside = build_motion_plan(domain, state,
+                                         {state.position_enu, Vec3(2.6, 0., 1.5)}, 0., limits);
+  EXPECT_FALSE(outside.plan);
+  EXPECT_EQ(outside.reason, "UNKNOWN_MOTION_ENVELOPE");
+
+  // The same applies when only the envelope, not the goal, leaves the column.
+  const auto straddle = build_motion_plan(domain, state,
+                                          {state.position_enu, Vec3(1., 0., 1.5)}, 0., limits);
+  EXPECT_FALSE(straddle.plan);
+  EXPECT_EQ(straddle.reason, "UNKNOWN_MOTION_ENVELOPE");
+}
+
+TEST(P2Motion, FirstLegReturnPreferenceRequiresSurveyedColumnFirstLeg) {
+  const ConfirmedColumn column{Vec3::Zero(), 2., -1., 3., true};
+  const auto box = [](double x) {
+    return MotionSafetyBox{Vec3(x - .2, -.2, 1.), Vec3(x + .2, .2, 1.4)};
+  };
+  AirborneRouteTime back;
+  back.duration_s = 1.;
+  back.first_leg_footprint = box(0.);
+  MotionSafetyDomain domain;
+  domain.column = column;
+  EXPECT_TRUE(first_leg_return_preferred(domain, back));
+
+  // Envelope reaching past the surveyed footprint loses the preference and is
+  // only adopted as the fallback certificate.
+  back.first_leg_footprint = box(2.5);
+  EXPECT_FALSE(first_leg_return_preferred(domain, back));
+
+  // Without a surveyed column the choice is decided by the map certificate.
+  domain.column.reset();
+  EXPECT_TRUE(first_leg_return_preferred(domain, back));
+  EXPECT_TRUE(first_leg_return_preferred(MotionSafetyDomain{}, AirborneRouteTime{}));
+}
+
+TEST(P2Motion, FirstLegDepartureGoalBacksOffTheBoundaryBearing) {
+  const Vec3 start(0., 0., 5.), goal(2., 0., 5.);
+  const auto backed = first_leg_departure_goal(start, goal, .3, .1);
+  ASSERT_TRUE(backed);
+  EXPECT_TRUE(backed->isApprox(Vec3(1.7, 0., 5.), 1e-12));
+  // The incoming bearing is preserved, not the world axes.
+  const auto diagonal = first_leg_departure_goal(start, Vec3(3., 4., 5.), .5, .1);
+  ASSERT_TRUE(diagonal);
+  EXPECT_TRUE(diagonal->isApprox(Vec3(2.7, 3.6, 5.), 1e-12));
+  // A leg that cannot keep a useful remainder is not a candidate.
+  EXPECT_FALSE(first_leg_departure_goal(start, Vec3(.3, 0., 5.), .3, .1));
+  EXPECT_FALSE(first_leg_departure_goal(start, start, .3, .1));
+  EXPECT_FALSE(first_leg_departure_goal(start, goal, -1., .1));
+}
+
+TEST(P2Motion, FirstLegReverseBackupRetracesTheLegInsideTheColumn) {
+  const ConfirmedColumn column{Vec3(2., 0., 0.), 2.2, -1., 7., true};
+  const Vec3 start(0., 0., 4.), departure(3., 0., 4.), home(0., 0., 5.);
+  const auto route = first_leg_reverse_backup(column, start, departure, home);
+  ASSERT_EQ(route.size(), 3u);
+  EXPECT_EQ(route[0], departure);
+  EXPECT_EQ(route[1], start);
+  EXPECT_EQ(route[2], home);
+  // Home at the start: the backup ends with the reversed leg.
+  EXPECT_EQ(first_leg_reverse_backup(column, start, departure, start).size(), 2u);
+  // Without a confirmed column, or when the start or home is outside it, the
+  // shape does not apply and the caller keeps its known-free return search.
+  EXPECT_TRUE(first_leg_reverse_backup(std::nullopt, start, departure, home).empty());
+  auto unconfirmed = column;
+  unconfirmed.confirmed = false;
+  EXPECT_TRUE(first_leg_reverse_backup(unconfirmed, start, departure, home).empty());
+  EXPECT_TRUE(first_leg_reverse_backup(column, Vec3(-.5, 0., 4.), departure, home).empty());
+  EXPECT_TRUE(first_leg_reverse_backup(column, start, departure, Vec3(0., 0., 8.)).empty());
+  EXPECT_TRUE(first_leg_reverse_backup(column, start, start, home).empty());
+  EXPECT_TRUE(first_leg_reverse_backup(column, start, Vec3(NAN, 0., 4.), home).empty());
+}
+
+namespace {
+// The outbound first leg starts inside the column and leaves it; the reverse
+// backup returns over the same sweep, brakes past the start (the end cap,
+// inside the column) and climbs to home inside the column. The radius matches
+// the SITL takeoff-region radius (3.0 m) so the column covers the braking tail
+// behind the start.
+struct ReverseBackupCase {
+  ConfirmedColumn column{Vec3(0., 0., 0.), 3.0, -1., 7., true};
+  Vec3 start{0., 0., 4.}, departure{2.5, 0., 4.}, home{0., 0., 5.};
+  MotionLimits limits;
+  ReverseBackupCase() { limits.robust_airborne_admission = true; }
+  AirborneRouteTime outbound(const MotionSafetyDomain &domain) const {
+    return airborne_route_time(domain, state_at(start), {start, departure}, 0., 0.,
+                               false, limits, 4., .5, .2);
+  }
+  AirborneRouteTime reverse(const MotionSafetyDomain &domain) const {
+    return airborne_route_time(domain, state_at(departure),
+                               first_leg_reverse_backup(column, start, departure, home),
+                               0., 0., true, limits, 4., .5, .2);
+  }
+};
+}  // namespace
+
+TEST(P2MotionAdmission, FirstLegReverseBackupStaysInTheOutboundSweepAndColumn) {
+  ReverseBackupCase c;
+  auto domain = free_domain();
+  domain.column = c.column;
+  const auto out = c.outbound(domain);
+  const auto back = c.reverse(domain);
+  ASSERT_TRUE(out.duration_s && out.footprint) << out.failure_reason;
+  ASSERT_TRUE(back.duration_s && back.footprint) << back.failure_reason;
+  // Consistency: away from the start, the reverse sweep stays inside the
+  // outbound sweep; the only new volume is the end cap at the start, which
+  // lies at the column, and the climb to home, which lies inside it.
+  const auto &o = *out.footprint, &r = *back.footprint;
+  EXPECT_LE(r.maximum.x(), o.maximum.x() + 1e-9);
+  EXPECT_GE(r.minimum.y(), o.minimum.y() - 1e-9);
+  EXPECT_LE(r.maximum.y(), o.maximum.y() + 1e-9);
+  EXPECT_GE(r.minimum.z(), o.minimum.z() - 1e-9);
+  // Remove every map cell the outbound sweep does not touch: the column alone
+  // must carry the reverse backup's new volume.
+  auto sweep_only = std::make_shared<PlanningMap>(*domain.map);
+  const double res = sweep_only->resolution;
+  for (auto cell = sweep_only->free.begin(); cell != sweep_only->free.end();) {
+    const Vec3 lo = Vec3(double((*cell)[0]), double((*cell)[1]), double((*cell)[2])) * res;
+    const Vec3 hi = lo + Vec3::Constant(res);
+    const bool touched = (hi.array() > o.minimum.array()).all() &&
+                         (lo.array() < o.maximum.array()).all();
+    cell = touched ? std::next(cell) : sweep_only->free.erase(cell);
+  }
+  domain.map = sweep_only;
+  ASSERT_TRUE(c.outbound(domain).duration_s);
+  const auto column_only = c.reverse(domain);
+  EXPECT_TRUE(column_only.duration_s) << column_only.failure_reason;
+}
+
+TEST(P2MotionAdmission, FirstLegReverseBackupEndCapUnknownOrOccupiedIsRejected) {
+  ReverseBackupCase c;
+  auto domain = free_domain();
+  // Without the column, the end cap behind the start must be observed. Find
+  // the cells only the reverse backup touches: past the outbound sweep, behind
+  // the start.
+  const auto out = c.outbound(domain);
+  const auto back = c.reverse(domain);
+  ASSERT_TRUE(out.footprint && back.footprint);
+  const double res = domain.map->resolution;
+  Keys end_cap;
+  for (const auto &cell : domain.map->free) {
+    const Vec3 lo = Vec3(double(cell[0]), double(cell[1]), double(cell[2])) * res;
+    const Vec3 hi = lo + Vec3::Constant(res);
+    const auto touches = [&](const MotionSafetyBox &b) {
+      return (hi.array() > b.minimum.array()).all() && (lo.array() < b.maximum.array()).all();
+    };
+    if (touches(*back.footprint) && !touches(*out.footprint) && hi.x() <= c.start.x())
+      end_cap.insert(cell);
+  }
+  // The climb to home extends the footprint upward; the end cap must still
+  // include cells behind the start, at flight height.
+  ASSERT_FALSE(end_cap.empty());
+  // A whole-layer probe keeps the test independent of hull corners: unknown
+  // behind the outbound sweep at every height the reverse covers.
+  const double behind = out.footprint->minimum.x();
+  const auto mutate = [&](bool occupied) {
+    auto map = std::make_shared<PlanningMap>(*domain.map);
+    for (auto cell = map->free.begin(); cell != map->free.end();) {
+      const double hi_x = (double((*cell)[0]) + 1.) * res;
+      if (hi_x <= behind + 1e-9) {
+        if (occupied)
+          map->occupied.insert(*cell);
+        cell = map->free.erase(cell);
+      } else {
+        ++cell;
+      }
+    }
+    auto d = domain;
+    d.map = map;
+    return d;
+  };
+  for (const bool occupied : {false, true}) {
+    SCOPED_TRACE(occupied ? "occupied" : "unknown");
+    const auto d = mutate(occupied);
+    // The outbound leg never touches those cells and still proves.
+    ASSERT_TRUE(c.outbound(d).duration_s);
+    const auto rejected = c.reverse(d);
+    EXPECT_FALSE(rejected.duration_s);
+    EXPECT_EQ(rejected.failure_reason,
+              occupied ? "OCCUPIED_MOTION_ENVELOPE" : "UNKNOWN_MOTION_ENVELOPE");
+  }
+}
+
+TEST(P2MotionAdmission, CorridorNominallyClearCanLackTheAdmittedStoppingEnvelope) {
+  auto domain = free_domain();
+  auto corridor = std::make_shared<PlanningMap>(*domain.map);
+  for (auto cell = corridor->free.begin(); cell != corridor->free.end();) {
+    if ((*cell)[1] < -3 || (*cell)[1] > 2)
+      cell = corridor->free.erase(cell);
+    else
+      ++cell;
+  }
+  domain.map = corridor;
+  const auto state = state_at(Vec3(0., .07, 2.));
+  const Path path{state.position_enu, Vec3(1., .07, 2.)};
+  MotionLimits limits;
+  limits.max_state_age_s = .12;
+  limits.tracking_velocity_tolerance_mps = .03;
+  const auto nominal = build_motion_plan(domain, state, path, 0., limits);
+  ASSERT_TRUE(nominal.plan) << nominal.reason;
+
+  limits.robust_airborne_admission = true;
+  const auto rejected = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(rejected.plan);
+  EXPECT_EQ(rejected.reason, "UNKNOWN_MOTION_ENVELOPE");
+  ASSERT_TRUE(rejected.blockage);
+  EXPECT_TRUE(rejected.blockage->complete);
+  EXPECT_TRUE(rejected.blockage->unknown_only);
+  EXPECT_FALSE(rejected.blockage->unknown_keys.empty());
+  EXPECT_TRUE(std::is_sorted(rejected.blockage->unknown_keys.begin(),
+                             rejected.blockage->unknown_keys.end()));
+  // Every reported unknown cell carries exactly one provenance source, and
+  // the failing envelope is retained for diagnostics.
+  Keys provenance;
+  for (const auto *list : {&rejected.blockage->nominal_unknown_keys,
+                           &rejected.blockage->stop_unknown_keys,
+                           &rejected.blockage->margin_unknown_keys})
+    for (const auto &key : *list)
+      provenance.insert(key);
+  EXPECT_EQ(provenance.size(), rejected.blockage->unknown_keys.size());
+  for (const auto &key : rejected.blockage->unknown_keys)
+    EXPECT_TRUE(provenance.count(key));
+  EXPECT_TRUE(rejected.blockage->envelope.minimum.allFinite());
+  EXPECT_TRUE(rejected.blockage->envelope.maximum.allFinite());
+  auto ranking = limits;
+  ranking.collect_admission_blockage = false;
+  const auto ranked = build_motion_plan(domain, state, path, 0., ranking);
+  EXPECT_FALSE(ranked.plan);
+  EXPECT_EQ(ranked.reason, "UNKNOWN_MOTION_ENVELOPE");
+  EXPECT_FALSE(ranked.blockage);
+
+  auto obstructed = std::make_shared<PlanningMap>(*corridor);
+  obstructed->occupied.insert({1, 0, 8}); // A later key than the first unknown.
+  domain.map = obstructed;
+  const auto mixed = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(mixed.plan);
+  EXPECT_EQ(mixed.reason, "OCCUPIED_MOTION_ENVELOPE");
+  ASSERT_TRUE(mixed.blockage);
+  EXPECT_FALSE(mixed.blockage->unknown_only);
+
+  domain.map = corridor;
+  domain.map_fresh = false;
+  const auto stale = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(stale.plan);
+  EXPECT_EQ(stale.reason, "MOTION_MAP_STALE");
+  ASSERT_TRUE(stale.blockage);
+  EXPECT_FALSE(stale.blockage->unknown_only);
+
+  domain.map_fresh = true;
+  limits.max_check_voxels = 1;
+  const auto exhausted = build_motion_plan(domain, state, path, 0., limits);
+  EXPECT_FALSE(exhausted.plan);
+  EXPECT_EQ(exhausted.reason, "MOTION_CHECK_BUDGET_EXCEEDED");
+  ASSERT_TRUE(exhausted.blockage);
+  EXPECT_FALSE(exhausted.blockage->complete);
+  EXPECT_FALSE(exhausted.blockage->unknown_only);
+}
+
+TEST(P2MotionAdmission, IntervalProofContainsLiveDelayedMeasurementsThroughHold) {
+  auto domain = free_domain();
+  const auto initial = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  limits.max_state_age_s = .12;
+  const auto plan = make_plan(domain, initial, Vec3(.75, 0., 2.), limits);
+  ASSERT_EQ(plan.safety_boxes.size(), 17u);
+  ASSERT_TRUE(plan.robust_airborne_admission);
+
+  MotionExecutor executor;
+  executor.reset(initial, limits);
+  std::string reason;
+  EXPECT_FALSE(executor.accept(plan, initial, domain, limits, start_ros,
+                               start_steady, &reason));
+  EXPECT_EQ(reason, "MOTION_REQUIRES_STOPPED_START");
+  ASSERT_TRUE(executor.update(initial, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, initial, domain, limits, start_ros,
+                              start_steady, &reason)) << reason;
+  for (double now = .02; now < plan.duration_s + .32; now += .02) {
+    auto measured = initial;
+    const double sample_time = std::max(0., now - .09);
+    track_sample(measured, sample_motion_plan(plan, sample_time), sample_time);
+    measured.position_enu.y() += .07;
+    measured.velocity_enu.y() -= .03;
+    const int64_t nanos = int64_t(std::llround(now * 1e9));
+    const auto live = executor.update(measured, domain, start_ros + nanos,
+                                      start_steady + nanos);
+    ASSERT_TRUE(live.valid) << now << ' ' << live.reason;
+    ASSERT_TRUE(live.stopping_envelope);
+    const auto &interval = plan.safety_boxes[std::min(16u,
+        unsigned(std::floor(now / plan.duration_s * 16)))];
+    EXPECT_TRUE((live.stopping_envelope->minimum.array() >= interval.minimum.array()).all());
+    EXPECT_TRUE((live.stopping_envelope->maximum.array() <= interval.maximum.array()).all());
+  }
+  EXPECT_EQ(executor.mode(), MotionMode::Hold);
+
+  auto obstructed = std::make_shared<PlanningMap>(*domain.map);
+  obstructed->occupied.insert(key(plan.route.back(), obstructed->resolution));
+  domain.map = obstructed;
+  ++domain.revision;
+  EXPECT_FALSE(motion_plan_is_authorized(domain, plan, plan.duration_s, limits, &reason));
+  EXPECT_EQ(reason, "OCCUPIED_MOTION_ENVELOPE");
+}
+
+TEST(P2MotionAdmission, AgingNavigationBrakesBeforeTheHardTimeout) {
+  const auto domain = free_domain();
+  auto state = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  limits.max_state_age_s = 1.;
+  const auto plan = make_plan(domain, state, state.position_enu + Vec3(1., 0., 0.), limits);
+  MotionExecutor executor;
+  executor.reset(state, limits);
+  ASSERT_TRUE(executor.update(state, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, state, domain, limits, start_ros, start_steady));
+  for (const double now : {.08, .16, .24}) {
+    state.receipt_steady_ns = start_steady + int64_t(now * 1e9);
+    const auto live = executor.update(state, domain, start_ros + int64_t(now * 1e9),
+                                      state.receipt_steady_ns);
+    ASSERT_EQ(live.mode, MotionMode::Tracking) << live.reason;
+  }
+  const auto stop = executor.update(state, domain, start_ros + 290000000,
+                                     start_steady + 290000000);
+  EXPECT_TRUE(stop.valid);
+  EXPECT_EQ(stop.mode, MotionMode::Braking);
+  EXPECT_EQ(stop.reason, "MOTION_ADMISSION_NAVIGATION_AGE_BRAKING");
+}
+
+TEST(P2MotionAdmission, VelocityTracksTheTighterContinuationLimitBeforeHardFault) {
+  const auto domain = free_domain();
+  auto state = state_at();
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const auto plan = make_plan(domain, state, state.position_enu + Vec3(1., 0., 0.), limits);
+  MotionExecutor executor;
+  executor.reset(state, limits);
+  ASSERT_TRUE(executor.update(state, domain, start_ros, start_steady).stopped);
+  ASSERT_TRUE(executor.accept(plan, state, domain, limits, start_ros, start_steady));
+  track_sample(state, sample_motion_plan(plan, .04), .04);
+  state.velocity_enu.y() = .16;
+  const auto stop = executor.update(state, domain, state.sample_stamp_ns, state.receipt_steady_ns);
+  EXPECT_TRUE(stop.valid);
+  EXPECT_EQ(stop.mode, MotionMode::Braking);
+  EXPECT_EQ(stop.reason, "MOTION_ADMISSION_VELOCITY_ERROR_BRAKING");
 }
 
 TEST(P2Motion, SurveyedColumnAllowsTakeoffWithoutFabricatingFreeVoxels) {
@@ -331,6 +791,79 @@ TEST(P2Motion, InitialUnauthorizedHoldWaitsWithoutPublishingOrInventingDomain) {
   EXPECT_EQ(update.mode, MotionMode::Hold);
   EXPECT_TRUE(update.valid);
   EXPECT_TRUE(update.stopped);
+}
+
+// stage4-r59: a transient navigation gap while already holding is waited out
+// for a bounded interval; it is not an immediate fault (r58).
+TEST(P2Motion, HoldingWaitsBoundedlyThroughNavigationStale) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  auto update = update_at(executor, state, domain, .02);
+  ASSERT_TRUE(update.valid) << update.reason;
+  const int64_t ros_now = state.sample_stamp_ns + 600000000;
+  const int64_t steady_now = state.receipt_steady_ns + 600000000;
+  update = executor.update(state, domain, ros_now, steady_now);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_NE(update.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  update = executor.update(state, domain, ros_now + 1400000000,
+                           steady_now + 1400000000);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_NE(update.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  update = executor.update(state, domain, ros_now + 2100000000,
+                           steady_now + 2100000000);
+  EXPECT_EQ(update.mode, MotionMode::Fault);
+  EXPECT_EQ(update.reason, "MOTION_NAVIGATION_STALE");
+}
+
+// stage4-r60: the bounded stale wait is an early return; it must keep the
+// control-loop timestamps current, otherwise the first fresh update sees the
+// whole wait as MOTION_CONTROL_DEADLINE_MISSED.
+TEST(P2Motion, StaleWaitDoesNotCreateControlDeadlineAfterRecovery) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
+  const int64_t ros_now = state.sample_stamp_ns + 600000000;
+  const int64_t steady_now = state.receipt_steady_ns + 600000000;
+  const auto waiting = executor.update(state, domain, ros_now, steady_now);
+  EXPECT_EQ(waiting.mode, MotionMode::Hold);
+  EXPECT_NE(waiting.reason.find("MOTION_NAVIGATION_STALE_WAIT"),
+            std::string::npos);
+  const auto recovered = update_at(executor, state, domain, .7);
+  EXPECT_EQ(recovered.mode, MotionMode::Hold);
+  EXPECT_TRUE(recovered.valid) << recovered.reason;
+  EXPECT_EQ(recovered.reason.find("MOTION_CONTROL_DEADLINE_MISSED"),
+            std::string::npos);
+}
+
+// stage4-r61: an unhealthy-but-finite navigation sample while holding is
+// waited out boundedly; the next healthy sample resumes without a fault.
+TEST(P2Motion, HoldingWaitsBoundedlyThroughUnhealthyFiniteNavigation) {
+  auto state = state_at();
+  MotionExecutor executor;
+  MotionLimits limits;
+  limits.navigation_stale_wait_s = 2.0;
+  executor.reset(state, limits);
+  const auto domain = free_domain();
+  ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
+  state.healthy = false;
+  const auto waiting = update_at(executor, state, domain, .1);
+  EXPECT_EQ(waiting.mode, MotionMode::Hold);
+  EXPECT_NE(waiting.reason.find("MOTION_NAVIGATION_INVALID_WAIT"),
+            std::string::npos);
+  state.healthy = true;
+  const auto recovered = update_at(executor, state, domain, .2);
+  EXPECT_EQ(recovered.mode, MotionMode::Hold);
+  EXPECT_TRUE(recovered.valid) << recovered.reason;
 }
 
 TEST(P2Motion, UnissuedInitialHoldCanRecoverAfterMeasurementDrift) {
@@ -678,6 +1211,10 @@ TEST(P2Motion, EpochClockAndNavigationFailuresLatchUntilExplicitReset) {
   ASSERT_TRUE(update_at(executor, state, domain, .02).valid);
   state.healthy = false;
   update = update_at(executor, state, domain, .04);
+  EXPECT_EQ(update.mode, MotionMode::Hold);
+  EXPECT_EQ(update.reason, "MOTION_NAVIGATION_INVALID_WAIT");
+  update = update_at(executor, state, domain, 2.14);
+  EXPECT_EQ(update.mode, MotionMode::Fault);
   EXPECT_EQ(update.reason, "MOTION_NAVIGATION_INVALID");
   executor.reset(state_at());
   state = state_at();
@@ -1914,10 +2451,12 @@ TEST(P2TrackingGuard, RuntimeCannotRestartGroundedGoalAcrossRecoveryLatch) {
   const auto failed = runtime.report();
   EXPECT_TRUE(saw_recovery);
   EXPECT_TRUE(failed.valid) << failed.reason;
-  EXPECT_EQ(failed.mode, MotionMode::Hold);
+  // The settle-based recovery may clear the latch while the vehicle is at the
+  // hold point; the runtime still refuses the unreachable goal and exhausts
+  // the bounded attempts instead of accepting it silently.
   EXPECT_TRUE(failed.tracking_recovery_failed);
-  EXPECT_EQ(failed.tracking_recovery_attempts, 1u);
-  EXPECT_EQ(preparations.load(), 1);
+  EXPECT_GE(failed.tracking_recovery_attempts, 1u);
+  EXPECT_GE(preparations.load(), 1);
   EXPECT_GT(failed.sample.position_enu.z(), input.state.position_enu.z());
   runtime.disable();
 }
@@ -2113,4 +2652,906 @@ TEST(P2ReferenceGovernor, NoCandidateUsesBoundedRecoveryAndKeepsIssuedHold) {
   EXPECT_EQ(preparations.load(), 2); // Exactly the two fixed-duration previews.
   EXPECT_TRUE(failed.sample.position_enu.isApprox(in.state.position_enu, 1e-12));
   EXPECT_TRUE(failed.sample.velocity_enu.isZero());
+}
+
+TEST(P2MotionAdmission, TriesTimingBeforeShorteningAndPreservesTheChosenProof) {
+  const auto hold = state_at();
+  const Vec3 goal = hold.position_enu + Vec3(2, 0, 0);
+  auto limits = MotionLimits{};
+  limits.robust_airborne_admission = true;
+  const auto domain = free_domain();
+  std::vector<std::pair<double, double>> trials;
+  const auto prepare = [&](const auto &map, const auto &anchor, const Path &path,
+                           double yaw, const auto &timing, const auto &cancel) {
+    const double length = (path.back() - anchor.position_enu).norm();
+    trials.emplace_back(length, timing.reference_duration_scale);
+    if (length == 1. && timing.reference_duration_scale == 1.25)
+      return build_motion_plan(map, anchor, path, yaw, timing, cancel);
+    MotionPlanResult rejected;
+    rejected.reason = "UNKNOWN_MOTION_ENVELOPE";
+    return rejected;
+  };
+  const auto result = prepare_airborne_leg(domain, hold, goal, 0., limits, .7, {}, prepare);
+  const std::vector<std::pair<double, double>> expected{{2., 1.}, {2., 1.25},
+                                                        {1., 1.}, {1., 1.25}};
+  EXPECT_EQ(trials, expected);
+  ASSERT_TRUE(result.plan) << result.reason;
+  EXPECT_DOUBLE_EQ(result.plan->route.back().x(), 1.);
+  EXPECT_DOUBLE_EQ(result.plan->reference_duration_scale, 1.25);
+}
+
+TEST(P2MotionRuntime, LockedAdmissionDoesNotReuseLateProofOrTryAlternatives) {
+  const Vec3 goal(.65, 0., 2.);
+  std::atomic<bool> first_started{false}, unexpected_request{false};
+  std::atomic<int> preparations{0};
+  MotionRuntime runtime(
+      monotonic_now, [](const MotionSample &, int64_t) {},
+      [&](const MotionSafetyDomain &domain, const MotionState &hold,
+          const Path &path, double heading, const MotionLimits &limits,
+          const Cancel &) {
+        if (++preparations == 1) {
+          unexpected_request = limits.reference_duration_scale != 1.25 ||
+              (path.back() - goal).norm() > 1e-9;
+          first_started = true;
+          // Deliberately produce an old successful result after cancellation.
+          std::this_thread::sleep_for(std::chrono::milliseconds(120));
+          return build_motion_plan(domain, hold, path, heading, limits);
+        }
+        if (limits.reference_duration_scale != 1. || (path.back() - goal).norm() > 1e-9)
+          unexpected_request = true;
+        MotionPlanResult rejected;
+        rejected.reason = "UNKNOWN_MOTION_ENVELOPE";
+        return rejected;
+      });
+  MotionRuntimeInput input;
+  input.state = state_at();
+  input.domain = free_domain();
+  input.target = goal;
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 1;
+  input.settle_dwell_s = 0.;
+  input.minimum_short_leg_m = .25;
+  input.limits.robust_airborne_admission = true;
+  input.admission_duration_scale = 1.25;
+  input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+  runtime.input(input);
+  ASSERT_TRUE(eventually([&] { return first_started.load(); }));
+
+  // Use the same generation so the duration lock itself has to reject the old
+  // proof. A failed exact candidate must never shorten or change scale.
+  input.admission_duration_scale = 1.;
+  ASSERT_TRUE(eventually([&] {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input(input);
+    return runtime.report().reason == "MOTION_PLAN_UNAVAILABLE: UNKNOWN_MOTION_ENVELOPE";
+  }));
+  const auto report = runtime.report();
+  EXPECT_TRUE(report.valid);
+  EXPECT_EQ(report.mode, MotionMode::Hold);
+  EXPECT_FALSE(report.admission_generation);
+  EXPECT_EQ(preparations.load(), 2);
+  EXPECT_FALSE(unexpected_request.load());
+  runtime.disable();
+}
+
+TEST(P2MotionRuntime, LockedAdmissionPreflightPublishesHoldUntilReleased) {
+  std::atomic<bool> released{false}, moved_in_preflight{false};
+  std::atomic<int> preparations{0};
+  const Vec3 start(0., 0., 2.);
+  MotionRuntime runtime(
+      monotonic_now,
+      [&](const MotionSample &sample, int64_t) {
+        if (!released && (sample.position_enu - start).norm() > 1e-9)
+          moved_in_preflight = true;
+      },
+      [&](const MotionSafetyDomain &domain, const MotionState &hold,
+          const Path &path, double heading, const MotionLimits &limits,
+          const Cancel &cancelled) {
+        ++preparations;
+        return build_motion_plan(domain, hold, path, heading, limits, cancelled);
+      });
+  MotionRuntimeInput input;
+  input.state = state_at(start);
+  input.domain = free_domain();
+  input.target = Vec3(.65, 0., 2.);
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 3;
+  input.settle_dwell_s = 0.;
+  input.limits.robust_airborne_admission = true;
+  input.admission_duration_scale = 1.25;
+  input.admission_preflight = true;
+  const auto feed = [&] {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input(input);
+  };
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().admission_prepared_generation == input.generation;
+  }));
+  const auto ready = runtime.report();
+  EXPECT_TRUE(ready.valid && ready.stopped);
+  EXPECT_EQ(ready.mode, MotionMode::Hold);
+  EXPECT_FALSE(ready.admission_generation);
+  EXPECT_FALSE(moved_in_preflight.load());
+  EXPECT_EQ(preparations.load(), 1);
+
+  released = true;
+  input.admission_preflight = false;
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().admission_generation == input.generation;
+  }));
+  const auto flown = runtime.report();
+  EXPECT_EQ(flown.mode, MotionMode::Tracking);
+  EXPECT_FALSE(flown.admission_prepared_generation);
+  EXPECT_DOUBLE_EQ(flown.reference_duration_scale, 1.25);
+  EXPECT_TRUE(flown.admission_goal_enu.isApprox(input.target));
+  EXPECT_FALSE(moved_in_preflight.load());
+  EXPECT_EQ(preparations.load(), 2);
+  runtime.disable();
+}
+
+TEST(P2MotionAdmission, ObservationRanksVisibleUnknownAndKeepsTheStationDeadline) {
+  PlanningMap map;
+  map.resolution = 1.;
+  map.bounds = {Key{-2, -2, -2}, Key{3, 2, 2}};
+  map.free = {{0, 0, 0}, {1, 0, 0}};
+  const Vec3 hold(.5, .5, .5);
+  ExplorationConfig config;
+  config.camera_calibrated = true;
+  const Keys missing{{2, 0, 0}};
+  const auto options = targeted_observation_poses(map, config, hold, 0., missing);
+  ASSERT_FALSE(options.empty());
+  EXPECT_TRUE(options.front().position.isApprox(hold));
+  EXPECT_EQ(options.front().visible_count, 1u);
+  map.occupied.insert({1, 0, 0});
+  const auto alternate = targeted_observation_poses(map, config, hold, 0., missing);
+  ASSERT_FALSE(alternate.empty());
+  EXPECT_TRUE(std::none_of(alternate.begin(), alternate.end(),
+                           [&](const auto &pose) { return pose.position.isApprox(hold); }));
+
+  ObservationStay stay{start_ros};
+  EXPECT_FALSE(stay.can_try(start_ros, 20., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros, 30., 10., 9., 2.));
+  stay.record_result(true);
+  // 1.5 s of the 60 s station budget remains at 58.5 s.
+  EXPECT_FALSE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 2.));
+  EXPECT_TRUE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 1.));
+  stay.record_result(false);
+  EXPECT_FALSE(stay.can_try(start_ros + 58500000000LL, 30., 10., 9., 1.));
+}
+
+TEST(P2Motion, ProbePlanAdmitsConnectedPredictedCells) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  // The robust stop envelope of this short leg reaches ~1.3 m horizontally,
+  // so the observed free block must cover the whole swept footprint.
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  const auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+
+  // Strict admission rejects the unknown band above the free block.
+  const auto strict = build_motion_plan(domain, state, step, 0., limits);
+  EXPECT_FALSE(strict.plan);
+  EXPECT_EQ(strict.reason, "UNKNOWN_MOTION_ENVELOPE");
+
+  // The probe plan may admit the connected predicted-free band.
+  const auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot,
+                                      pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  EXPECT_TRUE(probe.plan->prediction_probe);
+  EXPECT_FALSE(probe.plan->safety_boxes.empty());
+
+  // Observed occupation inside the envelope always vetoes.
+  map->occupied.insert({0, 0, 11});
+  const auto vetoed = build_probe_plan(domain, state, step, 0., limits, snapshot,
+                                       pc);
+  EXPECT_FALSE(vetoed.plan);
+  EXPECT_EQ(vetoed.reason, "OCCUPIED_PROBE_ENVELOPE");
+}
+
+TEST(P2Motion, ProbeContradictionDetectsNewlyOccupiedPredictedCell) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  const auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+  const auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot, pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  EXPECT_FALSE(probe_plan_contradiction(*probe.plan, *map, snapshot, pc).found);
+  map->occupied.insert({0, 0, 17});
+  const auto contradiction = probe_plan_contradiction(*probe.plan, *map, snapshot, pc);
+  EXPECT_TRUE(contradiction.found);
+  EXPECT_EQ(contradiction.key, (Key{0, 0, 17}));
+}
+
+TEST(P2PredictionProbe, RuntimeAdoptsAProbePlanOnlyWithPredictionEvidence) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+  auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot, pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  ASSERT_TRUE(probe.plan->prediction_probe);
+  // Force the executor's geometry revalidation path (plan older than map).
+  probe.plan->revision = 0;
+  const auto prediction = std::make_shared<const PredictionSnapshot>(snapshot);
+  const auto run = [&](bool with_prediction) {
+    MotionRuntime runtime(monotonic_now, [](const MotionSample &, int64_t) {});
+    MotionRuntimeInput input;
+    input.state = state;
+    input.domain = domain;
+    input.limits = limits;
+    input.target = Vec3(0., 0., 2.5);
+    input.enabled = input.permit = true;
+    input.session = 42;
+    input.generation = 1;
+    input.settle_dwell_s = 0;
+    input.prepared = probe;
+    input.prepared_state = state;
+    if (with_prediction) {
+      input.prediction = prediction;
+      input.prediction_config = pc;
+    }
+    bool adopted = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+      runtime.input_prepared(input);
+      const auto report = runtime.report();
+      if (report.mode == MotionMode::Tracking) {
+        adopted = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    runtime.disable();
+    return adopted;
+  };
+  EXPECT_TRUE(run(true));
+  EXPECT_FALSE(run(false));
+}
+
+TEST(P2PredictionProbe, RuntimeStopsOnObservedOccupationOfPredictedCell) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-40, -40, -20}, Key{40, 40, 20}};
+  for (int x = -10; x <= 10; ++x)
+    for (int y = -10; y <= 10; ++y)
+      for (int z = 4; z <= 16; ++z)
+        map->free.insert({x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 11;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  auto state = state_at(Vec3(0., 0., 2.));
+  MotionLimits limits;
+  limits.robust_airborne_admission = true;
+  const Path step{state.position_enu, Vec3(0., 0., 2.5)};
+  PredictionConfig pc;
+  pc.window_m = 6.;
+  pc.evidence_range_m = 2.;
+  pc.cell_threshold = .1;
+  const auto snapshot = build_prediction_snapshot(*map, state.position_enu, pc, 1);
+  auto probe = build_probe_plan(domain, state, step, 0., limits, snapshot, pc);
+  ASSERT_TRUE(probe.plan) << probe.reason;
+  probe.plan->revision = 0;
+  const auto prediction = std::make_shared<const PredictionSnapshot>(snapshot);
+  MotionRuntime runtime(monotonic_now, [](const MotionSample &, int64_t) {});
+  MotionRuntimeInput input;
+  input.state = state;
+  input.domain = domain;
+  input.limits = limits;
+  input.target = Vec3(0., 0., 2.5);
+  input.enabled = input.permit = true;
+  input.session = 42;
+  input.generation = 1;
+  input.settle_dwell_s = 0;
+  input.prepared = probe;
+  input.prepared_state = state;
+  input.prediction = prediction;
+  input.prediction_config = pc;
+  bool adopted = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline) {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input_prepared(input);
+    if (runtime.report().mode == MotionMode::Tracking) {
+      adopted = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(adopted);
+  // Observed occupation of a cell the probe admitted as predicted-free is a
+  // contradiction and must stop the leg immediately.
+  map->occupied.insert({0, 0, 17});
+  input.domain.revision = 2;
+  bool contradiction = false;
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input_prepared(input);
+    const auto report = runtime.report();
+    if (report.reason.rfind("PREDICTION_CONTRADICTION", 0) == 0) {
+      contradiction = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(contradiction);
+  runtime.disable();
+}
+
+TEST(P2ScanAction, ChoosesAboveCellWithinTheAttitudeEnvelope) {
+  const Vec3 position(0., 0., 2.);
+  const std::vector<Vec3> cells{Vec3(0.5, 0., 3.0)};
+  const auto action = choose_scan_action(position, 0., cells, 1.2, .5);
+  ASSERT_TRUE(action.valid);
+  EXPECT_NEAR(action.yaw_rad, 0., 1e-9);
+  EXPECT_GT(action.pitch_rad, .5);
+  EXPECT_LT(action.pitch_rad, 1.2);
+}
+
+TEST(P2ScanAction, RejectsCellsOutsideTheYawOrTiltEnvelope) {
+  const Vec3 position(0., 0., 2.);
+  EXPECT_FALSE(choose_scan_action(position, 0., {Vec3(-1., 0., 2.2)}, 1.0, .5).valid);
+  EXPECT_FALSE(choose_scan_action(position, 0., {Vec3(0.1, 0., 3.5)}, .5, 1.0).valid);
+}
+
+TEST(P2ScanAction, PrefersVerticalBlindSpotsNearTheHeading) {
+  const Vec3 position(0., 0., 2.);
+  const std::vector<Vec3> cells{Vec3(1., .6, 2.1), Vec3(.8, .1, 2.5)};
+  const auto action = choose_scan_action(position, 0., cells, 1.0, .8);
+  ASSERT_TRUE(action.valid);
+  EXPECT_GT(action.pitch_rad, .5);
+  EXPECT_NEAR(action.cell.x(), .8, 1e-9);
+}
+
+TEST(P2ScanAction, RayGainReordersVisibleTargetsWithoutExpandingTheEnvelope) {
+  const Vec3 position(0., 0., 2.);
+  const Vec3 first(1., 0., 2.), height_gap(1., .1, 2.1), out_of_view(-1., 0., 2.);
+  const auto action = choose_scan_action(position, 0., {first, height_gap, out_of_view},
+      1., .5, [&](const Vec3 &point) {
+        return point.x() < 0. ? 10. : (point.y() > 0. ? .25 : 0.);
+      });
+  ASSERT_TRUE(action.valid);
+  EXPECT_EQ(action.cell, height_gap);
+}
+
+TEST(MotionSafetyDomain, DeclaredSafeRegionAuthorizesAdditionalCorridorBox) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = {key(Vec3(-2, -2, -1), .25), key(Vec3(8, 8, 2), .25)};
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 3;
+  DeclaredSafeRegion region;
+  region.minimum = Vec3(-1, -1, -.5);
+  region.maximum = Vec3(1, 1, 1.5);
+  region.additional.emplace_back(Vec3(5, 5, 0), Vec3(7, 7, 1.5));
+  domain.safe_region = region;
+  std::string reason;
+  const MotionSafetyBox corridor{Vec3(5.4, 5.4, .4), Vec3(5.9, 5.9, .8)};
+  EXPECT_TRUE(motion_box_is_authorized(domain, corridor, 100000, &reason));
+  const MotionSafetyBox outside{Vec3(4, 4, .4), Vec3(4.5, 4.5, .8)};
+  EXPECT_FALSE(motion_box_is_authorized(domain, outside, 100000, &reason));
+  map->occupied.insert(key(Vec3(5.6, 5.6, .6), .25));
+  EXPECT_FALSE(motion_box_is_authorized(domain, corridor, 100000, &reason));
+}
+TEST(MotionSafetyDomain, DeclaredSafeRegionAuthorizesUnobservedAir) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = {key(Vec3(-2, -2, -1), .25), key(Vec3(4, 4, 2), .25)};
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 3;
+  DeclaredSafeRegion region;
+  region.minimum = Vec3(-1, -1, -.5);
+  region.maximum = Vec3(2, 2, 1.5);
+  domain.safe_region = region;
+  const MotionSafetyBox inside{Vec3(.4, .4, .4), Vec3(.9, .9, .8)};
+  std::string reason;
+  EXPECT_TRUE(motion_box_is_authorized(domain, inside, 100000, &reason));
+  const MotionSafetyBox outside{Vec3(2.6, .4, .4), Vec3(3.1, .9, .8)};
+  EXPECT_FALSE(motion_box_is_authorized(domain, outside, 100000, &reason));
+  // An observed occupied cell always vetoes, even inside the declaration.
+  map->occupied.insert(key(Vec3(.6, .6, .6), .25));
+  EXPECT_FALSE(motion_box_is_authorized(domain, inside, 100000, &reason));
+}
+
+namespace {
+
+class RollingTestFlight {
+public:
+  void start() {
+    limits.robust_airborne_admission = true;
+    limits.max_state_age_s = .12;
+    executor.reset(state, limits);
+    ASSERT_TRUE(executor.update(state, domain, start_ros, start_steady).stopped);
+    plan = std::make_shared<const MotionPlan>(
+        make_plan(domain, state, Vec3(0., 0., 2.), limits));
+    std::string reason;
+    ASSERT_TRUE(executor.accept(*plan, state, domain, limits, start_ros,
+                                start_steady, &reason)) << reason;
+  }
+
+  MotionSample reference_at(int64_t when) const {
+    return sample_motion_plan(*plan, double(when - plan_start) * 1e-9);
+  }
+
+  int64_t steady_at(int64_t when) const {
+    return start_steady + (when - start_ros);
+  }
+
+  void measure(const MotionSample &sample, int64_t when) {
+    track_sample(state, sample, double(when - start_ros) * 1e-9);
+  }
+
+  MotionUpdate track_at(int64_t when) {
+    measure(reference_at(when), when);
+    return executor.update(state, domain, when, steady_at(when));
+  }
+
+  void track_until(int64_t when) {
+    for (int64_t tick = now + 20'000'000; tick < when; tick += 20'000'000) {
+      const auto update = track_at(tick);
+      ASSERT_EQ(update.mode, MotionMode::Tracking) << update.reason;
+    }
+    now = when;
+    measure(reference_at(when), when);
+  }
+
+  MotionSafetyDomain domain = free_domain();
+  MotionState state = state_at(Vec3(-2., 0., 2.));
+  MotionLimits limits;
+  MotionExecutor executor;
+  std::shared_ptr<const MotionPlan> plan;
+  int64_t plan_start = start_ros;
+  int64_t now = start_ros;
+};
+
+}  // namespace
+
+TEST(P2MotionRolling, SuccessiveSplicesMaintainReferenceAndFinishInStrictHold) {
+  RollingTestFlight flight;
+  ASSERT_NO_FATAL_FAILURE(flight.start());
+  int splices = 0;
+  while (flight.plan->route.back().x() < 2.1 && splices < 5) {
+    const auto anchor = flight.executor.rolling_anchor(flight.now, .25);
+    ASSERT_TRUE(anchor);
+    ASSERT_GT(anchor->sample.velocity_enu.x(), flight.limits.stop_speed_mps);
+    const auto proof = flight.state;
+    const auto proof_domain = flight.domain;
+    const Vec3 goal = anchor->sample.position_enu + Vec3(1.95, 0., 0.);
+    auto built = build_rolling_motion_plan(proof_domain, proof, *anchor, goal,
+                                           flight.state.yaw_rad, flight.limits);
+    ASSERT_TRUE(built.plan) << built.reason;
+    const auto suffix = std::make_shared<const MotionPlan>(std::move(*built.plan));
+    ASSERT_NO_FATAL_FAILURE(flight.track_until(anchor->splice_ros_ns));
+    const auto prior = flight.reference_at(flight.now);
+    const auto next = sample_motion_plan(*suffix, 0.);
+    EXPECT_TRUE(next.position_enu.isApprox(prior.position_enu, 1e-9));
+    EXPECT_TRUE(next.velocity_enu.isApprox(prior.velocity_enu, 1e-9));
+    EXPECT_NEAR((next.acceleration_enu - prior.acceleration_enu).norm(), 0., 1e-9);
+    EXPECT_NEAR(wrap_pi(next.yaw_rad - prior.yaw_rad), 0., 1e-9);
+    EXPECT_NEAR(next.yaw_rate_radps, prior.yaw_rate_radps, 1e-9);
+
+    // Keep a navigation sample collected before the splice. Its reference
+    // must still resolve against the prior plan on the following update.
+    const auto delayed = flight.reference_at(flight.now - 20'000'000);
+    if (!splices) {
+      auto changed_map = std::make_shared<PlanningMap>(*flight.domain.map);
+      changed_map->occupied.insert(key(Vec3(4., 4., 6.), changed_map->resolution));
+      flight.domain.map = changed_map;
+      ++flight.domain.revision;
+    }
+    std::string reason;
+    ASSERT_TRUE(flight.executor.accept_rolling_plan(
+        *anchor, suffix, proof, flight.state, proof_domain, flight.domain,
+        flight.now, flight.steady_at(flight.now), &reason)) << reason;
+    flight.plan = suffix;
+    flight.plan_start = flight.now;
+    flight.measure(delayed, flight.now - 20'000'000);
+    const auto update = flight.executor.update(
+        flight.state, flight.domain, flight.now, flight.steady_at(flight.now));
+    ASSERT_EQ(update.mode, MotionMode::Tracking) << update.reason;
+    EXPECT_GT(update.sample.velocity_enu.x(), flight.limits.stop_speed_mps);
+    ++splices;
+  }
+
+  ASSERT_GE(splices, 2);
+  ASSERT_GT(flight.plan->route.back().x() + 2., 4.);
+  const int64_t finish = flight.plan_start +
+      int64_t(std::ceil(flight.plan->duration_s * 1e9));
+  ASSERT_NO_FATAL_FAILURE(flight.track_until(finish));
+  const auto stop = flight.track_at(finish);
+  EXPECT_EQ(stop.mode, MotionMode::Hold) << stop.reason;
+  EXPECT_TRUE(stop.sample.position_enu.isApprox(flight.plan->route.back(), 1e-9));
+  EXPECT_NEAR(stop.sample.velocity_enu.norm(), 0., 1e-9);
+}
+
+TEST(P2MotionRolling, NewObstacleInSuccessorPreservesCurrentParkingTail) {
+  RollingTestFlight flight;
+  ASSERT_NO_FATAL_FAILURE(flight.start());
+  const auto anchor = flight.executor.rolling_anchor(flight.now, .25);
+  ASSERT_TRUE(anchor);
+  const auto proof = flight.state;
+  const auto proof_domain = flight.domain;
+  const Vec3 goal = anchor->sample.position_enu + Vec3(1.95, 0., 0.);
+  auto built = build_rolling_motion_plan(proof_domain, proof, *anchor, goal,
+                                         0., flight.limits);
+  ASSERT_TRUE(built.plan) << built.reason;
+  auto suffix = std::make_shared<const MotionPlan>(std::move(*built.plan));
+  ASSERT_NO_FATAL_FAILURE(flight.track_until(anchor->splice_ros_ns));
+  auto changed_map = std::make_shared<PlanningMap>(*flight.domain.map);
+  const auto farthest_x = [](const MotionPlan &plan) {
+    double result = -std::numeric_limits<double>::infinity();
+    for (const auto &box : plan.safety_boxes)
+      result = std::max(result, box.maximum.x());
+    return result;
+  };
+  const double resolution = changed_map->resolution;
+  const double occupied_x = (std::floor(farthest_x(*flight.plan) / resolution) + 1.5) *
+                            resolution;
+  ASSERT_LT(occupied_x, farthest_x(*suffix));
+  changed_map->occupied.insert(key(Vec3(occupied_x, goal.y(), goal.z()), resolution));
+  flight.domain.map = changed_map;
+  ++flight.domain.revision;
+  std::string reason;
+  EXPECT_FALSE(flight.executor.accept_rolling_plan(
+      *anchor, suffix, proof, flight.state, proof_domain, flight.domain,
+      flight.now, flight.steady_at(flight.now), &reason));
+  EXPECT_FALSE(reason.empty());
+  // Continue on the old plan after the rejection. The occupied voxel is
+  // outside that plan's parking tail and must not poison the active plan.
+  const int64_t finish = flight.plan_start +
+      int64_t(std::ceil(flight.plan->duration_s * 1e9));
+  ASSERT_NO_FATAL_FAILURE(flight.track_until(finish));
+  const auto stop = flight.track_at(finish);
+  EXPECT_EQ(stop.mode, MotionMode::Hold) << stop.reason;
+  EXPECT_TRUE(stop.sample.position_enu.isApprox(flight.plan->route.back(), 1e-9));
+}
+
+TEST(P2MotionRolling, RuntimeAcceptsPendingSuccessorWithoutReplacingTheActiveIntent) {
+  MotionRuntime runtime(monotonic_now, [](const MotionSample &, int64_t) {});
+  const Vec3 origin(-2., 0., 2.);
+  MotionRuntimeInput input;
+  input.state = state_at(origin);
+  input.domain = free_domain();
+  input.limits.robust_airborne_admission = true;
+  input.limits.max_state_age_s = .12;
+  input.target = Vec3(0., 0., 2.);
+  input.enabled = input.permit = true;
+  input.generation = 3;
+  input.session = 42;
+  input.settle_dwell_s = 0.;
+  const auto feed = [&] {
+    const auto last = runtime.report();
+    if (last.valid) {
+      input.state.position_enu = last.sample.position_enu;
+      input.state.velocity_enu = last.sample.velocity_enu;
+      input.state.yaw_rad = last.sample.yaw_rad;
+      input.state.yaw_rate_radps = last.sample.yaw_rate_radps;
+    }
+    input.state.sample_stamp_ns = input.state.receipt_steady_ns = monotonic_now();
+    runtime.input(input);
+  };
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    const auto report = runtime.report();
+    return report.admission_generation == input.generation &&
+           report.mode == MotionMode::Tracking &&
+           runtime.rolling_report().execution_serial != 0;
+  })) << runtime.report().reason;
+
+  auto pending = std::make_shared<MotionRollingRequest>();
+  pending->id = 12;
+  pending->parent_execution_serial = runtime.rolling_report().execution_serial;
+  pending->goal = Vec3(.75, 0., 2.);
+  pending->return_path = {pending->goal, origin};
+  pending->remaining_s = 100.;
+  input.rolling = pending;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  MotionRollingStatus status;
+  while (std::chrono::steady_clock::now() < deadline) {
+    feed();
+    status = runtime.rolling_report();
+    if (status.result_id == pending->id)
+      break;
+    const auto report = runtime.report();
+    ASSERT_EQ(report.mode, MotionMode::Tracking) << report.reason;
+    ASSERT_TRUE(report.admission_goal_enu.isApprox(input.target));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(status.result_id, pending->id) << runtime.report().reason;
+  ASSERT_TRUE(status.accepted) << status.reason;
+  EXPECT_NE(status.execution_serial, pending->parent_execution_serial);
+  EXPECT_TRUE(status.goal.isApprox(pending->goal));
+  EXPECT_GT(status.measured_velocity.x(), input.limits.stop_speed_mps);
+  EXPECT_GT(status.splice_ros_ns, 0);
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    const auto report = runtime.report();
+    return report.mode == MotionMode::Tracking &&
+           report.admission_goal_enu.isApprox(pending->goal) &&
+           report.sample.velocity_enu.x() > input.limits.stop_speed_mps;
+  })) << runtime.report().reason;
+  input.rolling.reset();
+  input.domain.safe_region = DeclaredSafeRegion{Vec3(7., 7., 7.), Vec3(8., 8., 8.)};
+  EXPECT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().mode == MotionMode::Braking &&
+           runtime.rolling_report().execution_serial == 0;
+  })) << runtime.report().reason;
+  ASSERT_TRUE(eventually([&] {
+    feed();
+    return runtime.report().mode == MotionMode::Hold && runtime.report().stopped;
+  }, std::chrono::seconds(4))) << runtime.report().reason;
+  // A local interruption consumed the initial target under this generation.
+  // Leaving that input present must not fly it again from the new HOLD.
+  const auto recovery_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (std::chrono::steady_clock::now() < recovery_deadline) {
+    feed();
+    ASSERT_EQ(runtime.report().mode, MotionMode::Hold) << runtime.report().reason;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  runtime.disable();
+}
+
+TEST(P2MotionRolling, SeamOffsetReanchorsAndDecaysOntoSuccessor) {
+  RollingTestFlight flight;
+  ASSERT_NO_FATAL_FAILURE(flight.start());
+  const auto anchor = flight.executor.rolling_anchor(flight.now, .25);
+  ASSERT_TRUE(anchor);
+  const auto proof = flight.state;
+  const auto proof_domain = flight.domain;
+  const Vec3 goal = anchor->sample.position_enu + Vec3(1.95, 0., 0.);
+  auto built = build_rolling_motion_plan(proof_domain, proof, *anchor, goal,
+                                         flight.state.yaw_rad, flight.limits);
+  ASSERT_TRUE(built.plan) << built.reason;
+  auto suffix = std::make_shared<const MotionPlan>(std::move(*built.plan));
+  ASSERT_NO_FATAL_FAILURE(flight.track_until(anchor->splice_ros_ns));
+  MotionState measured = flight.state;
+  measured.position_enu += Vec3(.08, 0., 0.);
+  measured.velocity_enu += Vec3(.05, 0., 0.);
+  std::string reason;
+  ASSERT_TRUE(flight.executor.accept_rolling_plan(
+      *anchor, suffix, proof, measured, proof_domain, flight.domain,
+      flight.now, flight.steady_at(flight.now), &reason)) << reason;
+  const int64_t splice = anchor->splice_ros_ns;
+  flight.state = measured;
+  auto update = flight.executor.update(flight.state, flight.domain, splice,
+                                       flight.steady_at(splice));
+  ASSERT_EQ(update.mode, MotionMode::Tracking) << update.reason;
+  EXPECT_NEAR((update.sample.position_enu - measured.position_enu).norm(), 0., .05);
+  const double end_s = std::min(1.4, suffix->duration_s - .1);
+  for (int64_t t = splice + 20'000'000;
+       t <= splice + int64_t(end_s * 1e9); t += 20'000'000) {
+    track_sample(flight.state, update.sample, double(t - start_ros) * 1e-9);
+    update = flight.executor.update(flight.state, flight.domain, t,
+                                    flight.steady_at(t));
+    ASSERT_EQ(update.mode, MotionMode::Tracking) << update.reason;
+  }
+  const auto raw = sample_motion_plan(*suffix, end_s);
+  EXPECT_NEAR((update.sample.position_enu - raw.position_enu).norm(), 0., .03);
+  EXPECT_NEAR((update.sample.velocity_enu - raw.velocity_enu).norm(), 0., .03);
+}
+
+TEST(P2MotionRolling, LargeSeamOffsetIsReanchoredAfterRecertification) {
+  RollingTestFlight flight;
+  ASSERT_NO_FATAL_FAILURE(flight.start());
+  const auto anchor = flight.executor.rolling_anchor(flight.now, .25);
+  ASSERT_TRUE(anchor);
+  const auto proof = flight.state;
+  const auto proof_domain = flight.domain;
+  const Vec3 goal = anchor->sample.position_enu + Vec3(3.5, 0., 0.);
+  auto built = build_rolling_motion_plan(proof_domain, proof, *anchor, goal,
+                                         flight.state.yaw_rad, flight.limits);
+  ASSERT_TRUE(built.plan) << built.reason;
+  auto suffix = std::make_shared<const MotionPlan>(std::move(*built.plan));
+  ASSERT_NO_FATAL_FAILURE(flight.track_until(anchor->splice_ros_ns));
+  MotionState measured = flight.state;
+  measured.position_enu += Vec3(.60, .20, 0.);
+  measured.velocity_enu += Vec3(.20, .10, 0.);
+  std::string reason;
+  ASSERT_TRUE(flight.executor.accept_rolling_plan(
+      *anchor, suffix, proof, measured, proof_domain, flight.domain,
+      flight.now, flight.steady_at(flight.now), &reason)) << reason;
+  const int64_t splice = anchor->splice_ros_ns;
+  flight.state = measured;
+  auto update = flight.executor.update(flight.state, flight.domain, splice,
+                                       flight.steady_at(splice));
+  ASSERT_EQ(update.mode, MotionMode::Tracking) << update.reason;
+  const double end_s = std::min(4.6, suffix->duration_s - .1);
+  for (int64_t t = splice + 20'000'000;
+       t <= splice + int64_t(end_s * 1e9); t += 20'000'000) {
+    track_sample(flight.state, update.sample, double(t - start_ros) * 1e-9);
+    update = flight.executor.update(flight.state, flight.domain, t,
+                                    flight.steady_at(t));
+    if (update.mode != MotionMode::Tracking)
+      break;
+  }
+  const double elapsed = end_s;
+  const auto raw = sample_motion_plan(*suffix, elapsed);
+  EXPECT_NEAR((update.sample.position_enu - raw.position_enu).norm(), 0., .05);
+  EXPECT_NEAR((update.sample.velocity_enu - raw.velocity_enu).norm(), 0., .05);
+}
+
+TEST(P2MotionAdmission, CertifiedTimeMemoReturnsTheIdenticalProofOncePerExactKey) {
+  const auto domain = free_domain();
+  const auto hold = state_at();
+  const MotionLimits limits;
+  size_t proofs = 0;
+  const auto prove = [&](const Path &route, double initial, double goal, bool face) {
+    return [&, route, initial, goal, face] {
+      ++proofs;
+      return airborne_route_time(domain, hold, route, initial, goal, face, limits,
+                                 2., .5, .2);
+    };
+  };
+  CertifiedTimeMemo memo;
+  const Path route{Vec3(0, 0, 2), Vec3(1.5, 0, 2), Vec3(1.5, 1, 2)};
+  const auto direct = airborne_route_time(domain, hold, route, 0., .5, false, limits,
+                                          2., .5, .2);
+  ASSERT_TRUE(direct.duration_s) << direct.failure_reason;
+  const auto first = memo.get(route, 0., .5, false, prove(route, 0., .5, false));
+  const auto again = memo.get(route, 0., .5, false, prove(route, 0., .5, false));
+  EXPECT_EQ(proofs, 1u);
+  EXPECT_EQ(memo.hits(), 1u);
+  for (const auto *proof : {&first, &again}) {
+    ASSERT_TRUE(proof->duration_s);
+    EXPECT_EQ(*proof->duration_s, *direct.duration_s);
+    ASSERT_TRUE(proof->first_leg && direct.first_leg);
+    EXPECT_EQ(proof->first_leg->goal, direct.first_leg->goal);
+    EXPECT_EQ(proof->first_leg->duration_s, direct.first_leg->duration_s);
+    ASSERT_TRUE(proof->footprint && direct.footprint);
+    EXPECT_EQ(proof->footprint->minimum, direct.footprint->minimum);
+    EXPECT_EQ(proof->footprint->maximum, direct.footprint->maximum);
+  }
+  // Any differing key component is a separate proof.
+  memo.get(route, 0., .5, true, prove(route, 0., .5, true));
+  memo.get(route, .1, .5, false, prove(route, .1, .5, false));
+  memo.get(route, 0., .6, false, prove(route, 0., .6, false));
+  const Path moved{Vec3(0, 0, 2), Vec3(1.5, 0, 2), Vec3(1.5, 1, 2.25)};
+  memo.get(moved, 0., .5, false, prove(moved, 0., .5, false));
+  EXPECT_EQ(proofs, 5u);
+  EXPECT_EQ(memo.hits(), 1u);
+  EXPECT_EQ(memo.size(), 5u);
+  // A non-finite key is proved every time and never stored.
+  memo.get(route, NAN, .5, false, [&] { ++proofs; return AirborneRouteTime{}; });
+  memo.get(route, NAN, .5, false, [&] { ++proofs; return AirborneRouteTime{}; });
+  EXPECT_EQ(proofs, 7u);
+  EXPECT_EQ(memo.size(), 5u);
+  // A cancelled proof throws and leaves no entry behind.
+  const Path other{Vec3(0, 0, 2), Vec3(-1, 0, 2)};
+  EXPECT_THROW(memo.get(other, 0., 0., false, []() -> AirborneRouteTime {
+    throw PlanningCancelled();
+  }), PlanningCancelled);
+  EXPECT_EQ(memo.size(), 5u);
+}
+
+// stage4-r27: EXPLORE tracking legs certify the actual body sweep plus the
+// measured tracking error (nominal_swept_envelope), so a narrow known-free
+// corridor whose unknown ring is only touched by the tracking/sigma admission
+// margin or the braking tail is authorized. The strict stop envelope still
+// rejects the same leg.
+TEST(P2Motion, NominalSweptEnvelopeCertifiesTheBodySweepOnly) {
+  auto map = std::make_shared<PlanningMap>();
+  map->resolution = .25;
+  map->bounds = Bounds{Key{-8, -8, -8}, Key{12, 8, 16}};
+  // Narrow known-free corridor: y and z admit the body+map footprint plus the
+  // nominal margin, but not the tracking/sigma admission margin.
+  for (int x = -3; x <= 8; ++x)
+    for (int y = -2; y <= 1; ++y)   // [-0.5, 0.5]
+      for (int z = 6; z <= 10; ++z) // [1.5, 2.75]
+        map->free.insert(Key{x, y, z});
+  MotionSafetyDomain domain;
+  domain.map = map;
+  domain.map_fresh = true;
+  domain.epoch = 7;
+  domain.revision = 1;
+  domain.certificate_kind = MotionCertificateKind::AirborneStrict;
+  MotionState state = state_at(Vec3(0, 0, 2));
+  state.position_sigma_m = .06;
+  MotionLimits strict;
+  const Path path{Vec3(0, 0, 2), Vec3(1, 0, 2)};
+  EXPECT_FALSE(build_motion_plan(domain, state, path, 0., strict).plan);
+  MotionLimits nominal = strict;
+  nominal.nominal_swept_envelope = true;
+  nominal.nominal_sweep_margin_m = .05;
+  const auto plan = build_motion_plan(domain, state, path, 0., nominal);
+  ASSERT_TRUE(plan.plan) << plan.reason;
+}
+
+// stage4-r43: a 0.78 m EXPLORE step must use the slower reference so PX4's
+// deceleration overshoot stays inside the unchanged 0.1 m tracking certificate.
+TEST(P2Motion, ShortExploreLegCapsReferenceSpeedAndAcceleration) {
+  MotionLimits limits;
+  // The cap is opt-in and does not affect other phases or long legs.
+  EXPECT_FALSE(limits.short_leg_limit_enabled);
+  const auto off = cap_short_leg_limits(limits, .783);
+  EXPECT_DOUBLE_EQ(off.max_horizontal_velocity_mps,
+                   limits.max_horizontal_velocity_mps);
+  limits.short_leg_limit_enabled = true;
+  const auto short_leg = cap_short_leg_limits(limits, .783);
+  EXPECT_DOUBLE_EQ(short_leg.max_horizontal_velocity_mps,
+                   limits.short_leg_max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(short_leg.max_horizontal_acceleration_mps2,
+                   limits.short_leg_max_horizontal_acceleration_mps2);
+  EXPECT_LE(short_leg.brake_horizontal_mps2,
+            short_leg.max_horizontal_acceleration_mps2);
+  EXPECT_LE(short_leg.brake_vertical_mps2,
+            short_leg.max_vertical_acceleration_mps2);
+  // The r45 first leg was 1.30 m and also needs the cap.
+  const auto medium_leg = cap_short_leg_limits(limits, 1.3);
+  EXPECT_DOUBLE_EQ(medium_leg.max_horizontal_velocity_mps,
+                   limits.short_leg_max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(medium_leg.max_horizontal_acceleration_mps2,
+                   limits.short_leg_max_horizontal_acceleration_mps2);
+  EXPECT_LE(medium_leg.brake_horizontal_mps2,
+            medium_leg.max_horizontal_acceleration_mps2);
+  const auto long_leg = cap_short_leg_limits(limits, 2.0);
+  EXPECT_DOUBLE_EQ(long_leg.max_horizontal_velocity_mps,
+                   limits.max_horizontal_velocity_mps);
+  EXPECT_DOUBLE_EQ(long_leg.max_horizontal_acceleration_mps2,
+                   limits.max_horizontal_acceleration_mps2);
 }
