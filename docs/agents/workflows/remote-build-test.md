@@ -53,12 +53,15 @@ ssh ... 'tail -5 /tmp/build-issue46.log'
 
 ```bash
 ssh ... 'cd ~/px4_ros_ws && source /opt/ros/jazzy/setup.bash && source install/setup.bash && \
+  ./build/px4_powerplant_mission_cpp/test_p1_mission && \
   ./build/px4_powerplant_mission_cpp/test_prediction_probe && \
+  ./build/px4_powerplant_mission_cpp/test_p1_planner && \
   ./build/px4_powerplant_mission_cpp/test_p2_motion && \
+  ./build/px4_powerplant_mission_cpp/test_p2_topology && \
   ./build/px4_powerplant_mission_cpp/test_p2_mission'
 ```
 
-说明：`test_p1_mission` 在当前分支有预存在的失败用例，需与改动前同构建对照后再判断是否回归。
+说明：六个 gtest 二进制在 HP 上全绿（14 / 33 / 27 / 102 / 13 / 25）。若改动源码后出现链接错误，先 `find src/px4_powerplant_mission_cpp -name "*.cpp" -o -name "*.hpp" | xargs touch` 再构建，避免 WSL/Windows 挂载的时间戳导致旧对象复用。
 
 ## SITL / 验收
 
