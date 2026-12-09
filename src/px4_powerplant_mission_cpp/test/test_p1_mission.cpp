@@ -147,6 +147,10 @@ struct P1MissionTestAccess {
     n.enter_scan(*n.position_);
     sensors(n);
     observe_all(n);
+    // The targeted scan only checks a first leg at a settled heading; the
+    // coverage+segment gate below must not be short-circuited by an unset
+    // hover timer.
+    n.hover_since_ = n.ns();
     ASSERT_GE(n.scan_coverage_.fraction(), .9);
     ASSERT_TRUE(n.scan_first_segment_ready());
     EXPECT_TRUE(n.update_scan());
@@ -495,13 +499,16 @@ struct P1MissionTestAccess {
     OffboardMissionNode n;
     prepare(n);
     ASSERT_TRUE(n.set_parameter(rclcpp::Parameter("motion_body_radius_m", 2.0)).successful);
-    n.phase_ = returning ? Phase::Return : Phase::Explore;
     // Exercise the non-robust local-route admission path: the robust airborne
     // admission rejects elsewhere and would bypass this local build check.
+    // motion_* parameters may only change in IDLE (node parameter callback),
+    // so apply them before switching the phase below.
     n.set_parameter(rclcpp::Parameter("motion_envelope_admission_enabled", false));
     // The envelope must leave the surveyed column and the observed-free
     // corridor, otherwise the certified column itself authorizes it.
-    n.set_parameter(rclcpp::Parameter("motion_airborne_body_radius_m", 2.0));
+    ASSERT_TRUE(n.set_parameter(
+        rclcpp::Parameter("motion_airborne_body_radius_m", 2.0)).successful);
+    n.phase_ = returning ? Phase::Return : Phase::Explore;
     if (returning) {
       n.home_ = Vec3(2, 0, 0);
       n.return_goal_ = n.home_air();

@@ -936,13 +936,20 @@ double OffboardMissionNode::preferred_scan_heading(double fallback) const {
     return fallback;
   const auto candidates = first_leg_candidates(*position_, planning_domain_map(),
                                                yaw_, 8, {1., 1.5}, 1.5);
+  // A heading at the current yaw would complete the rotation immediately
+  // without sweeping new space (R-test: missing depth must still yaw-search).
+  const double minimum_turn =
+      std::max(.01, d("initial_scan_yaw_tolerance_rad"));
   for (const auto &candidate : candidates) {
     if (candidate.score <= 0)
       continue;
     const Vec3 delta = candidate.goal - *position_;
     if (delta.head<2>().norm() < .2)
       continue;
-    return std::atan2(delta.y(), delta.x());
+    const double bearing = std::atan2(delta.y(), delta.x());
+    if (std::abs(wrap_pi(bearing - yaw_)) < minimum_turn)
+      continue;
+    return bearing;
   }
   return fallback;
 }
